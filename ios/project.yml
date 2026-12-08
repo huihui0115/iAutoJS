@@ -1,0 +1,64 @@
+name: iAutoJS
+options:
+  bundleIdPrefix: com.iautojs
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    ENABLE_BITCODE: NO
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: NO
+    DEAD_CODE_STRIPPING: YES
+    # 云端构建产出未签名 IPA，本地再用 P12 或 Apple ID 签名
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+
+targets:
+  iAutoJS:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: iAutoJS
+        excludes:
+          - "Resources/Info.plist"
+          - "**/*.md"
+    settings:
+      base:
+        PRODUCT_NAME: iAutoJS
+        PRODUCT_BUNDLE_IDENTIFIER: com.iautojs.runner
+        INFOPLIST_FILE: iAutoJS/Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_OBJC_BRIDGING_HEADER: iAutoJS/Engine/iAutoJS-Bridging-Header.h
+        CLANG_ENABLE_MODULES: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "/System/Developer/Library/Frameworks"
+          - "/System/Developer/Library/PrivateFrameworks"
+          - "/Developer/Library/Frameworks"
+          - "/Developer/Library/PrivateFrameworks"
+    dependencies:
+      - sdk: Foundation.framework
+      - sdk: UIKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: JavaScriptCore.framework
+      - sdk: Network.framework
+      - sdk: Vision.framework
+      - sdk: AVKit.framework
+
+schemes:
+  iAutoJS:
+    build:
+      targets:
+        iAutoJS: all
+    archive:
+      config: Release

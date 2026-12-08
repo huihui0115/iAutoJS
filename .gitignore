@@ -1,0 +1,59 @@
+# ==========================================
+# 敏感证书与设备配对文件（绝对禁止提交！）
+# ==========================================
+certs/
+*.p12
+*.pfx
+*.cer
+*.crt
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+*.mobiledevicepairing
+*pairing*.plist
+
+# 构建产物与安装包
+*.ipa
+*.tipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+*.app/
+dist/
+build/
+out/
+
+# Python 虚拟环境与缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Stage 0 真机探路输出（可能含设备 UDID 与屏幕截图）
+tools/stage0_probe/output/
+*.png
+*.jpg
+*.jpeg
+!docs/assets/*.png
+
+# Xcode / iOS 生成文件（由 project.yml 自动生成）
+ios/*.xcodeproj/
+ios/*.xcworkspace/
+ios/DerivedData/
+xcuserdata/
+.DS_Store
+
+# Rust / Go / Node
+core-rust/target/
+node_modules/
+*.exe
+*.log
+
+# 编辑器
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/

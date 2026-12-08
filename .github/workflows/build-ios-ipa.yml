@@ -1,0 +1,97 @@
+name: 构建未签名 iAutoJS IPA (iOS)
+
+# 默认仅手动触发或打 v* 标签时执行，避免私有库每次 push 消耗 macOS 分钟数
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "可选：覆盖产物 Bundle ID（默认 com.iautojs.runner）"
+        required: false
+        default: "com.iautojs.runner"
+        type: string
+      configuration:
+        description: "构建配置"
+        required: false
+        default: "Release"
+        type: choice
+        options:
+          - Release
+          - Debug
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-unsigned-ipa:
+    name: 编译 iAutoJS-unsigned.ipa (arm64)
+    runs-on: macos-26
+    timeout-minutes: 20
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 检查 Xcode 环境
+        run: |
+          echo "=== 已安装的 Xcode 列表 ==="
+          ls -d /Applications/Xcode*.app || true
+          echo "=== 当前默认 Xcode ==="
+          xcodebuild -version
+          swift --version
+
+      - name: 安装 XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: 生成 iAutoJS.xcodeproj
+        working-directory: ios
+        run: |
+          xcodegen generate --spec project.yml
+          ls -la
+
+      - name: 编译未签名 iAutoJS.app (arm64 / iphoneos)
+        working-directory: ios
+        env:
+          BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.iautojs.runner' }}
+          BUILD_CONFIG: ${{ github.event.inputs.configuration || 'Release' }}
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project iAutoJS.xcodeproj \
+            -scheme iAutoJS \
+            -configuration "$BUILD_CONFIG" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            clean build
+
+      - name: 打包 iAutoJS-unsigned.ipa
+        working-directory: ios
+        env:
+          BUILD_CONFIG: ${{ github.event.inputs.configuration || 'Release' }}
+        run: |
+          APP_PATH="DerivedData/Build/Products/${BUILD_CONFIG}-iphoneos/iAutoJS.app"
+          test -d "$APP_PATH"
+          rm -rf build_ipa
+          mkdir -p build_ipa/Payload
+          cp -R "$APP_PATH" build_ipa/Payload/
+          cd build_ipa
+          zip -qry ../iAutoJS-unsigned.ipa Payload
+          ls -lh ../iAutoJS-unsigned.ipa
+
+      - name: 上传未签名 IPA 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: iAutoJS-unsigned-ipa
+          path: ios/iAutoJS-unsigned.ipa
+          retention-days: 14

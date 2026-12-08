@@ -1,0 +1,4 @@
+# iAutoJS Stage 0 真机协议探路依赖
+pymobiledevice3>=4.0.0
+Pillow>=10.0.0
+PyYAML>=6.0.1
