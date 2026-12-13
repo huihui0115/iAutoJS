@@ -584,8 +584,12 @@ final class SelfPairingController: ObservableObject {
             var finalErr = ""
             var hitPort: UInt16 = 0
             var hitChannel = ""
+            var candidatePorts: [UInt16] = []
 
             for (host, port, scopeId) in candidates {
+                if !candidatePorts.contains(port) {
+                    candidatePorts.append(port)
+                }
                 var res = IAutoFFIResult()
                 let rc = host.withCString { hostC in
                     pairPath.withCString { pathC in
@@ -612,13 +616,63 @@ final class SelfPairingController: ObservableObject {
                     finalUuid = uuid
                     finalSvcCount = svcCount
                     hitPort = port
-                    hitChannel = host.hasPrefix("via:") ? "局域网反射" : (host == "10.7.0.1" ? "单机10.7.0.1" : "本机直连")
+                    hitChannel = host.hasPrefix("via:") ? "局域网反射" : (host == "10.7.0.1" ? "10.7.0.1回环" : "本机直连")
                     break
                 } else if !errText.isEmpty {
-                    // 优先记录反射或关键协议错误信息
                     if host.hasPrefix("via:") || finalErr.isEmpty {
                         finalErr = errText
                     }
+                }
+            }
+
+            // 若无电脑/户外 4G&5G 未连通，自动拉起单包内置 TunnelProv 10.7.0.1 瞬时自回环（零第三方软件，激活完 0.1s 自动关回环让位小火箭！）
+            if finalRc != 0 && BuiltinLoopbackTunnel.shared.hasEmbeddedExtensionBundle {
+                DispatchQueue.main.async {
+                    self.phase = .activating("正在启动单包内置瞬时回环自激活...")
+                }
+                LogStore.shared.info("未检测到局域网反射主机，正在启动单包内置 10.7.0.1 瞬时自回环隧道...")
+                let (tunOk, tunMgr, tunMsg) = BuiltinLoopbackTunnel.shared.ensureConnectedSync()
+                if tunOk {
+                    let portsToTry = candidatePorts.isEmpty ? [UInt16(49152)] : candidatePorts
+                    for port in portsToTry {
+                        var res = IAutoFFIResult()
+                        let rc = "10.7.0.1".withCString { hostC in
+                            pairPath.withCString { pathC in
+                                iauto_self_activate_rp(
+                                    hostC,
+                                    port,
+                                    0,
+                                    pathC,
+                                    pid,
+                                    major,
+                                    authorizedTrampoline,
+                                    retainedCtx,
+                                    &res
+                                )
+                            }
+                        }
+                        let uuid = Self.readCStr(res.session_uuid)
+                        let svcCount = res.rsd_service_count
+                        let errText = Self.readCStr(res.error)
+                        iauto_result_free(&res)
+
+                        finalRc = rc
+                        if rc == 0 {
+                            finalUuid = uuid
+                            finalSvcCount = svcCount
+                            hitPort = port
+                            hitChannel = "单包内置回环"
+                            break
+                        } else if !errText.isEmpty {
+                            finalErr = errText
+                        }
+                    }
+                    if BuiltinLoopbackTunnel.shared.autoDisconnectAfterActivate {
+                        BuiltinLoopbackTunnel.shared.disconnect(tunMgr)
+                        LogStore.shared.info("单包内置瞬时回环已自动关闭释放，不影响外部代理 VPN 使用")
+                    }
+                } else {
+                    LogStore.shared.warn("内置回环未启动: \(tunMsg)")
                 }
             }
 
@@ -800,6 +854,7 @@ final class SelfPairingController: ObservableObject {
             "busy": isBusy,
             "hasRpPairingFile": hasRpPairingFile,
             "hasLockdownPairingFile": hasLockdownPairingFile,
+            "hasBuiltinTunnel": BuiltinLoopbackTunnel.shared.hasEmbeddedExtensionBundle,
             "rpPath": Self.rpPairingFilePath,
             "relayHostIP": relayHostIP,
             "relayPort": relayPort

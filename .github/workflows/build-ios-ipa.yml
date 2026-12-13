@@ -85,20 +85,25 @@ jobs:
             -derivedDataPath DerivedData \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
-            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             clean build
 
-      - name: 打包 iAutoJS-unsigned.ipa
+      - name: 打包 iAutoJS-unsigned.ipa (嵌入 NetworkExtension 与 get-task-allow 权限描述)
         working-directory: ios
         env:
           BUILD_CONFIG: ${{ github.event.inputs.configuration || 'Release' }}
         run: |
           APP_PATH="DerivedData/Build/Products/${BUILD_CONFIG}-iphoneos/iAutoJS.app"
           test -d "$APP_PATH"
+          test -d "$APP_PATH/PlugIns/TunnelProv.appex"
+          # 由内向外执行 Ad-Hoc 权限注入，使 Sideloadly (付费开发者号) 与 zsign (P12) 自动识别并签发 PacketTunnel + get-task-allow 描述文件
+          codesign --force --sign - --entitlements TunnelProv/TunnelProv.entitlements "$APP_PATH/PlugIns/TunnelProv.appex"
+          codesign --force --sign - --entitlements iAutoJS/Resources/iAutoJS.entitlements "$APP_PATH"
+          codesign -d --entitlements :- "$APP_PATH/PlugIns/TunnelProv.appex"
+          codesign -d --entitlements :- "$APP_PATH"
           rm -rf build_ipa
           mkdir -p build_ipa/Payload
           cp -R "$APP_PATH" build_ipa/Payload/

@@ -9,7 +9,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "0.5.0"
-    CURRENT_PROJECT_VERSION: "13"
+    CURRENT_PROJECT_VERSION: "14"
     SWIFT_VERSION: "5.0"
     ENABLE_BITCODE: NO
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -22,6 +22,29 @@ settings:
     DEVELOPMENT_TEAM: ""
 
 targets:
+  TunnelProv:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: TunnelProv
+        excludes:
+          - "Info.plist"
+          - "TunnelProv.entitlements"
+          - "**/*.md"
+    settings:
+      base:
+        PRODUCT_NAME: TunnelProv
+        PRODUCT_BUNDLE_IDENTIFIER: com.iautojs.runner.TunnelProv
+        INFOPLIST_FILE: TunnelProv/Info.plist
+        CODE_SIGN_ENTITLEMENTS: TunnelProv/TunnelProv.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - sdk: Foundation.framework
+      - sdk: NetworkExtension.framework
+
   iAutoJS:
     type: application
     platform: iOS
@@ -30,12 +53,14 @@ targets:
       - path: iAutoJS
         excludes:
           - "Resources/Info.plist"
+          - "Resources/iAutoJS.entitlements"
           - "**/*.md"
     settings:
       base:
         PRODUCT_NAME: iAutoJS
         PRODUCT_BUNDLE_IDENTIFIER: com.iautojs.runner
         INFOPLIST_FILE: iAutoJS/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: iAutoJS/Resources/iAutoJS.entitlements
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_OBJC_BRIDGING_HEADER: iAutoJS/Engine/iAutoJS-Bridging-Header.h
         CLANG_ENABLE_MODULES: YES
@@ -52,6 +77,7 @@ targets:
           - "/Developer/Library/Frameworks"
           - "/Developer/Library/PrivateFrameworks"
     dependencies:
+      - target: TunnelProv
       - framework: Frameworks/IAutoDeviceFFI.xcframework
         embed: false
       - sdk: Foundation.framework
@@ -59,6 +85,7 @@ targets:
       - sdk: SwiftUI.framework
       - sdk: JavaScriptCore.framework
       - sdk: Network.framework
+      - sdk: NetworkExtension.framework
       - sdk: Vision.framework
       - sdk: AVFoundation.framework
       - sdk: AVKit.framework
