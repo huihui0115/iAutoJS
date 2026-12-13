@@ -31,6 +31,24 @@ from pymobiledevice3.services.dvt.testmanaged.xcuitest import (
 )
 
 
+import os
+import socket
+
+
+def _build_env_with_local_proxy() -> dict:
+    env = os.environ.copy()
+    if not env.get("HTTPS_PROXY"):
+        for port in (7897, 7890, 10809):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                    env["HTTPS_PROXY"] = f"http://127.0.0.1:{port}"
+                    env["HTTP_PROXY"] = f"http://127.0.0.1:{port}"
+                    break
+            except OSError:
+                pass
+    return env
+
+
 def pmd3_run(*args: str, timeout: int = 30) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "pymobiledevice3", *args],
@@ -39,6 +57,7 @@ def pmd3_run(*args: str, timeout: int = 30) -> subprocess.CompletedProcess:
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        env=_build_env_with_local_proxy(),
     )
 
 

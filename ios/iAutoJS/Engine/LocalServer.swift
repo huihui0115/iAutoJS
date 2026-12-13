@@ -685,7 +685,7 @@ final class LocalServer: ObservableObject {
         }).then(x => x.json());
         if (r.hex) {
           document.getElementById('colorInfo').innerHTML = `<span class="color-chip" style="background:${r.hex}"></span>${r.hex}`;
-          document.getElementById('selectorBox').textContent = `images.matchColor(${Math.round(pt.x)}, ${Math.round(pt.y)}, "${r.hex}", 0.92)`;
+          document.getElementById('selectorBox').textContent = `clickColor("${r.hex}"); // matchColor(${Math.round(pt.x)}, ${Math.round(pt.y)}, "${r.hex}")`;
         }
       } else if (interactMode === 'control' && dragStart) {
         const dx = pt.x - dragStart.pt.x;
@@ -709,16 +709,19 @@ final class LocalServer: ObservableObject {
     });
 
     function buildSmartSelector(n) {
-      let chain = `node().type(${JSON.stringify(n.type)})`;
-      const txt = n.label || n.title || n.value || '';
+      const txt = (n.label || n.title || n.value || '').trim();
       if (n.identifier) {
-        chain += `.id(${JSON.stringify(n.identifier)})`;
-      } else if (txt && txt.length <= 28) {
-        chain += `.text(${JSON.stringify(txt)})`;
-      } else if (txt) {
-        chain += `.textContains(${JSON.stringify(txt.slice(0, 12))})`;
+        return `clickId(${JSON.stringify(n.identifier)});`;
       }
-      return chain + `.findOne(3000)?.click(2);`;
+      if (txt && txt.length <= 24) {
+        return `clickExact(${JSON.stringify(txt)});`;
+      }
+      if (txt) {
+        return `click(${JSON.stringify(txt.slice(0, 16))});`;
+      }
+      const cx = Math.round(n.x + n.width / 2);
+      const cy = Math.round(n.y + n.height / 2);
+      return `click(${cx}, ${cy}); // [${n.type}]`;
     }
 
     function selectNode(n, scrollIntoTree) {
@@ -805,7 +808,7 @@ final class LocalServer: ObservableObject {
       drawOverlay();
       if (ocrItems.length > 0) {
         const first = ocrItems[0];
-        document.getElementById('selectorBox').textContent = `ocr.clickText(${JSON.stringify(first.text)}, 3000); // 共识别 ${ocrItems.length} 处 (${r.costMs}ms)`;
+        document.getElementById('selectorBox').textContent = `smartClick(${JSON.stringify(first.text)}); // Vision OCR ${ocrItems.length} items (${r.costMs}ms)`;
       }
     }
 

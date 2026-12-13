@@ -269,6 +269,12 @@ static NSString *sLastForegroundSummary = @"";
             if ([cfg respondsToSelector:setUISel]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, setUISel, YES);
             }
+            // iOS 15.x (iPhone 6s Plus / 7) 兼容：显式向 XCTestConfiguration 注入 sessionIdentifier
+            NSUUID *nsUuid = [[NSUUID alloc] initWithUUIDString:uuid];
+            SEL setSidSel = NSSelectorFromString(@"setSessionIdentifier:");
+            if (nsUuid != nil && [cfg respondsToSelector:setSidSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(cfg, setSidSel, nsUuid);
+            }
             SEL setPathSel = NSSelectorFromString(@"setAutomationFrameworkPath:");
             if ([cfg respondsToSelector:setPathSel]) {
                 NSString *axPath = [fm fileExistsAtPath:@"/System/Developer/Library/PrivateFrameworks/XCTAutomationSupport.framework"]
@@ -670,6 +676,7 @@ static NSString *sLastForegroundSummary = @"";
 + (NSDictionary<NSString *, id> *)dumpForegroundNodesWithMaxDepth:(NSInteger)maxDepth
                                                        maxNodes:(NSInteger)maxNodes
                                              includeSpringBoard:(BOOL)includeSpringBoard {
+    @autoreleasepool {
     NSDate *start = [NSDate date];
     @try {
         id axClient = [self sharedAXClient];
@@ -849,6 +856,7 @@ static NSString *sLastForegroundSummary = @"";
             @"fallback": fallback
         };
     }
+    } // @autoreleasepool
 }
 
 /// 路线 A 兜底：不依赖 XCUIDevice.configuredForUITesting，直接经 XCTRunnerDaemonSession XPC 抓节点树
@@ -1301,6 +1309,7 @@ static NSString *sLastForegroundSummary = @"";
 }
 
 + (nullable UIImage *)captureScreenshotImage {
+    @autoreleasepool {
     @try {
         Class screenCls = NSClassFromString(@"XCUIScreen");
         if (screenCls == Nil) { return nil; }
@@ -1331,6 +1340,7 @@ static NSString *sLastForegroundSummary = @"";
     } @catch (NSException *ignored) {
         return nil;
     }
+    } // @autoreleasepool
 }
 
 + (nullable NSData *)captureScreenshotJPEGWithQuality:(double)quality

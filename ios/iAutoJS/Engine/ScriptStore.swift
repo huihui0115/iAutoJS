@@ -1,6 +1,6 @@
 //
 //  ScriptStore.swift
-//  iAutoJS 本地脚本仓库（支持手机端 UI 与电脑 Web IDE 双向实时同步、持久化与内置模板）
+//  iAutoJS 本地脚本仓库（内置 TikTok 拟人养号、搜索互动与节点切换实战模板，兼容 iPhone 6sP / 7 / 16PM 全分辨率）
 //
 
 import Combine
@@ -33,7 +33,7 @@ final class ScriptStore: ObservableObject {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = docs.appendingPathComponent("scripts", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.fileURL = dir.appendingPathComponent("scripts_v2.json")
+        self.fileURL = dir.appendingPathComponent("scripts_v3.json")
         loadOrSeedDefaults()
     }
 
@@ -59,92 +59,98 @@ final class ScriptStore: ObservableObject {
         let ts = Self.nowString()
         let defaults: [ScriptItem] = [
             ScriptItem(
-                id: "demo-cross-app",
-                name: "01_跨App原生节点实战.js",
+                id: "tiktok-warmup",
+                name: "01_TikTok_Auto_Warmup.js",
                 code: """
-                // 跨 App 启动系统『设置』并用原生节点树精准定位与点击
-                pip.setStatus("准备启动系统设置");
-                log("当前设备:", device.model, "iOS", device.systemVersion, "驱动激活:", device.driverActive);
+                // TikTok Human-like Account Warmup (Works on iPhone 6s Plus / iPhone 7 / 16 Pro Max)
+                setOcrLang(["en-US"]); // Fast English OCR on A9/A10 chips
+                tiktok.autoGuard();    // Auto-dismiss system & in-app popups
 
-                watcher.register("系统权限弹窗", node().type("Button").textContains("允许"), (btn) => {
-                  log("[Watcher] 自动点击权限弹窗:", btn.text);
-                  btn.click(2);
-                });
+                const TOTAL_VIDEOS = 25;
+                const LIKE_RATE = 0.14; // 14% random double-tap like probability
 
-                if (app.launch("com.apple.Preferences")) {
-                  log("已切换到系统『设置』，等待节点树渲染...");
-                  sleep(1200);
-
-                  pip.setStatus("查找『通用』节点");
-                  const general = node().textContains("通用").findOne(3000)
-                               || node().textContains("General").findOne(1000);
-                  if (general) {
-                    log("命中节点:", general.type, general.text, JSON.stringify(general.bounds));
-                    general.click(2);
-                    sleep(1000);
-
-                    pip.setStatus("读取通用页节点");
-                    const about = node().textContains("关于本机").findOne(2000)
-                               || node().textContains("About").findOne(1000);
-                    log("关于本机节点:", about ? about.text : "未在首屏，尝试上滑...");
-                  } else {
-                    log("首屏未找到『通用』，向上滑动一屏...");
-                    gesture.swipeNorm(0.5, 0.72, 0.5, 0.30, 380);
-                  }
+                status("Launching TikTok...");
+                if (!tiktok.open(3500)) {
+                  toast("TikTok not installed!");
                 } else {
-                  log("启动『设置』失败，请确认已完成驱动激活！");
+                  for (let i = 1; i <= TOTAL_VIDEOS && !isStopped(); i++) {
+                    status(`Watching ${i}/${TOTAL_VIDEOS}`);
+
+                    // 15% chance quick skip (1.5~3s), 85% chance organic watch (6~16s)
+                    if (chance(0.15)) {
+                      tiktok.watch(1.5, 3);
+                    } else {
+                      tiktok.watch(6, 16);
+                      if (chance(LIKE_RATE)) {
+                        log(`[Video ${i}] Double-tap liked ❤️`);
+                        tiktok.like();
+                        sleepRandom(600, 1200);
+                      }
+                    }
+
+                    tiktok.next();
+                    sleepRandom(500, 1000);
+                  }
+                  status("Warmup Finished!");
                 }
-                pip.setStatus("脚本执行完毕");
                 """,
                 updatedAt: ts
             ),
             ScriptItem(
-                id: "demo-vision-ocr",
-                name: "02_Vision_OCR与多点找色.js",
+                id: "tiktok-search-engage",
+                name: "02_TikTok_Search_Engage.js",
                 code: """
-                // Apple Vision 硬件加速 OCR + 内存级 RGBA 高速取色/多点找色示例
-                pip.setStatus("执行全屏 OCR 识别");
-                const t0 = Date.now();
-                const items = ocr.recognize();
-                log("全屏 OCR 耗时:", (Date.now() - t0) + "ms, 识别行数:", items.length);
+                // TikTok Niche Keyword Training (Train vertical algorithm tags)
+                setOcrLang(["en-US"]);
+                tiktok.autoGuard();
 
-                for (let i = 0; i < Math.min(8, items.length); i++) {
-                  const it = items[i];
-                  log(`  [${i}] "${it.text}" (${Math.round(it.confidence * 100)}%) @ (${Math.round(it.bounds.centerX)}, ${Math.round(it.bounds.centerY)})`);
+                const KEYWORD = "fitness motivation";
+
+                status("Opening TikTok...");
+                if (tiktok.open(3500)) {
+                  // Tap Search button via native node or OCR fallback
+                  if (click("Search", 2500) || smartClick("Search", 2000)) {
+                    sleepRandom(800, 1300);
+                    input(KEYWORD);
+                    sleepRandom(500, 900);
+                    smartClick("Search", 2500);
+                    sleepRandom(2500, 3500);
+
+                    // Tap first video card and watch 5 vertical videos
+                    click(device.width * 0.28, device.height * 0.42);
+                    sleepRandom(2000, 3000);
+
+                    for (let i = 1; i <= 5 && !isStopped(); i++) {
+                      status(`Niche Video ${i}/5`);
+                      tiktok.watch(7, 15);
+                      if (chance(0.25)) tiktok.like();
+                      tiktok.next();
+                    }
+                    back();
+                  }
                 }
-
-                const centerX = Math.round(device.width / 2);
-                const centerY = Math.round(device.height / 2);
-                const hex = images.getColor(centerX, centerY);
-                log(`屏幕中心 (${centerX}, ${centerY}) 颜色:`, hex);
-
-                if (hex) {
-                  const hit = images.findMultiColor(hex, [[0, 0, hex]], {
-                    region: [centerX - 20, centerY - 20, 40, 40],
-                    similarity: 0.95
-                  });
-                  log("局部多点找色验证:", hit ? JSON.stringify(hit) : "未命中");
-                }
-                pip.setStatus("OCR与图色测试完成");
+                status("Niche Training Done");
                 """,
                 updatedAt: ts
             ),
             ScriptItem(
-                id: "demo-storage-http",
-                name: "03_状态持久化与网络请求.js",
+                id: "tiktok-proxy-check",
+                name: "03_Quick_SelfTest_API.js",
                 code: """
-                // 本地 Storage 持久化计数 + 父子节点树遍历自检
-                const count = parseInt(storage.get("run_count", "0") || "0", 10) + 1;
-                storage.set("run_count", String(count));
-                log("本脚本累计运行次数:", count);
+                // Concise English API One-Liner Self-Test (Settings Demo)
+                status("Testing Concise API");
+                autoDismiss(["Allow", "Not Now", "允许"]);
 
-                const allNodes = node().maxDepth(10).findAll();
-                log("当前屏幕可见原生节点总数:", allNodes.length);
-                if (allNodes.length > 0) {
-                  const sample = allNodes[Math.min(3, allNodes.length - 1)];
-                  const p = sample.parent();
-                  log("样本节点:", sample.type, sample.text, "| 父节点:", p ? p.type : "root", "| 子节点数:", sample.children().length);
+                if (openApp("settings", 1200)) {
+                  log("Foreground:", app.currentBundleId());
+                  if (scrollClick("General", 3) || scrollClick("通用", 2)) {
+                    log("Entered General settings!");
+                    sleepRandom(800, 1200);
+                    back();
+                  }
+                  killApp("settings");
                 }
+                status("Self-Test Passed");
                 """,
                 updatedAt: ts
             )
@@ -161,7 +167,7 @@ final class ScriptStore: ObservableObject {
         var list = scripts
         let ts = Self.nowString()
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "未命名脚本.js"
+            ? "untitled.js"
             : name.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let item: ScriptItem
@@ -202,7 +208,7 @@ final class ScriptStore: ObservableObject {
             list.append(ScriptItem(
                 id: "scr_default",
                 name: "main.js",
-                code: "log('Hello iAutoJS!');\n",
+                code: "status('Ready');\ntiktok.open();\n",
                 updatedAt: Self.nowString()
             ))
         }

@@ -78,6 +78,8 @@ final class ScreenPixelBuffer {
 
 /// 视觉识别与图色引擎
 enum VisionEngine {
+    /// 可动态调整的 OCR 语言列表（针对英文区 TikTok 设为 ["en-US"] 可在 6sP/7 上显著提速并省内存）
+    static var recognitionLanguages: [String] = ["en-US", "zh-Hans", "zh-Hant"]
 
     /// 解析 "#RRGGBB" / "0xRRGGBB" / "RRGGBB" 为 (R, G, B)
     static func parseHexColor(_ hex: String) -> (Int, Int, Int)? {
@@ -119,8 +121,9 @@ enum VisionEngine {
         return (cg, adjustedMapper)
     }
 
-    /// 执行 Apple Vision OCR（支持全屏或指定逻辑矩形裁剪，中英混排）
+    /// 执行 Apple Vision OCR（支持全屏或指定逻辑矩形裁剪，包裹 autoreleasepool 保护 2GB 内存老机型）
     static func recognizeText(regionPt: NodeRect? = nil) -> [OCRResultItem] {
+        autoreleasepool {
         guard let (fullCG, mapper) = captureScreenCGImage() else {
             LogStore.shared.warn("OCR 截屏失败：驱动尚未激活或无法获取画面")
             return []
@@ -177,7 +180,7 @@ enum VisionEngine {
         }
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        request.recognitionLanguages = Self.recognitionLanguages
 
         let handler = VNImageRequestHandler(cgImage: targetCG, options: [:])
         do {
@@ -194,20 +197,24 @@ enum VisionEngine {
             return $0.bounds.centerX < $1.bounds.centerX
         }
         return items
+        } // autoreleasepool
     }
 
     /// 获取逻辑点 (x, y) 处的 "#RRGGBB" 颜色
     static func getColorAtPt(x: Double, y: Double) -> String {
+        autoreleasepool {
         guard let (cg, mapper) = captureScreenCGImage(),
               let buf = ScreenPixelBuffer(cgImage: cg, scale: mapper.scale),
               let (r, g, b) = buf.rgbAtPt(x: x, y: y) else {
             return ""
         }
         return formatHexColor(r: r, g: g, b: b)
+        }
     }
 
     /// 比对指定逻辑点颜色
     static func matchColorAtPt(x: Double, y: Double, hex: String, similarity: Double = 0.92) -> Bool {
+        autoreleasepool {
         guard let target = parseHexColor(hex),
               let (cg, mapper) = captureScreenCGImage(),
               let buf = ScreenPixelBuffer(cgImage: cg, scale: mapper.scale),
@@ -217,6 +224,7 @@ enum VisionEngine {
         let sim = min(max(similarity, 0.5), 1.0)
         let tol = Int(((1.0 - sim) * 255.0).rounded())
         return colorMatches(actual, target, tolerance: tol)
+        }
     }
 
     /// 多点找色（兼容单点找色：offsets 传空数组即可）
@@ -227,6 +235,7 @@ enum VisionEngine {
         similarity: Double = 0.92,
         stepPt: Int = 2
     ) -> CGPoint? {
+        autoreleasepool {
         guard let firstRGB = parseHexColor(firstHex) else { return nil }
         var parsedOffsets: [(Int, Int, (Int, Int, Int))] = []
 
@@ -278,5 +287,6 @@ enum VisionEngine {
             py += stepPx
         }
         return nil
+        } // autoreleasepool
     }
 }

@@ -412,6 +412,7 @@ final class NodeTreeSnapshotContext {
     func recognize() -> [[String: Any]]
     func findText() -> [String: Any]?
     func clickText() -> Bool
+    func setLang()
 }
 
 @objc final class JSOCRBridge: NSObject, JSOCRExport {
@@ -457,6 +458,19 @@ final class NodeTreeSnapshotContext {
             return false
         }
         return runtime.driver.tap(x: hit.bounds.centerX, y: hit.bounds.centerY, durationMs: 40)
+    }
+
+    /// JS 调用: ocr.setLang(["en-US"]) 或 ocr.setLang("en-US")
+    func setLang() {
+        guard let first = JSArgs.value(at: 0) else { return }
+        if first.isArray, let arr = first.toArray() {
+            let langs = arr.compactMap { $0 as? String }.filter { !$0.isEmpty }
+            if !langs.isEmpty {
+                VisionEngine.recognitionLanguages = langs
+            }
+        } else if let str = first.toString(), !str.isEmpty {
+            VisionEngine.recognitionLanguages = [str]
+        }
     }
 }
 
@@ -861,6 +875,7 @@ final class JSRuntime: ObservableObject {
             }
 
             self.injectGlobals(into: context)
+            _ = context.evaluateScript(PreludeJS.source, withSourceURL: URL(string: "iautojs:///prelude.js"))
             let start = Date()
             _ = context.evaluateScript(code, withSourceURL: URL(string: "iautojs:///\(name)"))
             let costMs = Int(Date().timeIntervalSince(start) * 1000)
