@@ -39,7 +39,7 @@ struct ContentView: View {
                     infoRow("Web 调试台", localServer.isListening ? "http://\(controller.wifiIP):\(localServer.port)" : "未启动")
                 }
 
-                Section(header: Text("Stage 1 权限与引擎探针 (v0.1.1)")) {
+                Section(header: Text("Stage 1 权限与引擎探针 (v0.1.3)")) {
                     Button("1. 扫描 DDI 与 usr/lib 路径") {
                         controller.runDDIScan()
                     }

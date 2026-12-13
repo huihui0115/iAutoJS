@@ -55,6 +55,19 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary<NSString *, id> *)inspectMethodsOfClassNamed:(NSString *)className
     NS_SWIFT_NAME(inspectMethods(className:));
 
+/// 通过 XCUIScreen.mainScreen 进程内截屏并返回 JPEG 数据
++ (nullable NSData *)captureScreenshotJPEGWithQuality:(double)quality
+                                                error:(NSError * _Nullable * _Nullable)error
+    NS_SWIFT_NAME(captureScreenshotJPEG(quality:));
+
+/// 跨 App 启动任意已安装应用 (bundleId)
++ (NSDictionary<NSString *, id> *)launchApplicationWithBundleID:(NSString *)bundleID
+    NS_SWIFT_NAME(launchApplication(bundleID:));
+
+/// 按下物理按键 ("home" | "volumeUp" | "volumeDown" | "lock")
++ (NSDictionary<NSString *, id> *)pressHardwareButtonNamed:(NSString *)buttonName
+    NS_SWIFT_NAME(pressHardwareButton(named:));
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -168,12 +168,29 @@ final class LocalServer: ObservableObject {
         case ("GET", "/api/nodes"):
             let res = controller.runDumpForegroundNodes(maxDepth: 24, maxNodes: 300, includeSpringBoard: true)
             sendJSON(connection: connection, object: res)
+        case ("GET", "/api/screenshot"):
+            do {
+                let data = try SelfRunnerBridge.captureScreenshotJPEG(quality: 0.7)
+                sendResponse(connection: connection, status: "200 OK", contentType: "image/jpeg", body: data)
+            } catch {
+                sendJSON(connection: connection, status: "500 Internal Server Error", object: ["ok": false, "error": error.localizedDescription])
+            }
         case ("POST", "/api/action/tap"):
             let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
             let x = (obj?["x"] as? Double) ?? 220.0
             let y = (obj?["y"] as? Double) ?? 480.0
             let ms = (obj?["durationMs"] as? Int) ?? 40
             let res = controller.runSynthesizeTap(x: x, y: y, durationMs: ms)
+            sendJSON(connection: connection, object: res)
+        case ("POST", "/api/action/key"):
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
+            let key = (obj?["key"] as? String) ?? "home"
+            let res = SelfRunnerBridge.pressHardwareButton(named: key)
+            sendJSON(connection: connection, object: res)
+        case ("POST", "/api/app/launch"):
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
+            let bid = (obj?["bundleId"] as? String) ?? "com.apple.Preferences"
+            let res = SelfRunnerBridge.launchApplication(bundleID: bid)
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/js/run"):
             let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]

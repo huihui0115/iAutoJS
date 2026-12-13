@@ -314,13 +314,13 @@ final class SelfRunnerDriver: AutomationDriver {
     }
 
     func pressKey(_ key: String) -> Bool {
-        LogStore.shared.warn("pressKey(\(key)) 将在 Stage 2 接入 XCUIDevice")
-        return false
+        let res = SelfRunnerBridge.pressHardwareButton(named: key)
+        return (res["ok"] as? Bool) ?? false
     }
 
     func launchApp(bundleId: String) -> Bool {
-        LogStore.shared.warn("launchApp(\(bundleId)) 将在 Stage 2 接入 XCUIApplication")
-        return false
+        let res = SelfRunnerBridge.launchApplication(bundleID: bundleId)
+        return (res["ok"] as? Bool) ?? false
     }
 
     func terminateApp(bundleId: String) -> Bool {
