@@ -656,20 +656,35 @@
             };
         }
 
-        // 属性按需投影（优先用 XCElementSnapshot 标准转换，否则传 nil 使用默认核心属性）
-        id attrs = nil;
+        // 属性按需投影：注意 axAttributesForElementSnapshotKeyPaths: 返回 NSSet，而 requestSnapshotForElement: 要求 NSArray
+        NSArray *attrs = nil;
         Class snapCls = NSClassFromString(@"XCElementSnapshot");
         SEL attrMapSel = NSSelectorFromString(@"axAttributesForElementSnapshotKeyPaths:isMacOS:");
         if (snapCls != Nil && [snapCls respondsToSelector:attrMapSel]) {
-            NSArray<NSString *> *keyPaths = @[
-                @"elementType", @"identifier", @"label", @"title",
-                @"value", @"frame", @"enabled", @"selected"
-            ];
-            attrs = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(snapCls, attrMapSel, keyPaths, NO);
-        } else {
+            @try {
+                NSArray<NSString *> *keyPaths = @[
+                    @"elementType", @"identifier", @"label", @"title",
+                    @"value", @"frame", @"enabled", @"selected"
+                ];
+                id mapped = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(snapCls, attrMapSel, keyPaths, NO);
+                if ([mapped isKindOfClass:[NSSet class]]) {
+                    attrs = [(NSSet *)mapped allObjects];
+                } else if ([mapped isKindOfClass:[NSArray class]]) {
+                    attrs = (NSArray *)mapped;
+                }
+            } @catch (NSException *ignored) {
+                attrs = nil;
+            }
+        }
+        if (attrs == nil) {
             SEL attrsSel = NSSelectorFromString(@"defaultAttributes");
             if ([axClient respondsToSelector:attrsSel]) {
-                attrs = ((id (*)(id, SEL))objc_msgSend)(axClient, attrsSel);
+                id defAttrs = ((id (*)(id, SEL))objc_msgSend)(axClient, attrsSel);
+                if ([defAttrs isKindOfClass:[NSSet class]]) {
+                    attrs = [(NSSet *)defAttrs allObjects];
+                } else if ([defAttrs isKindOfClass:[NSArray class]]) {
+                    attrs = (NSArray *)defAttrs;
+                }
             }
         }
 
@@ -852,15 +867,24 @@
             return @{ @"ok": @NO, @"message": @"DaemonSession 不响应任何 snapshot reply selector" };
         }
 
-        id attrs = nil;
+        NSArray *attrs = nil;
         Class snapCls = NSClassFromString(@"XCElementSnapshot");
         SEL attrMapSel = NSSelectorFromString(@"axAttributesForElementSnapshotKeyPaths:isMacOS:");
         if (snapCls != Nil && [snapCls respondsToSelector:attrMapSel]) {
-            attrs = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(
-                snapCls, attrMapSel,
-                @[@"elementType", @"identifier", @"label", @"title", @"value", @"frame", @"enabled", @"selected"],
-                NO
-            );
+            @try {
+                id mapped = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(
+                    snapCls, attrMapSel,
+                    @[@"elementType", @"identifier", @"label", @"title", @"value", @"frame", @"enabled", @"selected"],
+                    NO
+                );
+                if ([mapped isKindOfClass:[NSSet class]]) {
+                    attrs = [(NSSet *)mapped allObjects];
+                } else if ([mapped isKindOfClass:[NSArray class]]) {
+                    attrs = (NSArray *)mapped;
+                }
+            } @catch (NSException *ignored) {
+                attrs = nil;
+            }
         }
         NSDictionary *params = @{ @"maxDepth": @(MAX(1, maxDepth)) };
 
