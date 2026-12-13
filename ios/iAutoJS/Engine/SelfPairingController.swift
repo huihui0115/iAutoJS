@@ -561,7 +561,7 @@ final class SelfPairingController: ObservableObject {
             }
             guard tryAcquireBusy() else { return }
             DispatchQueue.main.async { self.phase = .activating("正在通过本机 Lockdown 自动激活驱动...") }
-            runLockdownSelfActivation()
+            runLockdownSelfActivation(silentAuto: silentAuto)
             return
         }
 
@@ -706,7 +706,7 @@ final class SelfPairingController: ObservableObject {
         }
     }
 
-    private func runLockdownSelfActivation() {
+    private func runLockdownSelfActivation(silentAuto: Bool = false) {
         let pairPath = Self.lockdownPairingFilePath
         let pid = UInt32(SelfRunnerBridge.currentProcessID())
         let major = UInt8(clamping: DeviceMetricsCache.shared.snapshot.iosMajorVersion)
@@ -728,19 +728,6 @@ final class SelfPairingController: ObservableObject {
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
 
         DispatchQueue.global(qos: .userInitiated).async {
-            var builtinTunnelManager: NETunnelProviderManager?
-            if BuiltinLoopbackTunnel.shared.hasEmbeddedExtensionBundle {
-                let (tOk, mgr, _) = BuiltinLoopbackTunnel.shared.ensureConnectedSync(timeoutSeconds: silentAuto ? 8.0 : 18.0)
-                if tOk {
-                    builtinTunnelManager = mgr
-                }
-            }
-            defer {
-                if let mgr = builtinTunnelManager, BuiltinLoopbackTunnel.shared.autoDisconnectAfterActivate {
-                    BuiltinLoopbackTunnel.shared.disconnect(mgr)
-                }
-            }
-
             var finalRc: Int32 = 1
             var finalUuid = ""
             var finalErr = ""
@@ -766,6 +753,37 @@ final class SelfPairingController: ObservableObject {
                 finalErr = Self.readCStr(res.error)
                 iauto_result_free(&res)
                 if rc == 0 { break }
+            }
+
+            // 若常规通道未通且全权限单包内嵌了 TunnelProv.appex，则按需拉起内置 10.7.0.1 回环激活完即关
+            if finalRc != 0 && BuiltinLoopbackTunnel.shared.hasEmbeddedExtensionBundle {
+                let (tOk, mgr, _) = BuiltinLoopbackTunnel.shared.ensureConnectedSync(timeoutSeconds: silentAuto ? 8.0 : 18.0)
+                if tOk {
+                    defer {
+                        if let m = mgr, BuiltinLoopbackTunnel.shared.autoDisconnectAfterActivate {
+                            BuiltinLoopbackTunnel.shared.disconnect(m)
+                        }
+                    }
+                    var res = IAutoFFIResult()
+                    let rc = "10.7.0.1".withCString { hostC in
+                        pairPath.withCString { pathC in
+                            iauto_self_activate_lockdown(
+                                hostC,
+                                62078,
+                                pathC,
+                                pid,
+                                major,
+                                authorizedTrampoline,
+                                retainedCtx,
+                                &res
+                            )
+                        }
+                    }
+                    finalRc = rc
+                    finalUuid = Self.readCStr(res.session_uuid)
+                    finalErr = Self.readCStr(res.error)
+                    iauto_result_free(&res)
+                }
             }
             Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
 
