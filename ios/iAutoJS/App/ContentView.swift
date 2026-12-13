@@ -596,13 +596,30 @@ private struct ActivationTabView: View {
         NavigationView {
             List {
                 Section(
-                    header: Text("当前驱动与冷启动自动自激活状态"),
-                    footer: Text("v0.5.0 自动自激活机制：只要通过下方电脑激活器或 6 位码完成过一次配对，凭证将永久保存在本机沙盒。此后即使手动上滑结束 iAutoJS 后台，下次点开 App 时也会在 1~2 秒内全自动静默完成自激活（只要手机未关机重启过 DDI）。")
+                    header: Text("当前驱动与冷启动双通道自动自激活状态"),
+                    footer: Text("iOS 17.4~27 双通道自动自激活机制：苹果守护进程禁止手机普通网卡直连本机 49152 端口。本版内置双通道免插线自动激活：\n① 工作室/同Wi-Fi：电脑运行过一次激活器后会自动开启后台 :9101 无线反射服务，拔线杀后台重开 App 1秒自动激活（与小火箭 VPN 完美共存）；\n② 户外无电脑纯单机：开启免费 StosVPN / LocalDevVPN 或 Karing(10.7.0.1 回环)，重开 App 0.4秒纯离线单机自激活！")
                 ) {
                     row("自动化驱动", controller.driverName)
-                    row("6位码配对凭证", pairing.hasRpPairingFile ? "✅ 已保存 (支持重开自动激活)" : "未生成")
-                    row("电脑Lockdown凭证", pairing.hasLockdownPairingFile ? "✅ 已保存 (支持重开自动激活)" : "未导入")
+                    row("RemotePairing凭证", pairing.hasRpPairingFile ? "✅ 已保存 (支持重开自动激活)" : "未生成")
+                    row("电脑Lockdown凭证", pairing.hasLockdownPairingFile ? "✅ 已保存 (iOS 15~16)" : "未导入")
                     row("当前阶段", phaseDescription)
+                }
+
+                Section(
+                    header: Text("局域网无线反射主机 (:9101 免假VPN/与小火箭共存)"),
+                    footer: Text("首次插线运行电脑激活器时会自动填入电脑局域网 IP；以后若部署在云服务器或工控机上，也可直接填写服务器 IP。")
+                ) {
+                    HStack {
+                        Text("反射主机 IP")
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        TextField("如 192.168.9.100 (激活器自动同步)", text: $pairing.relayHostIP)
+                            .font(.system(size: 13, design: .monospaced))
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                    }
                 }
 
                 if case .pinCodeReady(let pin) = pairing.phase {

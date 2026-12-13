@@ -401,8 +401,100 @@ pub unsafe extern "C" fn iauto_self_activate_rp(
     }
 }
 
+async fn connect_via_socks5_relay(
+    proxy_addr: &str,
+    target_ip_str: &str,
+    target_port: u16,
+) -> Result<TcpStream, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(1600),
+        TcpStream::connect(proxy_addr),
+    )
+    .await
+    .map_err(|_| format!("连接局域网自激活反射服务 ({proxy_addr}) 超时"))?
+    .map_err(|e| format!("连接局域网自激活反射服务 ({proxy_addr}) 失败: {e}"))?;
+    let _ = stream.set_nodelay(true);
+
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .map_err(|e| format!("反射握手发送失败: {e}"))?;
+    let mut method_resp = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut method_resp))
+        .await
+        .map_err(|_| "反射服务握手超时".to_string())?
+        .map_err(|e| format!("反射握手读取失败: {e}"))?;
+    if method_resp != [0x05, 0x00] {
+        return Err(format!("反射服务握手响应异常: {method_resp:?}"));
+    }
+
+    let clean_target = target_ip_str.split('%').next().unwrap_or(target_ip_str);
+    let target_ip: IpAddr = clean_target
+        .parse()
+        .map_err(|e| format!("无效反射目标 IP ({clean_target}): {e}"))?;
+
+    let mut req = Vec::with_capacity(22);
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    match target_ip {
+        IpAddr::V4(v4) => {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        }
+    }
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| format!("反射目标请求发送失败: {e}"))?;
+
+    let mut resp_hdr = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut resp_hdr))
+        .await
+        .map_err(|_| "等待反射连接本机守护进程超时".to_string())?
+        .map_err(|e| format!("读取反射响应失败: {e}"))?;
+    if resp_hdr[0] != 0x05 || resp_hdr[1] != 0x00 {
+        return Err(format!(
+            "反射连接本机端口 {target_port} 被拒绝 (rep={})",
+            resp_hdr[1]
+        ));
+    }
+    let skip_len = match resp_hdr[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut dlen = [0u8; 1];
+            stream
+                .read_exact(&mut dlen)
+                .await
+                .map_err(|e| e.to_string())?;
+            (dlen[0] as usize) + 2
+        }
+        other => return Err(format!("未知的反射地址类型: {other}")),
+    };
+    let mut rest = vec![0u8; skip_len];
+    stream
+        .read_exact(&mut rest)
+        .await
+        .map_err(|e| format!("读取反射绑定地址失败: {e}"))?;
+
+    Ok(stream)
+}
+
 async fn connect_endpoint(host: &str, port: u16, scope_id: u32) -> Result<TcpStream, String> {
-    // 1. 尝试直接解析 IP（兼容 IPv6 link-local fe80::%en0 scope_id）
+    // 0. 支持局域网零插线单端口反射语法: "via:<proxy_ip>:<proxy_port>@<phone_ip>"
+    if let Some(spec) = host.strip_prefix("via:") {
+        if let Some((proxy_part, target_part)) = spec.split_once('@') {
+            return connect_via_socks5_relay(proxy_part.trim(), target_part.trim(), port).await;
+        }
+    }
+
+    // 1. 尝试直接解析 IP（兼容 10.7.0.1 虚拟回环与 IPv6 link-local fe80::%en0 scope_id）
     let clean_host = host.split('%').next().unwrap_or(host);
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
         let sock = match ip {
@@ -411,8 +503,18 @@ async fn connect_endpoint(host: &str, port: u16, scope_id: u32) -> Result<TcpStr
             }
             _ => SocketAddr::new(ip, port),
         };
-        if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(sock)).await {
-            return Ok(s);
+        let wait_dur = if clean_host == "10.7.0.1" {
+            Duration::from_millis(800)
+        } else {
+            Duration::from_millis(1500)
+        };
+        match tokio::time::timeout(wait_dur, TcpStream::connect(sock)).await {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
+            Ok(Err(e)) => return Err(format!("连接 {clean_host}:{port} 失败: {e}")),
+            Err(_) => return Err(format!("连接 {clean_host}:{port} 超时")),
         }
     }
 
@@ -428,7 +530,7 @@ async fn connect_endpoint(host: &str, port: u16, scope_id: u32) -> Result<TcpStr
                 v6.set_scope_id(scope_id);
             }
         }
-        match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
+        match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr)).await {
             Ok(Ok(s)) => return Ok(s),
             Ok(Err(e)) => last_err = e.to_string(),
             Err(_) => last_err = "连接超时".to_string(),
@@ -442,10 +544,26 @@ async fn establish_tunnel_port_and_key(
     port: u16,
     scope_id: u32,
     rpf: &mut RpPairingFile,
-) -> Result<(u16, Vec<u8>), String> {
+) -> Result<(u16, Vec<u8>, Box<dyn std::any::Any>), String> {
+    // 当目标端口是 49152 (_remotepairing._tcp 标准端口) 时，直接走 RPPairing 握手并保持控制连接存活直至隧道授权完成
+    if port == 49152 {
+        let direct_stream = connect_endpoint(host, port, scope_id).await?;
+        let rp_sock = RpPairingSocket::new(direct_stream);
+        let mut rpc = RemotePairingClient::new(rp_sock, "iAutoJS");
+        rpc.connect(rpf, || async { "000000".to_string() })
+            .await
+            .map_err(|e| format!("RPPairing 验证配对文件失败: {e}"))?;
+        let tunnel_port = rpc
+            .create_tcp_listener()
+            .await
+            .map_err(|e| format!("RPPairing create_tcp_listener 失败: {e}"))?;
+        let psk = rpc.encryption_key().to_vec();
+        return Ok((tunnel_port, psk, Box::new(rpc)));
+    }
+
     // 路线 A：标准 iOS _remoted._tcp (RSD -> untrusted.tunnelservice -> RemoteXpcClient -> RemotePairingClient)
     let first_stream = connect_endpoint(host, port, scope_id).await?;
-    if let Ok(Ok(hs)) = tokio::time::timeout(Duration::from_secs(5), RsdHandshake::new(first_stream)).await {
+    if let Ok(Ok(hs)) = tokio::time::timeout(Duration::from_secs(3), RsdHandshake::new(first_stream)).await {
         let ts = hs
             .services
             .get("com.apple.internal.dt.coredevice.untrusted.tunnelservice")
@@ -467,10 +585,11 @@ async fn establish_tunnel_port_and_key(
             .create_tcp_listener()
             .await
             .map_err(|e| format!("请求建立 CDTunnel 监听端口失败: {e}"))?;
-        return Ok((tunnel_port, rpc.encryption_key().to_vec()));
+        let psk = rpc.encryption_key().to_vec();
+        return Ok((tunnel_port, psk, Box::new(rpc)));
     }
 
-    // 路线 B：直接 RPPairing socket (_remotepairing._tcp)
+    // 路线 B：非 49152 端口但实际为 RPPairing socket (_remotepairing._tcp)
     let second_stream = connect_endpoint(host, port, scope_id).await?;
     let rp_sock = RpPairingSocket::new(second_stream);
     let mut rpc = RemotePairingClient::new(rp_sock, "iAutoJS");
@@ -481,7 +600,8 @@ async fn establish_tunnel_port_and_key(
         .create_tcp_listener()
         .await
         .map_err(|e| format!("RPPairing create_tcp_listener 失败: {e}"))?;
-    Ok((tunnel_port, rpc.encryption_key().to_vec()))
+    let psk = rpc.encryption_key().to_vec();
+    Ok((tunnel_port, psk, Box::new(rpc)))
 }
 
 async fn announce_dtx_capabilities<R: idevice::ReadWrite>(
@@ -636,7 +756,8 @@ async fn self_activate_rp_flow(
         .await
         .map_err(|e| format!("读取配对文件 {pairing_path} 失败: {e}"))?;
 
-    let (tunnel_port, psk) = establish_tunnel_port_and_key(&host, port, scope_id, &mut rpf).await?;
+    let (tunnel_port, psk, rpc_guard) =
+        establish_tunnel_port_and_key(&host, port, scope_id, &mut rpf).await?;
 
     let tunnel_stream = connect_endpoint(&host, tunnel_port, scope_id).await?;
     let tunnel = connect_tls_psk_tunnel_native(tunnel_stream, &psk)
@@ -694,10 +815,11 @@ async fn self_activate_rp_flow(
 
     let session_uuid = authorize_pid_over_dtx(&mut ctrl_client, &mut main_client, ios_major_version, target_pid, &auth_cb).await?;
 
-    // 保持 handle 直至授权回调完成后再释放
+    // 保持 handle 与 RPPairing 控制连接直至授权回调完成后再释放
     drop(ctrl_client);
     drop(main_client);
     drop(handle);
+    drop(rpc_guard);
 
     Ok((session_uuid, rsd_count))
 }
@@ -766,15 +888,15 @@ pub unsafe extern "C" fn iauto_self_activate_lockdown(
 }
 
 async fn open_lockdown_dtx(
-    ip: IpAddr,
+    host: &str,
     lockdown_port: u16,
     pf: &PairingFile,
     service_name: &str,
     label: &str,
 ) -> Result<RemoteServerClient<Box<dyn idevice::ReadWrite>>, String> {
-    let sock = TcpStream::connect(SocketAddr::new(ip, lockdown_port))
+    let sock = connect_endpoint(host, lockdown_port, 0)
         .await
-        .map_err(|e| format!("连接 lockdownd ({ip}:{lockdown_port}) 失败: {e}"))?;
+        .map_err(|e| format!("连接 lockdownd ({host}:{lockdown_port}) 失败: {e}"))?;
     let mut ld = LockdownClient::new(Idevice::new(Box::new(sock), label));
     let legacy = ld
         .start_session(pf)
@@ -786,7 +908,7 @@ async fn open_lockdown_dtx(
         .await
         .map_err(|e| format!("启动服务 {service_name} 失败 (请确认已挂载 DDI): {e}"))?;
 
-    let svc_sock = TcpStream::connect(SocketAddr::new(ip, svc_port))
+    let svc_sock = connect_endpoint(host, svc_port, 0)
         .await
         .map_err(|e| format!("连接服务端口 {svc_port} 失败: {e}"))?;
     let mut idev = Idevice::new(Box::new(svc_sock), label);
@@ -809,9 +931,6 @@ async fn self_activate_lockdown_flow(
     ios_major_version: u8,
     auth_cb: AuthCallback,
 ) -> Result<String, String> {
-    let ip: IpAddr = host
-        .parse()
-        .map_err(|e| format!("无效的 IP 地址 {host}: {e}"))?;
     let pf = PairingFile::read_from_file(&pairing_path)
         .map_err(|e| format!("解析 Lockdown 配对文件失败: {e}"))?;
 
@@ -821,8 +940,8 @@ async fn self_activate_lockdown_flow(
         "com.apple.testmanagerd.lockdown"
     };
 
-    let mut ctrl_client = open_lockdown_dtx(ip, port, &pf, svc_name, "iauto-ld-ctrl").await?;
-    let mut main_client = open_lockdown_dtx(ip, port, &pf, svc_name, "iauto-ld-main").await?;
+    let mut ctrl_client = open_lockdown_dtx(&host, port, &pf, svc_name, "iauto-ld-ctrl").await?;
+    let mut main_client = open_lockdown_dtx(&host, port, &pf, svc_name, "iauto-ld-main").await?;
 
     authorize_pid_over_dtx(
         &mut ctrl_client,

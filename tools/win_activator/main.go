@@ -67,6 +67,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	// 启动菜单时自动确保电脑后台 :9101 无线重开自激活反射守护就绪
+	{
+		py := locatePython(root)
+		srv := filepath.Join(root, "tools", "cloud_server_demo.py")
+		_ = exec.Command(py, srv, "--ensure-relay-daemon").Run()
+	}
+
 	// 支持命令行非交互直跑: iAutoJS-Activator.exe --auto 或 --studio
 	if len(os.Args) > 1 {
 		arg := os.Args[1]
@@ -85,11 +92,13 @@ func main() {
 		fmt.Println("╔══════════════════════════════════════════════════════════╗")
 		fmt.Println("║     iAutoJS v0.5.0 Windows 一键激活与脚本包服务器助手    ║")
 		fmt.Println("╠══════════════════════════════════════════════════════════╣")
+		fmt.Println("║  ⚡ 后台无线重开自激活反射镜 (:9101) 已自动静默就绪      ║")
+		fmt.Println("╠══════════════════════════════════════════════════════════╣")
 		fmt.Println("║  [1] ⚡ 一键激活手机脱机驱动 (自动写入杀后台重开自激活)  ║")
 		fmt.Println("║  [2] 💻 一键激活 + 打开电脑可视化 Web Studio (USB零延迟) ║")
-		fmt.Println("║  [3] 📦 启动本机脚本包编号下载 & 云控测试服务器 (:9100)  ║")
+		fmt.Println("║  [3] 📦 启动脚本包编号下载 & 云控 & 反射服务器 (:9100)   ║")
 		fmt.Println("║  [4] 🔍 运行 Stage 0 完整真机底层协议体检报告            ║")
-		fmt.Println("║  [0] 退出程序                                            ║")
+		fmt.Println("║  [0] 退出程序 (后台 :9101 无线自激活守护保持常驻)        ║")
 		fmt.Println("╚══════════════════════════════════════════════════════════╝")
 		fmt.Print("请输入选项编号 (直接按回车默认执行 [1]): ")
 

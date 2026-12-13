@@ -225,6 +225,25 @@ final class SelfPairingController: ObservableObject {
     @Published private(set) var hasRpPairingFile: Bool = false
     @Published private(set) var hasLockdownPairingFile: Bool = false
     @Published var manualEndpoint: String = ""
+    @Published var relayHostIP: String = UserDefaults.standard.string(forKey: SelfPairingController.relayHostIPKey) ?? "" {
+        didSet {
+            let trimmed = relayHostIP.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed != relayHostIP {
+                relayHostIP = trimmed
+                return
+            }
+            UserDefaults.standard.set(trimmed, forKey: Self.relayHostIPKey)
+        }
+    }
+    @Published var relayPort: Int = {
+        let p = UserDefaults.standard.integer(forKey: SelfPairingController.relayPortKey)
+        return (p > 0 && p <= 65535) ? p : 9101
+    }() {
+        didSet {
+            let safePort = (relayPort > 0 && relayPort <= 65535) ? relayPort : 9101
+            UserDefaults.standard.set(safePort, forKey: Self.relayPortKey)
+        }
+    }
 
     private weak var appController: AppController?
     private var netService: NetService?
@@ -391,8 +410,54 @@ final class SelfPairingController: ObservableObject {
     }
 
     private static let cachedRpPortKey = "com.iautojs.rp.cachedPort"
+    private static let relayHostIPKey = "com.iautojs.rp.relayHostIP"
+    private static let relayPortKey = "com.iautojs.rp.relayPort"
 
-    /// 执行免电脑、免 VPN 本机自激活（支持 App 冷启动自动静默调用；优先走 RemotePairing 纯软件 CDTunnel，支持无 mDNS 缓存端口直连回退与传统 Lockdown 回退）
+    /// 更新局域网零插线自激活反射主机配置（由电脑一键激活器在插线激活时自动同步写入）
+    func updateRelayConfig(hostIP: String, port: Int = 9101) {
+        let cleanHost = hostIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safePort = (port > 0 && port <= 65535) ? port : 9101
+        DispatchQueue.main.async {
+            if !cleanHost.isEmpty {
+                self.relayHostIP = cleanHost
+            }
+            self.relayPort = safePort
+        }
+        LogStore.shared.info("已更新局域网无线自激活反射主机: \(cleanHost):\(safePort)")
+    }
+
+    /// 收集所有可用的局域网单端口 SOCKS5 自激活反射通道 ("via:<host>:<port>@<phoneWiFiIP>")
+    private func buildRelayHostSpecs(localWiFiIP: String) -> [String] {
+        guard !localWiFiIP.isEmpty && localWiFiIP != "127.0.0.1" else { return [] }
+        let port = (relayPort > 0 && relayPort <= 65535) ? relayPort : 9101
+        var hosts: [String] = []
+
+        let explicitHost = relayHostIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicitHost.isEmpty {
+            hosts.append(explicitHost)
+        }
+
+        if let pkgURLStr = appController?.packageStore.packageServerBaseURL,
+           let u = URL(string: pkgURLStr),
+           let h = u.host, !h.isEmpty {
+            let isDefaultPlaceholder = (h == "192.168.1.100" && !localWiFiIP.hasPrefix("192.168.1."))
+            if h != "127.0.0.1" && h != "localhost" && !isDefaultPlaceholder && !hosts.contains(h) {
+                hosts.append(h)
+            }
+        }
+
+        if let cloudURLStr = appController?.cloudAgent.serverURL,
+           let u = URL(string: cloudURLStr),
+           let h = u.host, !h.isEmpty {
+            if h != "127.0.0.1" && h != "localhost" && !hosts.contains(h) {
+                hosts.append(h)
+            }
+        }
+
+        return hosts.map { "via:\($0):\(port)@\(localWiFiIP)" }
+    }
+
+    /// 执行双通道免插线本机自激活（支持 App 冷启动自动静默调用：优先走 10.7.0.1 单机虚拟回环 + 局域网 :9101 零插线自动反射，兼容小火箭共存）
     func startOnDeviceSelfActivation(silentAuto: Bool = false) {
         guard !isBusy else { return }
         if appController?.jsRuntime.driver.isActive == true { return }
@@ -401,48 +466,64 @@ final class SelfPairingController: ObservableObject {
         if FileManager.default.fileExists(atPath: Self.rpPairingFilePath) {
             guard tryAcquireBusy() else { return }
             DispatchQueue.main.async { self.phase = .activating("正在自动连接本机驱动服务...") }
-            LogStore.shared.info(silentAuto ? "检测到本地 RemotePairing 凭证，正在后台全自动自激活驱动..." : "开始免电脑本机自激活 (纯软件 CDTunnel)...")
+            LogStore.shared.info(silentAuto ? "检测到本地 RemotePairing 凭证，正在后台全自动自激活驱动..." : "开始免插线本机自激活 (双通道 CDTunnel)...")
 
             if let manual = parseManualEndpoint(manualEndpoint) {
                 runRpSelfActivationCandidates([(manual.0, manual.1, if_nametoindex("en0"))], silentAuto: silentAuto)
                 return
             }
 
+            let wifiIP = SelfRunnerBridge.localWiFiIPAddress()
             let resolver = RemotedBonjourResolver()
             self.bonjourResolver = resolver
-            resolver.discover(preferLocalIPv4: SelfRunnerBridge.localWiFiIPAddress(), timeout: 4.2) { [weak self] ep in
+            resolver.discover(preferLocalIPv4: wifiIP, timeout: 2.2) { [weak self] ep in
                 guard let self = self else { return }
                 self.bonjourResolver = nil
 
-                var candidates: [(String, UInt16, UInt32)] = []
-                if let ep = ep {
-                    LogStore.shared.info("已锁定本机服务 \(ep.serviceType) -> [\(ep.host)]:\(ep.port)")
-                    candidates.append((ep.host, ep.port, ep.scopeId))
-                }
-
-                // 补充无 mDNS 直连候选（上次成功缓存的 remoted 端口 + 默认 49152 端口），应对路由器 AP 隔离或户外 4G/5G 环境
                 let ifaceInfo = SelfRunnerBridge.localNetworkInterfaceAddresses()
                 let en0V6 = (ifaceInfo["en0IPv6"] as? String) ?? ""
                 let en0Scope = ((ifaceInfo["en0ScopeId"] as? NSNumber)?.uint32Value) ?? if_nametoindex("en0")
-                let wifiIP = SelfRunnerBridge.localWiFiIPAddress()
+                let latestWiFiIP = SelfRunnerBridge.localWiFiIPAddress()
 
-                var fallbackPorts: [UInt16] = []
+                // 整理本机 RemotePairing 目标端口列表（优先 49152 与 Bonjour 实测发现端口）
+                var rpPorts: [UInt16] = [UInt16(49152)]
+                if let ep = ep {
+                    LogStore.shared.info("已锁定本机服务 \(ep.serviceType) -> [\(ep.host)]:\(ep.port)")
+                    if !rpPorts.contains(ep.port) {
+                        rpPorts.insert(ep.port, at: 0)
+                    }
+                }
                 let savedPort = UserDefaults.standard.integer(forKey: Self.cachedRpPortKey)
-                if savedPort > 0 && savedPort <= 65535 {
-                    fallbackPorts.append(UInt16(savedPort))
-                }
-                if !fallbackPorts.contains(UInt16(49152)) {
-                    fallbackPorts.append(UInt16(49152))
+                if savedPort > 0 && savedPort <= 65535 && !rpPorts.contains(UInt16(savedPort)) {
+                    rpPorts.append(UInt16(savedPort))
                 }
 
-                for p in fallbackPorts {
+                var candidates: [(String, UInt16, UInt32)] = []
+
+                // 通道 1：户外/纯单机 10.7.0.1 虚拟网卡回环（开启 StosVPN / LocalDevVPN / Karing 10.7.0.1 时 0.4s 纯离线秒激活）
+                for p in rpPorts {
+                    candidates.append(("10.7.0.1", p, UInt32(0)))
+                }
+
+                // 通道 2：工作室/局域网 :9101 零插线单端口 SOCKS5 自动反射（绕过 iOS 17.4~27 本机网卡自回环拦截，与小火箭 VPN 100% 共存）
+                let relaySpecs = self.buildRelayHostSpecs(localWiFiIP: latestWiFiIP)
+                for spec in relaySpecs {
+                    for p in rpPorts {
+                        candidates.append((spec, p, UInt32(0)))
+                    }
+                }
+
+                // 通道 3：本机网卡直连兜底（兼容未拦截本机回环的系统版本）
+                if let ep = ep {
+                    candidates.append((ep.host, ep.port, ep.scopeId))
+                }
+                for p in rpPorts {
                     if !en0V6.isEmpty {
                         candidates.append((en0V6, p, en0Scope))
                     }
-                    if wifiIP != "127.0.0.1" {
-                        candidates.append((wifiIP, p, en0Scope))
+                    if latestWiFiIP != "127.0.0.1" {
+                        candidates.append((latestWiFiIP, p, en0Scope))
                     }
-                    candidates.append(("::1", p, UInt32(0)))
                     candidates.append(("127.0.0.1", p, UInt32(0)))
                 }
 
@@ -450,19 +531,11 @@ final class SelfPairingController: ObservableObject {
                 var uniqueCandidates: [(String, UInt16, UInt32)] = []
                 var seen = Set<String>()
                 for c in candidates {
-                    let key = "\(c.0):\(c.1)"
+                    let key = "\(c.0)|\(c.1)"
                     if !seen.contains(key) {
                         seen.insert(key)
                         uniqueCandidates.append(c)
                     }
-                }
-
-                if uniqueCandidates.isEmpty {
-                    self.releaseBusy()
-                    let msg = "未发现本机 _remoted._tcp 服务（请确认手机已开启开发者模式并在弹窗中允许本地网络权限）"
-                    if !silentAuto { LogStore.shared.warn(msg) }
-                    DispatchQueue.main.async { self.phase = silentAuto ? .idle : .failed(msg) }
-                    return
                 }
 
                 DispatchQueue.main.async {
@@ -510,6 +583,7 @@ final class SelfPairingController: ObservableObject {
             var finalSvcCount: Int32 = 0
             var finalErr = ""
             var hitPort: UInt16 = 0
+            var hitChannel = ""
 
             for (host, port, scopeId) in candidates {
                 var res = IAutoFFIResult()
@@ -538,9 +612,13 @@ final class SelfPairingController: ObservableObject {
                     finalUuid = uuid
                     finalSvcCount = svcCount
                     hitPort = port
+                    hitChannel = host.hasPrefix("via:") ? "局域网反射" : (host == "10.7.0.1" ? "单机10.7.0.1" : "本机直连")
                     break
-                } else if finalErr.isEmpty && !errText.isEmpty {
-                    finalErr = errText
+                } else if !errText.isEmpty {
+                    // 优先记录反射或关键协议错误信息
+                    if host.hasPrefix("via:") || finalErr.isEmpty {
+                        finalErr = errText
+                    }
                 }
             }
 
@@ -552,11 +630,15 @@ final class SelfPairingController: ObservableObject {
                     if hitPort > 0 {
                         UserDefaults.standard.set(Int(hitPort), forKey: Self.cachedRpPortKey)
                     }
-                    let msg = "本机全自动自激活成功 (RSD服务:\(finalSvcCount), Session:\(finalUuid.prefix(8)))"
+                    let msg = "全自动自激活成功 [\(hitChannel)] (RSD:\(finalSvcCount), Session:\(finalUuid.prefix(8)))"
                     LogStore.shared.info(msg)
                     self.phase = .activated(msg)
                 } else {
-                    let msg = finalErr.isEmpty ? "本机自激活未连通 (code=\(finalRc))" : finalErr
+                    let hint = self.relayHostIP.isEmpty
+                        ? "请电脑插线运行一次新版激活器(自动开启9101无线反射)，或手机开启 StosVPN(10.7.0.1) 单机回环"
+                        : "请确认电脑端激活器/服务器(\(self.relayHostIP):\(self.relayPort))在线且同Wi-Fi，或户外开启 StosVPN(10.7.0.1)"
+                    let raw = finalErr.isEmpty ? "code=\(finalRc)" : finalErr
+                    let msg = "\(raw)（提示：iOS 17.4~27 禁止普通网卡自连，\(hint)）"
                     if !silentAuto {
                         LogStore.shared.error("本机自激活失败: \(msg)")
                         self.phase = .failed(msg)
@@ -575,13 +657,18 @@ final class SelfPairingController: ObservableObject {
         let major = UInt8(clamping: DeviceMetricsCache.shared.snapshot.iosMajorVersion)
         let manual = parseManualEndpoint(manualEndpoint)
         let wifiIP = SelfRunnerBridge.localWiFiIPAddress()
-        let candidates: [(String, UInt16)]
+        var candidates: [(String, UInt16)] = []
         if let manualEp = manual {
             candidates = [manualEp]
-        } else if wifiIP != "127.0.0.1" {
-            candidates = [("127.0.0.1", UInt16(62078)), (wifiIP, UInt16(62078))]
         } else {
-            candidates = [("127.0.0.1", UInt16(62078))]
+            candidates.append(("10.7.0.1", UInt16(62078)))
+            for spec in buildRelayHostSpecs(localWiFiIP: wifiIP) {
+                candidates.append((spec, UInt16(62078)))
+            }
+            candidates.append(("127.0.0.1", UInt16(62078)))
+            if wifiIP != "127.0.0.1" {
+                candidates.append((wifiIP, UInt16(62078)))
+            }
         }
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
 
@@ -681,7 +768,7 @@ final class SelfPairingController: ObservableObject {
                 return (hostPart, p)
             }
         }
-        return nil
+        return (trimmed, UInt16(49152))
     }
 
     private func pushLocalNotification(id: String, title: String, body: String) {
@@ -713,7 +800,9 @@ final class SelfPairingController: ObservableObject {
             "busy": isBusy,
             "hasRpPairingFile": hasRpPairingFile,
             "hasLockdownPairingFile": hasLockdownPairingFile,
-            "rpPath": Self.rpPairingFilePath
+            "rpPath": Self.rpPairingFilePath,
+            "relayHostIP": relayHostIP,
+            "relayPort": relayPort
         ]
     }
 

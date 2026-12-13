@@ -14,9 +14,14 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import mimetypes
+import os
+import socket
 import struct
+import subprocess
+import sys
 import time
 import urllib.parse
 import uuid
@@ -310,34 +315,272 @@ def sys_input_line() -> Optional[str]:
         return None
 
 
-async def main_async(host: str, port: int, packages_dir: Path, no_repl: bool = False) -> None:
+def _normalize_ip_str(raw_ip: str) -> str:
+    clean = raw_ip.split("%", 1)[0].strip()
+    try:
+        obj = ipaddress.ip_address(clean)
+        if isinstance(obj, ipaddress.IPv6Address) and obj.ipv4_mapped:
+            return str(obj.ipv4_mapped)
+        return str(obj)
+    except ValueError:
+        return clean
+
+
+def _is_allowed_relay_target(peer_ip_str: str, target_ip_str: str, target_port: int) -> bool:
+    """安全边界：仅允许反射回请求手机自身 IP 或局域网私网设备端口，严禁转发公网或服务器敏感端口"""
+    if target_port <= 0 or target_port > 65535:
+        return False
+    norm_peer = _normalize_ip_str(peer_ip_str)
+    norm_target = _normalize_ip_str(target_ip_str)
+    try:
+        t_ip = ipaddress.ip_address(norm_target)
+    except ValueError:
+        return False
+    if t_ip.is_loopback or t_ip.is_unspecified or t_ip.is_multicast:
+        return False
+    if norm_target == norm_peer:
+        return True
+    # 兼容多子网/路由器 NAT 下的局域网群控手机反射，但禁止访问公网及常见宿主机管理端口
+    if t_ip.is_private and target_port not in (22, 135, 139, 445, 3389, 9100, 9101):
+        return True
+    return False
+
+
+async def _pipe_tcp_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            writer.write(chunk)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def handle_self_activate_relay_client(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    quiet: bool = False,
+) -> None:
+    """
+    iOS 17.4 ~ iOS 27+ 零插线重开自激活单端口 SOCKS5 反射器 (:9101)
+    解决苹果 remotepairingdeviced:49152 拒绝手机本机普通网卡 IP 自连的限制，无需开启假 VPN，与小火箭 100% 共存！
+    """
+    peer_info = writer.get_extra_info("peername")
+    peer_ip = str(peer_info[0]) if isinstance(peer_info, (tuple, list)) and peer_info else ""
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+
+    up_writer: Optional[asyncio.StreamWriter] = None
+    try:
+        greeting = await asyncio.wait_for(reader.readexactly(2), timeout=4.0)
+        ver, nmethods = greeting[0], greeting[1]
+        if ver != 0x05 or nmethods <= 0:
+            return
+        await asyncio.wait_for(reader.readexactly(nmethods), timeout=4.0)
+        writer.write(b"\x05\x00")
+        await writer.drain()
+
+        req_hdr = await asyncio.wait_for(reader.readexactly(4), timeout=5.0)
+        r_ver, cmd, _rsv, atyp = req_hdr[0], req_hdr[1], req_hdr[2], req_hdr[3]
+        if r_ver != 0x05 or cmd != 0x01:
+            writer.write(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+            await writer.drain()
+            return
+
+        if atyp == 0x01:
+            target_ip = str(ipaddress.IPv4Address(await asyncio.wait_for(reader.readexactly(4), timeout=4.0)))
+        elif atyp == 0x04:
+            target_ip = str(ipaddress.IPv6Address(await asyncio.wait_for(reader.readexactly(16), timeout=4.0)))
+        elif atyp == 0x03:
+            dlen = (await asyncio.wait_for(reader.readexactly(1), timeout=4.0))[0]
+            target_ip = (await asyncio.wait_for(reader.readexactly(dlen), timeout=4.0)).decode("utf-8", errors="replace")
+        else:
+            writer.write(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+            await writer.drain()
+            return
+
+        target_port = struct.unpack("!H", await asyncio.wait_for(reader.readexactly(2), timeout=4.0))[0]
+
+        if not _is_allowed_relay_target(peer_ip, target_ip, target_port):
+            if not quiet:
+                print(f"⚠️ [反射拦截] 拒绝非本机自激活目标: {peer_ip} -> {target_ip}:{target_port}")
+            writer.write(b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00")
+            await writer.drain()
+            return
+
+        try:
+            up_reader, up_writer = await asyncio.wait_for(
+                asyncio.open_connection(_normalize_ip_str(target_ip), target_port),
+                timeout=4.0,
+            )
+        except Exception as conn_exc:
+            if not quiet:
+                print(f"⚠️ [反射连接失败] {target_ip}:{target_port} -> {conn_exc}")
+            writer.write(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+            await writer.drain()
+            return
+
+        up_sock = up_writer.get_extra_info("socket")
+        if up_sock is not None:
+            try:
+                up_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+
+        writer.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        await writer.drain()
+        if not quiet:
+            tag = "RPPairing握手" if target_port == 49152 else f"CDTunnel隧道({target_port})"
+            print(f"⚡ [无线重开自激活反射] 手机 {_normalize_ip_str(peer_ip)} -> {target_ip}:{target_port} [{tag}] 已接通")
+
+        await asyncio.gather(
+            _pipe_tcp_stream(reader, up_writer),
+            _pipe_tcp_stream(up_reader, writer),
+            return_exceptions=True,
+        )
+    except Exception:
+        pass
+    finally:
+        if up_writer is not None:
+            try:
+                up_writer.close()
+            except Exception:
+                pass
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+def is_local_port_listening(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_relay_daemon_in_background(relay_port: int = 9101) -> bool:
+    """在电脑后台静默启动零弹窗 :9101 无线重开自激活反射守护进程（若已运行则直接返回 True）"""
+    if is_local_port_listening(relay_port):
+        return True
+    creation_flags = 0
+    if os.name == "nt":
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        )
+    try:
+        subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--relay-only",
+                "--relay-port",
+                str(relay_port),
+                "--quiet",
+            ],
+            cwd=str(PROJECT_ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creation_flags,
+            close_fds=True,
+        )
+        for _ in range(12):
+            if is_local_port_listening(relay_port):
+                return True
+            time.sleep(0.1)
+    except Exception:
+        pass
+    return is_local_port_listening(relay_port)
+
+
+async def relay_only_async(host: str, relay_port: int, quiet: bool = False) -> None:
+    relay_srv = await asyncio.start_server(
+        lambda r, w: handle_self_activate_relay_client(r, w, quiet=quiet),
+        host,
+        relay_port,
+    )
+    if not quiet:
+        print(f"⚡ iAutoJS 无线重开自激活反射服务已启动: {host}:{relay_port}")
+    async with relay_srv:
+        await relay_srv.serve_forever()
+
+
+async def main_async(host: str, port: int, relay_port: int, packages_dir: Path, no_repl: bool = False) -> None:
     packages_dir.mkdir(parents=True, exist_ok=True)
     server = await asyncio.start_server(
         lambda r, w: handle_client(r, w, packages_dir),
         host,
         port,
     )
+    relay_srv = None
+    relay_status = f"已在后台守护运行 (:{relay_port})"
+    try:
+        relay_srv = await asyncio.start_server(
+            lambda r, w: handle_self_activate_relay_client(r, w, quiet=False),
+            host,
+            relay_port,
+        )
+        relay_status = f"随本服同步开启 (:{relay_port})"
+    except OSError:
+        pass
+
     pkgs = list_hosted_packages(packages_dir)
     print("==========================================================================")
-    print(f" ☁️ iAutoJS v0.5.0 脚本包编号下载 & 云控服务器已启动！")
+    print(f" ☁️ iAutoJS v0.5.0 脚本包编号下载 & 云控 & 无线自激活反射服务器已启动！")
     print(f" 📦 手机输编号下载地址 : http://<服务器IP>:{port}  (托管目录: {packages_dir}, 现有 {len(pkgs)} 个包)")
     print(f" 🔗 手机群控 WebSocket : ws://<服务器IP>:{port}/ws/v1/agent")
+    print(f" ⚡ 杀后台无线自激活镜 : {relay_status} (同Wi-Fi重开App 1秒自动激活)")
     print("==========================================================================")
     if not no_repl:
         asyncio.create_task(interactive_console(packages_dir))
-    async with server:
-        await server.serve_forever()
+    if relay_srv is not None:
+        async with server, relay_srv:
+            await asyncio.gather(server.serve_forever(), relay_srv.serve_forever())
+    else:
+        async with server:
+            await server.serve_forever()
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="iAutoJS v0.5.0 脚本包编号下载与云控群控服务器")
+    ap = argparse.ArgumentParser(description="iAutoJS v0.5.0 脚本包编号下载、云控群控与无线自激活反射服务器")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=9100)
+    ap.add_argument("--relay-port", type=int, default=9101, help="iOS 17.4~27 无线重开自激活单端口 SOCKS5 反射端口")
+    ap.add_argument("--relay-only", action="store_true", help="仅运行轻量无线自激活反射服务 (:9101)")
+    ap.add_argument("--ensure-relay-daemon", action="store_true", help="确保后台 :9101 自激活反射守护已启动并立即退出")
+    ap.add_argument("--quiet", action="store_true", help="静默运行不输出日志")
     ap.add_argument("--packages-dir", default=str(PACKAGES_ROOT), help="托管打包脚本文件夹的根目录")
     ap.add_argument("--no-repl", action="store_true", help="后台守护模式（不读取交互式 stdin）")
     args = ap.parse_args()
+    if args.ensure_relay_daemon:
+        ok = ensure_relay_daemon_in_background(args.relay_port)
+        return 0 if ok else 1
     try:
-        asyncio.run(main_async(args.host, args.port, Path(args.packages_dir).resolve(), no_repl=args.no_repl))
+        if args.relay_only:
+            asyncio.run(relay_only_async(args.host, args.relay_port, quiet=args.quiet))
+        else:
+            asyncio.run(
+                main_async(
+                    args.host,
+                    args.port,
+                    args.relay_port,
+                    Path(args.packages_dir).resolve(),
+                    no_repl=args.no_repl,
+                )
+            )
     except KeyboardInterrupt:
         pass
     return 0

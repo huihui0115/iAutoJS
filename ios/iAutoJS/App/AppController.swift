@@ -78,6 +78,11 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
+        pairingController.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
         refreshDeviceState()
         localServer.start()
 

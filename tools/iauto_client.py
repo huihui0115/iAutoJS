@@ -27,6 +27,9 @@ CONFIG_FILE = SNAP_DIR / "connection.json"
 
 BINARY_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".m4v", ".plist", ".bin"}
 
+# 局域网与本地 USB 转发请求强制直连，避免被电脑 Clash/V2Ray 系统 HTTP 代理劫持导致超时
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def load_connection_config() -> Dict[str, Any]:
     if CONFIG_FILE.exists():
@@ -49,7 +52,7 @@ def _http_status_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
     url = f"http://{host}:{port}/api/status"
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return False
             data = json.loads(resp.read().decode("utf-8"))
@@ -61,35 +64,42 @@ def _http_status_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
 def _detect_usb_udid() -> Optional[str]:
     try:
         import asyncio
-        from pymobiledevice3.usbmux import list_devices
-        devs = asyncio.run(list_devices())
-        if not devs:
-            return None
-        usb = [d for d in devs if d.is_usb]
-        return (usb[0] if usb else devs[0]).serial
-    except Exception:
         try:
-            env = os.environ.copy()
-            env["PYTHONIOENCODING"] = "utf-8"
-            env["NO_COLOR"] = "1"
-            res = subprocess.run(
-                [sys.executable, "-m", "pymobiledevice3", "usbmux", "list"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=6,
-                env=env,
-            )
-            if res.returncode != 0:
+            asyncio.get_running_loop()
+            in_running_loop = True
+        except RuntimeError:
+            in_running_loop = False
+        if not in_running_loop:
+            from pymobiledevice3.usbmux import list_devices
+            devs = asyncio.run(list_devices())
+            if not devs:
                 return None
-            devs_json = json.loads(res.stdout or "[]")
-            if not devs_json:
-                return None
-            usb_j = [d for d in devs_json if str(d.get("ConnectionType", "")).upper() == "USB"]
-            return (usb_j[0] if usb_j else devs_json[0]).get("UniqueDeviceID")
-        except Exception:
+            usb = [d for d in devs if d.is_usb]
+            return (usb[0] if usb else devs[0]).serial
+    except Exception:
+        pass
+    try:
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["NO_COLOR"] = "1"
+        res = subprocess.run(
+            [sys.executable, "-m", "pymobiledevice3", "usbmux", "list"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+            env=env,
+        )
+        if res.returncode != 0:
             return None
+        devs_json = json.loads(res.stdout or "[]")
+        if not devs_json:
+            return None
+        usb_j = [d for d in devs_json if str(d.get("ConnectionType", "")).upper() == "USB"]
+        return (usb_j[0] if usb_j else devs_json[0]).get("UniqueDeviceID")
+    except Exception:
+        return None
 
 
 def _strip_js_comments(code: str) -> str:
@@ -214,7 +224,7 @@ class IAutoClient:
                 data = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 headers["Content-Type"] = "application/json; charset=utf-8"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
             return resp.read(), resp.headers.get("Content-Type", "")
 
     def request_json(self, method: str, path: str, body: Any = None, timeout: int = 25) -> Dict[str, Any]:

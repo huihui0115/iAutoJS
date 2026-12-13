@@ -67,13 +67,52 @@ def pmd3_run(*args: str, timeout: int = 30) -> subprocess.CompletedProcess:
     )
 
 
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+RELAY_DEFAULT_PORT = 9101
+
+
 def http_json(port: int, method: str, path: str, body: Optional[dict] = None, timeout: int = 20) -> Any:
     url = f"http://127.0.0.1:{port}{path}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if data else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def detect_pc_lan_ip_for_phone(phone_wifi_ip: str) -> str:
+    """根据手机 Wi-Fi 网段精准选择电脑同网段物理网卡 IP（免疫 WSL/VMware/Clash TUN 虚拟网卡干扰）"""
+    targets = []
+    if phone_wifi_ip and phone_wifi_ip != "127.0.0.1":
+        targets.append((phone_wifi_ip, 8900))
+    targets.append(("223.5.5.5", 53))
+    for host, port in targets:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((host, port))
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                    return ip
+        except Exception:
+            pass
+    return ""
+
+
+def ensure_local_relay_daemon(relay_port: int = RELAY_DEFAULT_PORT) -> bool:
+    """确保电脑后台静默运行 :9101 无线重开自激活反射服务"""
+    try:
+        from cloud_server_demo import ensure_relay_daemon_in_background
+        return ensure_relay_daemon_in_background(relay_port)
+    except Exception:
+        cloud_script = Path(__file__).resolve().parent / "cloud_server_demo.py"
+        if not cloud_script.is_file():
+            return False
+        res = subprocess.run(
+            [sys.executable, str(cloud_script), "--ensure-relay-daemon", "--relay-port", str(relay_port)],
+            capture_output=True,
+            timeout=6,
+        )
+        return res.returncode == 0
 
 
 async def detect_device_and_bundle(udid: str, bundle_id: str) -> Tuple[str, str, dict, Optional[dict], Optional[bytes]]:
@@ -174,11 +213,33 @@ def ensure_ddi_mounted(udid: str) -> None:
 def sync_pairing_record_to_phone(
     udid: str,
     local_port: int,
+    phone_wifi_ip: str = "",
     pair_record: Optional[dict] = None,
     rp_plist_bytes: Optional[bytes] = None,
 ) -> None:
-    """将 Lockdown 凭证与 iOS 17-27 免 6 位码 RemotePairing 凭证同步写入手机沙盒，实现拔线后杀后台重开 100% 全自动自激活！"""
+    """将 Lockdown 凭证、iOS 17-27 免 6 位码 RemotePairing 凭证及电脑 :9101 无线反射配置同步写入手机，实现拔线杀后台重开 100% 全自动自激活！"""
     import plistlib
+
+    # 0. 自动启动电脑后台静默 :9101 无线自激活反射守护，并将电脑局域网 IP 同步进手机
+    relay_ok = ensure_local_relay_daemon(RELAY_DEFAULT_PORT)
+    pc_lan_ip = detect_pc_lan_ip_for_phone(phone_wifi_ip)
+    if pc_lan_ip:
+        try:
+            http_json(
+                local_port,
+                "POST",
+                "/api/pair/relay-config",
+                {
+                    "relayHostIP": pc_lan_ip,
+                    "relayPort": RELAY_DEFAULT_PORT,
+                    "packageServerURL": f"http://{pc_lan_ip}:9100",
+                },
+                timeout=6,
+            )
+            if relay_ok:
+                print(f"      ✓ 已启动电脑后台无线自激活反射守护 ({pc_lan_ip}:{RELAY_DEFAULT_PORT}) 并同步至手机！")
+        except Exception:
+            pass
 
     # 1. 写入 iOS 17 ~ 27 纯软件 CDTunnel 自激活核心凭证 (rp_pairing_file.plist)
     if rp_plist_bytes:
@@ -189,7 +250,7 @@ def sync_pairing_record_to_phone(
                 headers={"Content-Type": "application/octet-stream"},
                 method="POST",
             )
-            with urllib.request.urlopen(req_rp, timeout=8) as resp:
+            with _DIRECT_HTTP_OPENER.open(req_rp, timeout=8) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
                 if res.get("ok"):
                     print("      ✓ 已免 6 位码自动写入 iOS 17~27 本机自激活凭证 (rp_pairing_file)！")
@@ -214,7 +275,7 @@ def sync_pairing_record_to_phone(
             headers={"Content-Type": "application/octet-stream"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with _DIRECT_HTTP_OPENER.open(req, timeout=8) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             if res.get("ok") and not rp_plist_bytes:
                 print("      ✓ 已自动将永久自激活配对凭证写入手机沙盒（后续杀后台重开 App 将自动激活）！")
@@ -263,7 +324,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
         wifi_ip = status.get("wifiIP", "127.0.0.1")
         app_ver = status.get("appVersion", "0.5.0")
         print(f"      ✓ 已握手 iAutoJS v{app_ver} | PID={pid} | 手机 Wi-Fi IP={wifi_ip}")
-        sync_pairing_record_to_phone(udid, local_port, pair_record, rp_plist_bytes)
+        sync_pairing_record_to_phone(udid, local_port, wifi_ip, pair_record, rp_plist_bytes)
 
         if status.get("driverActive"):
             print("      ⚡ 检测到当前进程已完成激活，正在执行脱机原生节点树校验...")

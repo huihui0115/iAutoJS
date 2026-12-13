@@ -503,6 +503,25 @@ final class LocalServer: ObservableObject {
             let kind = query["kind"] ?? "rp"
             let ok = controller.pairingController.importPairingFile(data: bodyData, kind: kind)
             sendJSON(connection: connection, object: ["ok": ok])
+        case ("POST", "/api/pair/relay-config"):
+            let hostIP = (jsonBody?["relayHostIP"] as? String) ?? ""
+            let port = (jsonBody?["relayPort"] as? Int) ?? 9101
+            controller.pairingController.updateRelayConfig(hostIP: hostIP, port: port)
+            if let pkgSrv = (jsonBody?["packageServerURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !pkgSrv.isEmpty {
+                let currentSrv = controller.packageStore.packageServerBaseURL
+                if currentSrv.isEmpty || currentSrv == "http://192.168.1.100:9100" {
+                    DispatchQueue.main.async {
+                        self.controller.packageStore.packageServerBaseURL = pkgSrv
+                    }
+                }
+            }
+            sendJSON(connection: connection, object: [
+                "ok": true,
+                "relayHostIP": hostIP,
+                "relayPort": port,
+                "packageServerURL": controller.packageStore.packageServerBaseURL
+            ])
 
         // 加密脚本包管理（按编号下载 / 局域网推送安装 / 参数读取与保存 / 运行）与 VS Code 工程局域网直发调试
         case ("GET", "/api/packages"):
