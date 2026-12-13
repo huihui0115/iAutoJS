@@ -228,7 +228,7 @@ pub unsafe extern "C" fn iauto_pair_run_host(
         ctx,
     };
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
@@ -342,6 +342,7 @@ pub unsafe extern "C" fn iauto_self_activate_rp(
     scope_id: u32,
     pairing_file_path: *const c_char,
     target_pid: u32,
+    ios_major_version: u8,
     authorized_cb: IAutoAuthorizedCb,
     ctx: *mut c_void,
     out: *mut IAutoFFIResult,
@@ -367,7 +368,7 @@ pub unsafe extern "C" fn iauto_self_activate_rp(
         ctx,
     };
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
@@ -378,12 +379,14 @@ pub unsafe extern "C" fn iauto_self_activate_rp(
         }
     };
 
+    let major = if ios_major_version == 0 { 17 } else { ios_major_version };
     match rt.block_on(self_activate_rp_flow(
         host_addr,
         port,
         scope_id,
         pairing_path,
         target_pid,
+        major,
         auth_cb,
     )) {
         Ok((session_uuid, rsd_count)) => {
@@ -626,6 +629,7 @@ async fn self_activate_rp_flow(
     scope_id: u32,
     pairing_path: String,
     target_pid: u32,
+    ios_major_version: u8,
     auth_cb: AuthCallback,
 ) -> Result<(String, i32), String> {
     let mut rpf = RpPairingFile::read_from_file(&pairing_path)
@@ -688,7 +692,7 @@ async fn self_activate_rp_flow(
     let mut ctrl_client = RemoteServerClient::with_label(ctrl_stream, "iauto-tm-ctrl");
     let mut main_client = RemoteServerClient::with_label(main_stream, "iauto-tm-main");
 
-    let session_uuid = authorize_pid_over_dtx(&mut ctrl_client, &mut main_client, 27, target_pid, &auth_cb).await?;
+    let session_uuid = authorize_pid_over_dtx(&mut ctrl_client, &mut main_client, ios_major_version, target_pid, &auth_cb).await?;
 
     // 保持 handle 直至授权回调完成后再释放
     drop(ctrl_client);
@@ -731,7 +735,7 @@ pub unsafe extern "C" fn iauto_self_activate_lockdown(
         ctx,
     };
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {

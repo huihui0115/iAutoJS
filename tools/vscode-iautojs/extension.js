@@ -22,12 +22,19 @@ function resolveFrameworkRoot() {
   if (configured && fs.existsSync(path.join(configured, "tools", "iauto_cli.py"))) {
     return configured;
   }
+  const bundledRoot = path.resolve(__dirname, "..", "..");
+  if (fs.existsSync(path.join(bundledRoot, "tools", "iauto_cli.py"))) {
+    return bundledRoot;
+  }
   return "f:\\ios自动化";
 }
 
 function getPythonAndCli(root) {
-  const venvPy = path.join(root, ".venv", "Scripts", "python.exe");
-  const py = fs.existsSync(venvPy) ? venvPy : "python";
+  const winVenvPy = path.join(root, ".venv", "Scripts", "python.exe");
+  const unixVenvPy = path.join(root, ".venv", "bin", "python");
+  const py = fs.existsSync(winVenvPy)
+    ? winVenvPy
+    : (fs.existsSync(unixVenvPy) ? unixVenvPy : "python");
   const cli = path.join(root, "tools", "iauto_cli.py");
   return { py, cli };
 }

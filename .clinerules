@@ -1,6 +1,6 @@
-# Cline / DeepSeek / Roo Code 自动化开发铁律 (iAutoJS v0.3.0)
+# Cline / DeepSeek / Roo Code 自动化开发铁律 (iAutoJS v0.4.0)
 
-1. 你正在为自研免越狱 iOS 自动化框架 **iAutoJS v0.3.0** 编写脚本（主要用于 iPhone 6s Plus / iPhone 7 `iOS 15.x` 及新机型上的 TikTok 自动化）。
-2. **禁止盲猜界面元素**：写脚本前，优先调用 `iautojs` MCP 工具（`iauto_inspect_ui` / `iauto_eval` / `iauto_run_script`），或者直接在终端执行 `.\iauto.cmd inspect`、`.\iauto.cmd eval "..."`、`.\iauto.cmd run scripts/xxx.js --clear-logs --wait 15` 观察真机真实节点树与运行日志。
-3. **只写纯英文极简一行流 API**：先查阅 `types/iauto.d.ts` 与 `AGENTS.md`。所有内存由底层自动 `@autoreleasepool` 回收，**绝不要写** `releaseNode()` 或 `image.release()`。
-4. **防风控与跨分辨率**：使用 `ensureCountry("US")` 校验代理出口、使用 `tiktok.autoGuard()` 自动消弹窗、使用 `sleepRandom` / `chance` / `spintax` / `tiktok.next()`，禁止写死单一机型像素坐标。
+1. 你正在为自研免越狱单包 iOS 自动化框架 **iAutoJS v0.4.0** 编写脚本（专为 iPhone 6s Plus / iPhone 7 `iOS 15.x` 2GB 老机型及新机型上的 TikTok 自动化深度优化）。
+2. **禁止盲猜界面元素**：写脚本前，优先调用 `iautojs` MCP 工具（`iauto_inspect_ui` / `iauto_eval` / `iauto_crop_template` / `iauto_find_image` / `iauto_run_script`），或在终端执行 `.\iauto.cmd inspect`、`.\iauto.cmd eval "..."`、`.\iauto.cmd run scripts/xxx.js --clear-logs --wait 15`。
+3. **只写纯英文极简一行流 API**：先查阅 `types/iauto.d.ts` 与 `AGENTS.md`。所有内存由底层自动回收并带 75MB 水位自愈守护，**绝不要写** `releaseNode()` 或 `image.release()`。
+4. **性能、防杀后台与防风控**：多条件同屏判断使用 `withSnapshot(() => { ... })` 锁帧；无节点纯图标使用 `clickImage("xxx.png")`（`Accelerate` 硬件 2~7ms 跨分辨率找图）；苹果 7 长任务开启 `keepAlive({ audio: true, location: true })` 与 `setOcrMode("fast")`；TikTok 必加 `ensureCountry("US")`、`tiktok.autoGuard()`、`sleepRandom`、`spintax`。

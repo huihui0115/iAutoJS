@@ -1,6 +1,7 @@
 //
 //  SystemFSBridge.swift
-//  iAutoJS 原生系统增强与安全文件桥接：剪贴板、系统相册导入(图片/视频)、RFC6238 2FA TOTP、震动与沙盒文件队列
+//  iAutoJS v0.4.0 原生系统增强与安全文件桥接：
+//  零死锁剪贴板、系统相册导入 + 历史自动化素材精准清理 (cleanAlbum 防 16G/32G 苹果7爆存储)、RFC6238 2FA TOTP、Base64 二进制模板读写
 //
 
 import AudioToolbox
@@ -17,43 +18,56 @@ import UIKit
     func setClipboard(_ text: String) -> Bool
     func vibrate()
     func saveToAlbum(_ source: String) -> Bool
+    func cleanAlbum() -> Int
     func totp(_ secret: String) -> String
     func totpRemaining() -> Int
 }
 
 @objc final class JSSystemBridge: NSObject, JSSystemExport {
+    private static let albumTrackerLock = NSLock()
+    private static let albumRecordRelPath = ".iauto_album_assets.json"
 
     func getClipboard() -> String {
-        var result = ""
-        let work = {
-            result = UIPasteboard.general.string ?? ""
+        if Thread.isMainThread {
+            return UIPasteboard.general.string ?? ""
         }
-        if Thread.isMainThread { work() } else { DispatchQueue.main.sync(execute: work) }
+        var result = ""
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            result = UIPasteboard.general.string ?? ""
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 2.0)
         return result
     }
 
     func setClipboard(_ text: String) -> Bool {
-        let work = {
+        if Thread.isMainThread {
             UIPasteboard.general.string = text
+            return true
         }
-        if Thread.isMainThread { work() } else { DispatchQueue.main.sync(execute: work) }
-        return true
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            UIPasteboard.general.string = text
+            sem.signal()
+        }
+        return sem.wait(timeout: .now() + 2.0) == .success
     }
 
     func vibrate() {
         AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
     }
 
-    /// 支持将网络 URL (http/https 视频或图片)、Documents/data 沙盒相对路径、或 data:image Base64 存入系统相册
+    /// 支持将网络 URL (http/https 视频或图片)、Documents/data 沙盒相对路径、或 data:image Base64 存入系统相册，并记录 assetId 供后续 cleanAlbum 精准清理
     func saveToAlbum(_ source: String) -> Bool {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
-        // 1. 确认相册写入权限
+        // 1. 确认相册权限（使用 readWrite 以便后续支持 cleanAlbum 清理脚本导入的旧视频）
         let authSem = DispatchSemaphore(value: 0)
         var authorized = false
         if #available(iOS 14, *) {
-            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
                 authorized = (status == .authorized || status == .limited)
                 authSem.signal()
             }
@@ -69,7 +83,7 @@ import UIKit
             return false
         }
 
-        // 2. 准备本地临时文件或路径
+        // 2. 准备本地临时文件或沙盒路径
         var tempCleanupURL: URL?
         defer {
             if let tmp = tempCleanupURL {
@@ -93,9 +107,11 @@ import UIKit
                 dlSem.signal()
             }
             task.resume()
-            _ = dlSem.wait(timeout: .now() + 60.0)
+            if dlSem.wait(timeout: .now() + 60.0) == .timedOut {
+                task.cancel()
+            }
             guard let dl = downloadedURL else {
-                LogStore.shared.error("saveToAlbum 下载远程媒体失败: \(trimmed)")
+                LogStore.shared.error("saveToAlbum 下载远程媒体失败或超时: \(trimmed)")
                 return false
             }
             tempCleanupURL = dl
@@ -120,18 +136,18 @@ import UIKit
             targetFileURL = localURL
         }
 
-        // 3. 写入 PHPhotoLibrary
+        // 3. 写入 PHPhotoLibrary 并记录 localIdentifier
         let extLower = targetFileURL.pathExtension.lowercased()
         let isVideo = ["mp4", "mov", "m4v"].contains(extLower)
         let saveSem = DispatchSemaphore(value: 0)
         var saveOk = false
+        var createdLocalId: String?
 
         PHPhotoLibrary.shared().performChanges({
-            if isVideo {
-                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: targetFileURL)
-            } else {
-                PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: targetFileURL)
-            }
+            let req = isVideo
+                ? PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: targetFileURL)
+                : PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: targetFileURL)
+            createdLocalId = req?.placeholderForCreatedAsset?.localIdentifier
         }, completionHandler: { ok, err in
             saveOk = ok
             if let err = err {
@@ -140,7 +156,96 @@ import UIKit
             saveSem.signal()
         })
         _ = saveSem.wait(timeout: .now() + 20.0)
+        if saveOk, let assetId = createdLocalId, !assetId.isEmpty {
+            Self.recordImportedAssetId(assetId)
+        }
         return saveOk
+    }
+
+    /// 精准清理通过 saveToAlbum 导入的历史自动化素材与临时缓存（保护 16GB/32GB iPhone 7 不爆存储，绝不触碰非脚本相册照片）
+    /// JS 调用: sys.cleanAlbum(keepLastN?) -> 返回清理的相册条目数
+    func cleanAlbum() -> Int {
+        let args = (JSContext.currentArguments() as? [JSValue]) ?? []
+        let keepLast = (args.first != nil && !args[0].isUndefined && !args[0].isNull)
+            ? max(0, Int(args[0].toInt32()))
+            : 0
+
+        // 顺手清理 tmp 目录下残留的 iauto_* 临时媒体文件
+        let tmpDir = FileManager.default.temporaryDirectory
+        if let tmpItems = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+            for item in tmpItems where item.lastPathComponent.hasPrefix("iauto_") {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+
+        let allIds = Self.loadRecordedAssetIds()
+        guard allIds.count > keepLast else { return 0 }
+
+        let toDeleteIds = Array(allIds.prefix(allIds.count - keepLast))
+        let remainingIds = keepLast > 0 ? Array(allIds.suffix(keepLast)) : []
+
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: toDeleteIds, options: nil)
+        guard fetchResult.count > 0 else {
+            Self.saveRecordedAssetIds(remainingIds)
+            return 0
+        }
+
+        let delSem = DispatchSemaphore(value: 0)
+        var delOk = false
+        let countToRemove = fetchResult.count
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.deleteAssets(fetchResult as NSFastEnumeration)
+        }, completionHandler: { ok, err in
+            delOk = ok
+            if let err = err {
+                LogStore.shared.warn("cleanAlbum 删除相册资产未完成: \(err.localizedDescription)")
+            }
+            delSem.signal()
+        })
+        _ = delSem.wait(timeout: .now() + 30.0)
+        if delOk {
+            Self.saveRecordedAssetIds(remainingIds)
+            LogStore.shared.info("已清理 \(countToRemove) 个历史自动化相册素材（剩余保留 \(remainingIds.count) 个）")
+            return countToRemove
+        }
+        return 0
+    }
+
+    private static func recordImportedAssetId(_ id: String) {
+        albumTrackerLock.lock()
+        defer { albumTrackerLock.unlock() }
+        var list = loadRecordedAssetIdsUnlocked()
+        if !list.contains(id) {
+            list.append(id)
+        }
+        saveRecordedAssetIdsUnlocked(list)
+    }
+
+    private static func loadRecordedAssetIds() -> [String] {
+        albumTrackerLock.lock()
+        defer { albumTrackerLock.unlock() }
+        return loadRecordedAssetIdsUnlocked()
+    }
+
+    private static func saveRecordedAssetIds(_ ids: [String]) {
+        albumTrackerLock.lock()
+        defer { albumTrackerLock.unlock() }
+        saveRecordedAssetIdsUnlocked(ids)
+    }
+
+    private static func loadRecordedAssetIdsUnlocked() -> [String] {
+        guard let url = JSFileSystemBridge.resolveSafeDataURL(albumRecordRelPath),
+              let data = try? Data(contentsOf: url),
+              let arr = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return arr
+    }
+
+    private static func saveRecordedAssetIdsUnlocked(_ ids: [String]) {
+        guard let url = JSFileSystemBridge.resolveSafeDataURL(albumRecordRelPath),
+              let data = try? JSONEncoder().encode(ids) else { return }
+        try? data.write(to: url, options: .atomic)
     }
 
     /// 计算标准 RFC 6238 6位谷歌身份验证器动态码 (2FA TOTP, SHA1, 30s)
@@ -213,7 +318,9 @@ import UIKit
 @objc protocol JSFileSystemExport: JSExport {
     func exists(_ path: String) -> Bool
     func read(_ path: String) -> String?
+    func readBase64(_ path: String) -> String?
     func write() -> Bool
+    func writeBase64() -> Bool
     func append() -> Bool
     func remove(_ path: String) -> Bool
     func list() -> [String]
@@ -234,17 +341,29 @@ import UIKit
         return dir
     }
 
-    /// 校验并解析沙盒 Documents/data 下的相对路径，拦截 .. 目录穿越
+    /// 校验并解析沙盒 Documents/data 下的相对路径，规范化层级并严格拦截越界目录穿越
     static func resolveSafeDataURL(_ relativePath: String) -> URL? {
         let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\", with: "/")
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if trimmed.isEmpty { return dataRootURL }
-        let parts = trimmed.split(separator: "/")
-        if parts.contains("..") { return nil }
+
+        var stack: [String] = []
+        for rawSeg in trimmed.split(separator: "/") {
+            let seg = String(rawSeg)
+            if seg.isEmpty || seg == "." { continue }
+            if seg == ".." {
+                if stack.isEmpty { return nil }
+                stack.removeLast()
+            } else {
+                stack.append(seg)
+            }
+        }
 
         let root = dataRootURL.standardizedFileURL
-        let target = root.appendingPathComponent(trimmed).standardizedFileURL
+        if stack.isEmpty { return root }
+        let normalizedRel = stack.joined(separator: "/")
+        let target = root.appendingPathComponent(normalizedRel).standardizedFileURL
         guard target.path.hasPrefix(root.path) else { return nil }
         return target
     }
@@ -259,12 +378,19 @@ import UIKit
         return try? String(contentsOf: url, encoding: .utf8)
     }
 
+    func readBase64(_ path: String) -> String? {
+        guard let url = Self.resolveSafeDataURL(path),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return data.base64EncodedString()
+    }
+
     /// JS 调用: fs.write(path, content)
     func write() -> Bool {
         let args = (JSContext.currentArguments() as? [JSValue]) ?? []
         guard args.count >= 2,
               let path = args[0].toString(),
-              let url = Self.resolveSafeDataURL(path) else { return false }
+              let url = Self.resolveSafeDataURL(path),
+              url != Self.dataRootURL else { return false }
         let content = args[1].isUndefined || args[1].isNull ? "" : (args[1].toString() ?? "")
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -276,12 +402,44 @@ import UIKit
         }
     }
 
+    /// JS 调用: fs.writeBase64(path, b64)
+    func writeBase64() -> Bool {
+        let args = (JSContext.currentArguments() as? [JSValue]) ?? []
+        guard args.count >= 2,
+              let path = args[0].toString(),
+              let rawB64 = args[1].toString() else { return false }
+        return Self.writeBase64File(relativePath: path, base64String: rawB64)
+    }
+
+    static func writeBase64File(relativePath: String, base64String: String) -> Bool {
+        guard let url = resolveSafeDataURL(relativePath), url != dataRootURL else { return false }
+        let cleanB64: String
+        if let comma = base64String.firstIndex(of: ",") {
+            cleanB64 = String(base64String[base64String.index(after: comma)...])
+        } else {
+            cleanB64 = base64String
+        }
+        guard let data = Data(base64Encoded: cleanB64, options: .ignoreUnknownCharacters) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            if relativePath.contains("template") || url.pathExtension.lowercased() == "png" {
+                VisionEngine.clearCaches()
+            }
+            return true
+        } catch {
+            LogStore.shared.error("writeBase64(\(relativePath)) 失败: \(error.localizedDescription)")
+            return false
+        }
+    }
+
     /// JS 调用: fs.append(path, content)
     func append() -> Bool {
         let args = (JSContext.currentArguments() as? [JSValue]) ?? []
         guard args.count >= 2,
               let path = args[0].toString(),
-              let url = Self.resolveSafeDataURL(path) else { return false }
+              let url = Self.resolveSafeDataURL(path),
+              url != Self.dataRootURL else { return false }
         let content = args[1].isUndefined || args[1].isNull ? "" : (args[1].toString() ?? "")
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -322,22 +480,33 @@ import UIKit
         return (try? FileManager.default.contentsOfDirectory(atPath: url.path))?.sorted() ?? []
     }
 
-    /// 供 require("./xxx.js") 从 ScriptStore 或 Documents/data/modules 读取模块源码
+    /// 供 require("./xxx.js") 从 ScriptStore 或 Documents/data/modules 读取模块源码（支持嵌套子目录路径）
     func readScript(_ name: String) -> String? {
         var clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.hasPrefix("./") { clean.removeFirst(2) }
-        let candidates = clean.hasSuffix(".js") ? [clean] : [clean + ".js", clean]
+            .replacingOccurrences(of: "\\", with: "/")
+        while clean.hasPrefix("./") {
+            clean.removeFirst(2)
+        }
+        clean = clean.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !clean.isEmpty else { return nil }
 
+        let candidates = clean.hasSuffix(".js") ? [clean] : [clean + ".js", clean]
+        let baseNameOnly = (clean as NSString).lastPathComponent
+        let baseCandidates = baseNameOnly.hasSuffix(".js") ? [baseNameOnly] : [baseNameOnly + ".js", baseNameOnly]
+
+        // 1. 优先精确匹配 modules/<subpath> 或 data/<subpath>
+        for cand in candidates {
+            if let txt = read("modules/" + cand) { return txt }
+            if let txt = read(cand) { return txt }
+        }
+
+        // 2. 匹配手机内置离线脚本库 ScriptStore
         if let store = scriptStore {
-            for cand in candidates {
+            for cand in candidates + baseCandidates {
                 if let hit = store.scripts.first(where: { $0.name == cand || $0.id == cand }) {
                     return hit.code
                 }
             }
-        }
-        for cand in candidates {
-            if let txt = read(cand) { return txt }
-            if let txt = read("modules/" + cand) { return txt }
         }
         return nil
     }

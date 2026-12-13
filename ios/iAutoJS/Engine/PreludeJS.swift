@@ -1,6 +1,7 @@
 //
 //  PreludeJS.swift
-//  iAutoJS v0.3.0 生产级全量纯英文极简标准库（0ms 自动注入，免内存释放，覆盖方位定位/剪贴板/相册/2FA/IP自检/文件队列/require/状态机/TikTok套件）
+//  iAutoJS v0.4.0 生产级全量纯英文极简标准库
+//  （0ms 自动注入，免手动内存释放，覆盖 Accelerate 高速找图、withSnapshot 锁帧、苹果7双重保活与相册清理、云控协同及 TikTok 原生 DeepLink 秒跳套件）
 //
 
 import Foundation
@@ -11,7 +12,7 @@ enum PreludeJS {
   "use strict";
 
   // =========================================================================
-  // 1. Overseas & TikTok Ecosystem App Registry
+  // 1. Overseas & TikTok Ecosystem App Registry + Device Extensions
   // =========================================================================
   const APP_MAP = {
     tiktok: ["com.zhiliaoapp.musically", "com.ss.iphone.ugc.Trill"],
@@ -57,8 +58,27 @@ enum PreludeJS {
     return [String(nameOrId).trim()];
   }
 
+  // Attach dynamic health & power-save methods directly onto global `device`
+  function deviceHealth() {
+    return (typeof __deviceHealth === "function") ? __deviceHealth() : {};
+  }
+  function setPowerSave(enabled) {
+    return (typeof __setPowerSave === "function") ? __setPowerSave(Boolean(enabled)) : false;
+  }
+  function gc() {
+    return (typeof __forceGC === "function") ? __forceGC() : {};
+  }
+  function keepAlive(opts) {
+    return (typeof __setKeepAlive === "function") ? __setKeepAlive(opts === undefined ? true : opts) : { ok: false };
+  }
+  if (global.device && typeof global.device === "object") {
+    global.device.health = deviceHealth;
+    global.device.setPowerSave = setPowerSave;
+    global.device.gc = gc;
+  }
+
   // =========================================================================
-  // 2. Human-like Anti-Detection, Spintax & Flow Control Utilities
+  // 2. Human-like Anti-Detection, Stateless Spintax & Flow Control Utilities
   // =========================================================================
   function randInt(min, max) {
     const a = Math.ceil(Math.min(min, max));
@@ -95,18 +115,19 @@ enum PreludeJS {
   }
 
   /**
-   * Expand nested spintax template for unique comments/bios:
+   * Expand nested spintax template without stateful regex lastIndex bugs:
    * e.g. spintax("{Awesome|Great} {video|clip}! {🔥|❤️}")
    */
   function spintax(template) {
     let str = String(template ?? "");
-    const rx = /\{([^{}]+)\}/g;
     let guard = 0;
-    while (rx.test(str) && guard++ < 15) {
-      str = str.replace(rx, function (_, group) {
+    while (guard++ < 15) {
+      const next = str.replace(/\{([^{}]+)\}/g, function (_, group) {
         const parts = group.split("|");
         return parts[randInt(0, parts.length - 1)];
       });
+      if (next === str) break;
+      str = next;
     }
     return str;
   }
@@ -142,14 +163,41 @@ enum PreludeJS {
   }
 
   // =========================================================================
-  // 3. Smart Polymorphic Node Lookup, Index Click & Spatial Relative Lookup
+  // 3. Snapshot Frame Locking (`withSnapshot`), Tree Tuning & Polymorphic Nodes
   // =========================================================================
+  /**
+   * Freeze both the native AX node tree and screen capture within `fn()`:
+   * Multiple `exists()`, `findImage()`, `matchColor()` calls inside `fn` share ONE snapshot (0 extra IPC)!
+   */
+  function withSnapshot(fn) {
+    if (typeof fn !== "function") return undefined;
+    if (typeof __lockSnapshot === "function") __lockSnapshot();
+    try {
+      return fn();
+    } finally {
+      if (typeof __unlockSnapshot === "function") __unlockSnapshot();
+    }
+  }
+
+  function setTreeOptions(opts) {
+    return (typeof __setTreeOptions === "function") ? __setTreeOptions(opts || {}) : {};
+  }
+
   function isNodeObject(v) {
     return v && typeof v === "object" && typeof v.click === "function" && v.bounds !== undefined;
   }
 
   function isSelectorObject(v) {
     return v && typeof v === "object" && typeof v.findOne === "function";
+  }
+
+  function nodeMatchesKeyword(n, kw) {
+    if (!n || !kw) return false;
+    return n.id === kw
+      || (n.text && n.text.indexOf(kw) !== -1)
+      || (n.label && n.label.indexOf(kw) !== -1)
+      || (n.title && n.title.indexOf(kw) !== -1)
+      || (n.value && n.value.indexOf(kw) !== -1);
   }
 
   function buildSelector(target, exact) {
@@ -184,8 +232,7 @@ enum PreludeJS {
       for (let i = 0; i < targets.length; i++) {
         const kw = String(targets[i]);
         for (let j = 0; j < all.length; j++) {
-          const n = all[j];
-          if ((n.text && n.text.indexOf(kw) !== -1) || n.id === kw) return kw;
+          if (nodeMatchesKeyword(all[j], kw)) return kw;
         }
       }
       if (Date.now() >= deadline) break;
@@ -202,7 +249,7 @@ enum PreludeJS {
       const all = node().maxDepth(20).findAll();
       const allHit = targets.every(function (kw) {
         const s = String(kw);
-        return all.some(function (n) { return (n.text && n.text.indexOf(s) !== -1) || n.id === s; });
+        return all.some(function (n) { return nodeMatchesKeyword(n, s); });
       });
       if (allHit) return true;
       if (Date.now() >= deadline) break;
@@ -233,7 +280,7 @@ enum PreludeJS {
     const list = target ? buildSelector(target, false).findAll() : node().maxDepth(22).findAll();
     const out = [];
     for (let i = 0; i < list.length; i++) {
-      const t = (list[i].text || "").trim();
+      const t = (list[i].text || list[i].value || "").trim();
       if (t && out.indexOf(t) === -1) out.push(t);
     }
     return out;
@@ -241,7 +288,12 @@ enum PreludeJS {
 
   function readText(target, timeoutMs) {
     const el = wait(target, (timeoutMs === undefined) ? 1500 : timeoutMs);
-    return el ? (el.text || el.value || "") : "";
+    if (!el) return "";
+    // For TextField/SearchField prefer actual input value when label is just placeholder/title
+    if ((el.type === "TextField" || el.type === "SearchField" || el.type === "TextView") && el.value) {
+      return el.value;
+    }
+    return el.text || el.value || "";
   }
 
   function click(a, b) {
@@ -266,9 +318,6 @@ enum PreludeJS {
     return el ? tapRectHuman(el.bounds) : false;
   }
 
-  /**
-   * Click the N-th matching element (supports negative index like -1 for last item)
-   */
   function clickAt(target, index, timeoutMs) {
     const ms = (timeoutMs === undefined) ? 3000 : Math.max(0, Number(timeoutMs));
     const deadline = Date.now() + ms;
@@ -296,9 +345,8 @@ enum PreludeJS {
     for (let i = 0; i < targets.length; i++) {
       const kw = String(targets[i]);
       for (let j = 0; j < all.length; j++) {
-        const n = all[j];
-        if ((n.text && n.text.indexOf(kw) !== -1) || n.id === kw) {
-          return tapRectHuman(n.bounds);
+        if (nodeMatchesKeyword(all[j], kw)) {
+          return tapRectHuman(all[j].bounds);
         }
       }
     }
@@ -334,9 +382,7 @@ enum PreludeJS {
     if (!filter) return candidate.type !== "Application" && candidate.type !== "Window";
     if (isSelectorObject(filter)) return true;
     const f = String(filter);
-    return candidate.type === f
-      || candidate.id === f
-      || (candidate.text && candidate.text.indexOf(f) !== -1);
+    return candidate.type === f || nodeMatchesKeyword(candidate, f);
   }
 
   function findRelative(anchor, direction, filter, maxDistPt) {
@@ -399,8 +445,8 @@ enum PreludeJS {
   function clickAbove(anchor, filter) { const n = findAbove(anchor, filter); return n ? tapRectHuman(n.bounds) : false; }
   function clickNear(anchor, filter, maxDistPt) { const n = findNear(anchor, filter, maxDistPt); return n ? tapRectHuman(n.bounds) : false; }
 
-  function readBelow(anchor, filter) { const n = findBelow(anchor, filter); return n ? (n.text || n.value || "") : ""; }
-  function readRightOf(anchor, filter) { const n = findRightOf(anchor, filter); return n ? (n.text || n.value || "") : ""; }
+  function readBelow(anchor, filter) { const n = findBelow(anchor, filter); return n ? (n.value || n.text || "") : ""; }
+  function readRightOf(anchor, filter) { const n = findRightOf(anchor, filter); return n ? (n.value || n.text || "") : ""; }
 
   // =========================================================================
   // 4. Swipes, TikTok Video Feed, Clipboard Paste & Input Clear
@@ -482,9 +528,6 @@ enum PreludeJS {
   function getClipboard() { return sys.getClipboard(); }
   function setClipboard(text) { return sys.setClipboard(String(text ?? "")); }
 
-  /**
-   * Instant clipboard paste into input field (with automatic inputText fallback)
-   */
   function paste(targetOrText, maybeText) {
     let text = "";
     let field = null;
@@ -508,24 +551,21 @@ enum PreludeJS {
     return gesture.inputText(text);
   }
 
-  /**
-   * Clear existing text inside a TextField / SearchField
-   */
   function clearInput(target) {
+    let existingLen = 30;
     if (target !== undefined) {
       const el = isNodeObject(target) ? target : wait(target, 2500);
       if (!el) return false;
+      existingLen = Math.max(30, String(el.value || el.text || "").length + 6);
       tapRectHuman(el.bounds, 2);
       sleepRandom(220, 360);
     }
-    // 1. Try native iOS clear button ("Clear text" / "清除文本")
     if (clickAny(["Clear text", "清除文本"])) return true;
-    // 2. Fallback: send backspaces
-    return gesture.inputText("\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b");
+    return gesture.inputText("\b".repeat(Math.min(120, existingLen)));
   }
 
   // =========================================================================
-  // 5. App Lifecycle, Media Album, 2FA TOTP & Proxy IP Guard
+  // 5. App Lifecycle, Media Album & Storage Cleanup, 2FA TOTP & Proxy IP Guard
   // =========================================================================
   function openApp(nameOrBundleId, waitMs) {
     const candidates = resolveBundles(nameOrBundleId);
@@ -564,6 +604,7 @@ enum PreludeJS {
   function lock() { return gesture.pressKey("lock"); }
   function vibrate() { sys.vibrate(); }
   function saveToAlbum(source) { return sys.saveToAlbum(String(source ?? "")); }
+  function cleanAlbum(keepLastN) { return sys.cleanAlbum(keepLastN === undefined ? 0 : Number(keepLastN)); }
 
   function totp(secret) { return sys.totp(String(secret ?? "")); }
   function totpFresh(secret, minRemainSec) {
@@ -576,9 +617,6 @@ enum PreludeJS {
     return sys.totp(String(secret ?? ""));
   }
 
-  /**
-   * Multi-source proxy exit IP & country check (essential before opening TikTok)
-   */
   function checkIP(timeoutMs) {
     const t = timeoutMs || 6000;
     const endpoints = [
@@ -623,16 +661,58 @@ enum PreludeJS {
   }
 
   // =========================================================================
-  // 6. Vision OCR & Color Helpers
+  // 6. Accelerate Template Matching (`findImage`), Screenshot, Vision OCR & Color
   // =========================================================================
   function setOcrLang(langs) { ocr.setLang(langs); }
-  function ocrAll(region) { return region ? ocr.recognize(region) : ocr.recognize(); }
-  function ocrFind(text, timeoutMs, region) {
-    return ocr.findText(String(text), timeoutMs || 0, region);
+  function setOcrMode(mode) { ocr.setMode(String(mode || "accurate")); }
+  function ocrAll(regionOrOpts) { return regionOrOpts ? ocr.recognize(regionOrOpts) : ocr.recognize(); }
+  function ocrFind(text, timeoutMs, regionOrOpts) {
+    return ocr.findText(String(text), timeoutMs || 0, regionOrOpts);
   }
-  function ocrClick(text, timeoutMs, region) {
-    const item = ocr.findText(String(text), (timeoutMs === undefined) ? 3000 : timeoutMs, region);
-    return item ? tapRectHuman(item.bounds) : false;
+  function ocrClick(text, timeoutMs, regionOrOpts) {
+    const item = ocr.findText(String(text), (timeoutMs === undefined) ? 3000 : timeoutMs, regionOrOpts);
+    return item && item.bounds ? tapRectHuman(item.bounds, 4) : false;
+  }
+
+  function findImage(templatePath, options) {
+    return images.findImage(String(templatePath), options);
+  }
+
+  function findAllImages(templatePath, options) {
+    return images.findAllImages(String(templatePath), options);
+  }
+
+  function existsImage(templatePath, options) {
+    return Boolean(images.findImage(String(templatePath), options));
+  }
+
+  function waitImage(templatePath, timeoutMs, options) {
+    const ms = (timeoutMs === undefined) ? 4000 : Math.max(0, Number(timeoutMs));
+    const deadline = Date.now() + ms;
+    do {
+      const hit = images.findImage(String(templatePath), options);
+      if (hit) return hit;
+      if (ms === 0 || Date.now() >= deadline) break;
+      sleep(220);
+    } while (!isStopped() && Date.now() < deadline);
+    return null;
+  }
+
+  function clickImage(templatePath, timeoutMs, options) {
+    let ms = 3000;
+    let opts = options;
+    if (typeof timeoutMs === "object" && timeoutMs !== null) {
+      opts = timeoutMs;
+      ms = 3000;
+    } else if (typeof timeoutMs === "number") {
+      ms = timeoutMs;
+    }
+    const hit = waitImage(templatePath, ms, opts);
+    return hit ? tapRectHuman(hit, 4) : false;
+  }
+
+  function screenshot(savePath, region, quality) {
+    return images.screenshot(savePath, region, quality === undefined ? 0.85 : quality);
   }
 
   function parseOffsets(offsets) {
@@ -662,20 +742,24 @@ enum PreludeJS {
   }
 
   // =========================================================================
-  // 7. File Queue, Deduplication Set & CSV Reporting (fs.*)
+  // 7. File Queue, Deduplication Set, Binary Base64 & CSV Reporting (fs.*)
   // =========================================================================
   const fs = {
     exists: function (p) { return __fsNative.exists(String(p)); },
     read: function (p) { return __fsNative.read(String(p)); },
+    readBase64: function (p) { return __fsNative.readBase64(String(p)); },
     write: function (p, content) { return __fsNative.write(String(p), String(content ?? "")); },
+    writeBase64: function (p, b64) { return __fsNative.writeBase64(String(p), String(b64 ?? "")); },
     append: function (p, content) { return __fsNative.append(String(p), String(content ?? "")); },
     remove: function (p) { return __fsNative.remove(String(p)); },
     list: function (dir) { return __fsNative.list(dir ? String(dir) : ""); },
 
-    readLines: function (p) {
+    readLines: function (p, preserveSpaces) {
       const raw = __fsNative.read(String(p));
       if (!raw) return [];
-      return raw.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+      return raw.split(/\r?\n/).map(function (s) {
+        return preserveSpaces ? s : s.trim();
+      }).filter(function (s) { return s.length > 0; });
     },
     writeLines: function (p, lines) {
       const arr = Array.isArray(lines) ? lines : [];
@@ -718,22 +802,50 @@ enum PreludeJS {
   };
 
   // =========================================================================
-  // 8. Modular require(), retry(), Anti-Stuck State Machine & Config
+  // 8. Nested Modular require(), Cloud Config, Human Takeover & State Machine
   // =========================================================================
   const __moduleCache = {};
-  function require(moduleName) {
-    const key = String(moduleName || "").trim();
-    if (__moduleCache[key]) return __moduleCache[key].exports;
-    const code = __fsNative.readScript(key);
-    if (!code) {
-      throw new Error(`Module not found: "${key}" (upload to scripts or data/modules/)`);
+
+  function normalizeModulePath(baseDir, reqPath) {
+    const raw = String(reqPath || "").trim().replace(/\\/g, "/");
+    if (!raw) return "";
+    const combined = (raw.startsWith("./") || raw.startsWith("../")) && baseDir
+      ? (baseDir + "/" + raw)
+      : raw;
+    const segs = combined.split("/");
+    const stack = [];
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (!s || s === ".") continue;
+      if (s === "..") {
+        if (stack.length > 0) stack.pop();
+      } else {
+        stack.push(s);
+      }
     }
-    const mod = { exports: {} };
-    __moduleCache[key] = mod;
-    const wrapper = new Function("exports", "module", "require", code);
-    wrapper(mod.exports, mod, require);
-    return mod.exports;
+    return stack.join("/");
   }
+
+  function createRequire(currentDir) {
+    return function localRequire(moduleName) {
+      const normKey = normalizeModulePath(currentDir, moduleName);
+      if (!normKey) throw new Error("Empty require() path");
+      if (__moduleCache[normKey]) return __moduleCache[normKey].exports;
+
+      const code = __fsNative.readScript(normKey);
+      if (!code) {
+        throw new Error(`Module not found: "${normKey}" (place in scripts/ or data/modules/)`);
+      }
+      const mod = { exports: {} };
+      __moduleCache[normKey] = mod;
+      const slashIdx = normKey.lastIndexOf("/");
+      const nextDir = slashIdx > 0 ? normKey.slice(0, slashIdx) : "";
+      const wrapper = new Function("exports", "module", "require", code);
+      wrapper(mod.exports, mod, createRequire(nextDir));
+      return mod.exports;
+    };
+  }
+  const require = createRequire("");
 
   function retry(times, intervalMs, fn) {
     const max = Math.max(1, Number(times || 3));
@@ -750,6 +862,9 @@ enum PreludeJS {
     return false;
   }
 
+  /**
+   * Merge defaults -> local saved config -> remote Cloud Server task override (`task.start.config`)!
+   */
   function defineConfig(defaults, namespace) {
     const key = "cfg." + (namespace || "default");
     const savedRaw = storage.get(key);
@@ -757,7 +872,8 @@ enum PreludeJS {
     if (savedRaw) {
       try { saved = JSON.parse(savedRaw) || {}; } catch (_) {}
     }
-    return Object.assign({}, defaults || {}, saved);
+    const cloudOverride = (typeof __cloudGetConfig === "function") ? (__cloudGetConfig() || {}) : {};
+    return Object.assign({}, defaults || {}, saved, cloudOverride);
   }
 
   function saveConfig(values, namespace) {
@@ -765,9 +881,22 @@ enum PreludeJS {
     storage.set(key, JSON.stringify(values || {}));
   }
 
+  const cloud = {
+    config: function () { return (typeof __cloudGetConfig === "function") ? (__cloudGetConfig() || {}) : {}; },
+    report: function (eventName, payload) {
+      return (typeof __cloudReport === "function") ? __cloudReport(String(eventName || "custom"), payload || {}) : false;
+    },
+    requestHuman: function (reason, timeoutMs) {
+      const msg = (typeof reason === "object" && reason !== null) ? String(reason.reason || "Human verification needed") : String(reason || "Human verification needed");
+      const ms = (typeof reason === "object" && reason !== null && reason.timeoutMs) ? Number(reason.timeoutMs) : (timeoutMs || 300000);
+      return (typeof __requestHuman === "function") ? __requestHuman(msg, ms) : false;
+    }
+  };
+  function requestHuman(reason, timeoutMs) { return cloud.requestHuman(reason, timeoutMs); }
+  function reportCloud(eventName, payload) { return cloud.report(eventName, payload); }
+
   /**
-   * Declarative Anti-Stuck State Machine:
-   * runFlow([{ name: "feed", when: () => exists("For You"), action: () => tiktok.next() }], { maxSteps: 200, stuckTimeoutMs: 45000, onStuck: () => tiktok.restart() })
+   * Declarative Anti-Stuck State Machine: returns true ONLY when a rule returns "DONE" or "STOP"
    */
   function runFlow(rules, options) {
     const opts = Object.assign({ maxSteps: 500, intervalMs: 600, stuckTimeoutMs: 45000, onStuck: null }, options || {});
@@ -797,11 +926,11 @@ enum PreludeJS {
       }
       sleep(opts.intervalMs);
     }
-    return true;
+    return false;
   }
 
   // =========================================================================
-  // 9. Auto Popup Guard & TikTok High-Level Suite
+  // 9. Auto Popup Guard & TikTok High-Level Suite (with Native DeepLink Instant Jumps)
   // =========================================================================
   function autoDismiss(words) {
     const list = Array.isArray(words) ? words : [String(words)];
@@ -813,6 +942,17 @@ enum PreludeJS {
         tapRectHuman(btn.bounds, 2);
       });
     });
+  }
+
+  function tryTikTokSchemes(paths, fallbackHttps, waitMs) {
+    const w = waitMs ?? 2200;
+    for (let i = 0; i < paths.length; i++) {
+      if (app.openURL(paths[i])) {
+        sleep(w);
+        return true;
+      }
+    }
+    return fallbackHttps ? openLink(fallbackHttps, w) : false;
   }
 
   const tiktok = {
@@ -829,6 +969,32 @@ enum PreludeJS {
       const clean = String(username || "").replace(/^@/, "").trim();
       if (!clean) return false;
       return openLink("https://www.tiktok.com/@" + clean, 2500);
+    },
+    jumpProfile: function (usernameOrUid) {
+      const clean = String(usernameOrUid || "").replace(/^@/, "").trim();
+      if (!clean) return false;
+      if (/^\d{8,}$/.test(clean)) {
+        return tryTikTokSchemes(
+          ["snssdk1233://user/profile/" + clean, "snssdk1180://user/profile/" + clean],
+          "https://www.tiktok.com/@" + clean,
+          2200
+        );
+      }
+      return openLink("https://www.tiktok.com/@" + clean, 2500);
+    },
+    jumpVideo: function (videoId) {
+      const id = String(videoId || "").trim();
+      if (!id) return false;
+      return tryTikTokSchemes(
+        ["snssdk1233://aweme/detail/" + id, "snssdk1180://aweme/detail/" + id],
+        "https://www.tiktok.com/embed/" + id,
+        2200
+      );
+    },
+    jumpTag: function (hashtag) {
+      const clean = String(hashtag || "").replace(/^#/, "").trim();
+      if (!clean) return false;
+      return openLink("https://www.tiktok.com/tag/" + encodeURIComponent(clean), 2500);
     },
     comment: function (templateOrText) {
       const msg = spintax(templateOrText);
@@ -847,6 +1013,7 @@ enum PreludeJS {
   const exportsMap = {
     APP_MAP, randInt, randFloat, chance, sleepRandom, waitRandom: sleepRandom,
     randomChoice, randomString, spintax, status, toast: status, abort,
+    withSnapshot, setTreeOptions, deviceHealth, setPowerSave, gc, keepAlive,
     wait, waitExact, waitId, waitAny, waitAll, waitGone, exists, existsId, countNodes, findAllTexts, readText,
     click, clickExact, clickId, clickAt, clickIf, clickAny, smartClick, longClick, doubleTap,
     findRightOf, findLeftOf, findBelow, findAbove, findNear,
@@ -854,11 +1021,12 @@ enum PreludeJS {
     swipe, swipeUp, swipeDown, swipeLeft, swipeRight, back,
     nextVideo, prevVideo, scrollWait, scrollClick,
     input, getClipboard, setClipboard, paste, clearInput,
-    openApp, killApp, restartApp, openLink, home, lock, vibrate, saveToAlbum,
+    openApp, killApp, restartApp, openLink, home, lock, vibrate, saveToAlbum, cleanAlbum,
     totp, totpFresh, checkIP, ensureCountry,
-    setOcrLang, ocrAll, ocrFind, ocrClick,
+    setOcrLang, setOcrMode, ocrAll, ocrFind, ocrClick,
+    findImage, findAllImages, existsImage, waitImage, clickImage, screenshot,
     getColor, matchColor, findColor, findColors, clickColor,
-    fs, require, retry, defineConfig, saveConfig, runFlow,
+    fs, require, retry, defineConfig, saveConfig, cloud, requestHuman, reportCloud, runFlow,
     autoDismiss, tiktok
   };
 

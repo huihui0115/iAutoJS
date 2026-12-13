@@ -1,12 +1,13 @@
 //
 //  KeepAlivePiPManager.swift
-//  iAutoJS 无声混音后台保活引擎 + AVPictureInPictureController 实时日志悬浮窗 (iOS 15.0 - 27.0)
+//  iAutoJS v0.4.0 四重后台防杀引擎（针对 iPhone 7 / 2GB 老机型专项强化）+ 零空转画中画实时日志悬浮窗
 //
 
 import AVFoundation
 import AVKit
 import Combine
 import CoreGraphics
+import CoreLocation
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -41,74 +42,136 @@ struct PiPLayerHostRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: PiPSampleBufferView, context: Context) {}
 }
 
-/// 后台无声保活与画中画实时日志悬浮窗管理器
+/// 四重后台防杀保活（8kHz 微幅混音 + 2.5s 断流自愈 + 零耗电粗略基站双保险 + 瞬态后台任务护盾）与零空转 PiP 管理器
 final class KeepAlivePiPManager: NSObject, ObservableObject {
     @Published private(set) var isBackgroundAudioActive: Bool = false
+    @Published private(set) var isLocationKeepAliveActive: Bool = false
     @Published private(set) var isPiPActive: Bool = false
     @Published private(set) var isPiPSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
-    @Published var autoStartPiPOnBackground: Bool = true
+    /// 默认不自动弹出画中画，防止悬浮窗遮挡 TikTok 找图/OCR 截屏区域或误触切回后台；支持手动或脚本按需唤起
+    @Published var autoStartPiPOnBackground: Bool = false {
+        didSet {
+            pipController?.canStartPictureInPictureAutomaticallyFromInline = autoStartPiPOnBackground
+        }
+    }
     @Published private(set) var statusBanner: String = "待命"
 
     var onStopScriptRequested: (() -> Void)?
     var isScriptRunningProvider: (() -> Bool)?
 
+    private let stateLock = NSLock()
+    private var audioWanted: Bool = false
+    private var locationWanted: Bool = false
     private var silentPlayer: AVAudioPlayer?
+    private var audioWatchdogTimer: DispatchSourceTimer?
+    private var locationManager: CLLocationManager?
+    private var transientBgTask: UIBackgroundTaskIdentifier = .invalid
+
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
     private var renderTimer: DispatchSourceTimer?
     private let renderQueue = DispatchQueue(label: "com.iautojs.pip.render", qos: .utility)
+    private var lastRenderedSignature: String = ""
+
+    private static let sharedTimeFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss"
+        return fmt
+    }()
 
     override init() {
         super.init()
-        NotificationCenter.default.addObserver(
+        let nc = NotificationCenter.default
+        nc.addObserver(
             self,
             selector: #selector(handleAudioInterruption(_:)),
             name: AVAudioSession.interruptionNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleMediaServicesReset(_:)),
+            name: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground(_:)),
+            name: UIApplication.didEnterBackgroundNotification,
             object: nil
         )
     }
 
     deinit {
         renderTimer?.cancel()
+        audioWatchdogTimer?.cancel()
+        endTransientBackgroundShield()
         NotificationCenter.default.removeObserver(self)
     }
 
-    // MARK: - 无声混音后台保活（不打断抖音/音乐，保障跨 App 脚本与 8900 Web 服务永不挂起）
+    // MARK: - 第一重 & 第三重：微幅无声混音 + 2.5s 自动巡检复活 + 瞬态后台接力护盾
 
     func setBackgroundAudioEnabled(_ enabled: Bool) {
+        stateLock.lock()
+        audioWanted = enabled
+        stateLock.unlock()
+
         if enabled {
-            startSilentAudio()
+            startSilentAudio(rebuildPlayer: false)
+            startAudioWatchdogIfNeeded()
         } else {
+            stopAudioWatchdog()
             stopSilentAudio()
         }
     }
 
-    private func configureAudioSession() {
+    private var isAudioWanted: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return audioWanted
+    }
+
+    @discardableResult
+    private func configureAudioSession() -> Bool {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
+            return true
         } catch {
-            LogStore.shared.warn("配置后台保活 AVAudioSession 失败: \(error.localizedDescription)")
+            return false
         }
     }
 
-    private func startSilentAudio() {
-        configureAudioSession()
-        if let player = silentPlayer, player.isPlaying {
-            DispatchQueue.main.async { self.isBackgroundAudioActive = true }
-            return
+    private func startSilentAudio(rebuildPlayer: Bool) {
+        _ = configureAudioSession()
+        if rebuildPlayer {
+            silentPlayer?.stop()
+            silentPlayer = nil
         }
-        let wavData = Self.makeSilentWAVData(sampleRate: 8000, durationSeconds: 1)
+        if let player = silentPlayer {
+            if !player.isPlaying {
+                player.play()
+            }
+            if player.isPlaying {
+                DispatchQueue.main.async { self.isBackgroundAudioActive = true }
+                return
+            }
+        }
+
+        // 8kHz 单声道 16-bit 微幅 (±1 LSB) 静音 WAV + volume 0.01，规避 iOS 15 mediaserverd 零能量音频休眠优化
+        let wavData = Self.makeSubtleSilentWAVData(sampleRate: 8000, durationSeconds: 1)
         do {
             let player = try AVAudioPlayer(data: wavData)
             player.numberOfLoops = -1
-            player.volume = 0.0
+            player.volume = 0.01
             player.prepareToPlay()
-            player.play()
+            let ok = player.play()
             self.silentPlayer = player
-            DispatchQueue.main.async { self.isBackgroundAudioActive = true }
-            LogStore.shared.info("后台无声混音保活已开启（切出第三方 App 时脚本与 Web 服务保持满速运行）")
+            DispatchQueue.main.async { self.isBackgroundAudioActive = ok }
+            if ok {
+                LogStore.shared.info("后台防挂起混音保活已激活（支持跨 App 抢麦断流自动复活）")
+            }
         } catch {
             LogStore.shared.error("启动无声后台保活播放器失败: \(error.localizedDescription)")
         }
@@ -117,25 +180,121 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     private func stopSilentAudio() {
         silentPlayer?.stop()
         silentPlayer = nil
+        endTransientBackgroundShield()
         DispatchQueue.main.async { self.isBackgroundAudioActive = false }
         LogStore.shared.info("后台无声保活已关闭")
     }
 
+    /// 每 2.5 秒巡检音频播放状态：解决 TikTok 从直播间/拍摄页退出后不发送 Interruption.ended 导致后台挂起的顽疾
+    private func startAudioWatchdogIfNeeded() {
+        guard audioWatchdogTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 2.5, repeating: 2.5)
+        timer.setEventHandler { [weak self] in
+            guard let self = self, self.isAudioWanted else { return }
+            if self.silentPlayer?.isPlaying != true {
+                if self.configureAudioSession() {
+                    if self.silentPlayer == nil {
+                        self.startSilentAudio(rebuildPlayer: true)
+                    } else {
+                        self.silentPlayer?.play()
+                    }
+                    if self.silentPlayer?.isPlaying == true {
+                        self.endTransientBackgroundShield()
+                        DispatchQueue.main.async { self.isBackgroundAudioActive = true }
+                    }
+                }
+            }
+        }
+        timer.resume()
+        audioWatchdogTimer = timer
+    }
+
+    private func stopAudioWatchdog() {
+        audioWatchdogTimer?.cancel()
+        audioWatchdogTimer = nil
+    }
+
     @objc private func handleAudioInterruption(_ notification: Notification) {
-        guard isBackgroundAudioActive,
+        guard isAudioWanted,
               let info = notification.userInfo,
               let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeVal) else {
             return
         }
-        if type == .ended {
-            configureAudioSession()
+        switch type {
+        case .began:
+            // 前台 App 独占抢占音频通道（如电话或录音）瞬间，立即开启后台瞬态护盾续命
+            beginTransientBackgroundShield(reason: "AudioInterrupted")
+        case .ended:
+            _ = configureAudioSession()
             silentPlayer?.play()
+            if silentPlayer?.isPlaying == true {
+                endTransientBackgroundShield()
+                DispatchQueue.main.async { self.isBackgroundAudioActive = true }
+            }
+        @unknown default:
+            break
         }
     }
 
-    /// 内存动态构造 16-bit 单声道全零静音 WAV，零外部资源文件
-    private static func makeSilentWAVData(sampleRate: UInt32, durationSeconds: UInt32) -> Data {
+    @objc private func handleMediaServicesReset(_ notification: Notification) {
+        guard isAudioWanted else { return }
+        LogStore.shared.warn("检测到系统 mediaserverd 重置，正在自动重建后台保活音频通道...")
+        startSilentAudio(rebuildPlayer: true)
+    }
+
+    @objc private func handleDidEnterBackground(_ notification: Notification) {
+        guard isAudioWanted || (isScriptRunningProvider?() ?? false) else { return }
+        beginTransientBackgroundShield(reason: "EnterBackgroundRelay")
+        if isAudioWanted && silentPlayer?.isPlaying != true {
+            startSilentAudio(rebuildPlayer: false)
+        }
+    }
+
+    /// 开启安全限时（最长 22s 自动释放）的 UIApplication backgroundTask，绝不触发 0x8badf00d 看门狗
+    private func beginTransientBackgroundShield(reason: String) {
+        let startBlock = { [weak self] in
+            guard let self = self else { return }
+            self.endTransientBackgroundShieldOnMain()
+            var taskId: UIBackgroundTaskIdentifier = .invalid
+            taskId = UIApplication.shared.beginBackgroundTask(withName: "iAutoJS-\(reason)") { [weak self] in
+                self?.endTransientBackgroundShieldOnMain()
+            }
+            self.transientBgTask = taskId
+            if taskId != .invalid {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 22.0) { [weak self] in
+                    guard let self = self, self.transientBgTask == taskId else { return }
+                    self.endTransientBackgroundShieldOnMain()
+                }
+            }
+        }
+        if Thread.isMainThread {
+            startBlock()
+        } else {
+            DispatchQueue.main.async(execute: startBlock)
+        }
+    }
+
+    private func endTransientBackgroundShield() {
+        if Thread.isMainThread {
+            endTransientBackgroundShieldOnMain()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.endTransientBackgroundShieldOnMain()
+            }
+        }
+    }
+
+    private func endTransientBackgroundShieldOnMain() {
+        if transientBgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(transientBgTask)
+            transientBgTask = .invalid
+        }
+    }
+
+    /// 内存构造 16-bit 单声道 ±1 LSB 极微底噪静音 WAV（人耳 0 分贝不可闻，但包含非零 PCM 采样防系统静音剔除）
+    private static func makeSubtleSilentWAVData(sampleRate: UInt32, durationSeconds: UInt32) -> Data {
         let numSamples = sampleRate * durationSeconds
         let bytesPerSample: UInt16 = 2
         let numChannels: UInt16 = 1
@@ -158,7 +317,17 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         data.append(littleEndianBytes(UInt16(16))) // bitsPerSample
         data.append(contentsOf: "data".utf8)
         data.append(littleEndianBytes(dataSize))
-        data.append(Data(count: Int(dataSize)))
+
+        var pcm = [Int16](repeating: 0, count: Int(numSamples))
+        for i in stride(from: 0, to: Int(numSamples), by: 64) {
+            pcm[i] = (i % 128 == 0) ? 1 : -1
+        }
+        pcm.withUnsafeBufferPointer { ptr in
+            data.append(UnsafeBufferPointer(
+                start: UnsafeRawPointer(ptr.baseAddress)?.assumingMemoryBound(to: UInt8.self),
+                count: Int(dataSize)
+            ))
+        }
         return data
     }
 
@@ -167,13 +336,81 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         return withUnsafeBytes(of: &le) { Data($0) }
     }
 
-    // MARK: - 画中画 PiP 实时日志悬浮窗
+    // MARK: - 第二重：苹果 7 双保险 — 零 GPS 发热的 3km 粗略蜂窝基站定位保活（抵御前台直播/拍摄独占麦克风）
+
+    func setLocationKeepAliveEnabled(_ enabled: Bool) {
+        stateLock.lock()
+        locationWanted = enabled
+        stateLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if enabled {
+                self.startCoarseLocationKeepAliveOnMain()
+            } else {
+                self.stopCoarseLocationKeepAliveOnMain()
+            }
+        }
+    }
+
+    private func startCoarseLocationKeepAliveOnMain() {
+        let bgModes = Bundle.main.infoDictionary?["UIBackgroundModes"] as? [String] ?? []
+        guard bgModes.contains("location") else {
+            LogStore.shared.warn("Info.plist 未声明 location 后台模式，已跳过辅助基站保活")
+            return
+        }
+
+        let mgr: CLLocationManager
+        if let existing = self.locationManager {
+            mgr = existing
+        } else {
+            let created = CLLocationManager()
+            created.delegate = self
+            created.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+            created.distanceFilter = 1000.0
+            created.pausesLocationUpdatesAutomatically = false
+            created.allowsBackgroundLocationUpdates = true
+            created.showsBackgroundLocationIndicator = false
+            self.locationManager = created
+            mgr = created
+        }
+
+        let authStatus: CLAuthorizationStatus
+        if #available(iOS 14.0, *) {
+            authStatus = mgr.authorizationStatus
+        } else {
+            authStatus = CLLocationManager.authorizationStatus()
+        }
+
+        switch authStatus {
+        case .notDetermined:
+            mgr.requestAlwaysAuthorization()
+            LogStore.shared.info("已请求后台基站辅助保活权限（选择『始终允许』可在 TikTok 独占麦克风时依然保持后台不死）")
+        case .authorizedAlways, .authorizedWhenInUse:
+            mgr.startUpdatingLocation()
+            self.isLocationKeepAliveActive = true
+            LogStore.shared.info("苹果 7 双重保活已开启：3km 粗略基站保活生效（零 GPS 耗电）")
+        default:
+            self.isLocationKeepAliveActive = false
+            LogStore.shared.warn("位置权限未开启，仅使用无声混音单通道保活（可在系统设置中开启位置权限以启用双保险）")
+        }
+    }
+
+    private func stopCoarseLocationKeepAliveOnMain() {
+        locationManager?.stopUpdatingLocation()
+        isLocationKeepAliveActive = false
+        LogStore.shared.info("辅助基站保活已关闭")
+    }
+
+    // MARK: - 第四重：零空转画中画 PiP 实时日志悬浮窗（未开启 PiP 时 0% CPU / 0 字节显存分配）
 
     func updateStatusBanner(_ text: String) {
         DispatchQueue.main.async {
             self.statusBanner = text
+            if self.isPiPActive {
+                self.enqueueCurrentFrame(force: false)
+            }
         }
-        enqueueCurrentFrame()
     }
 
     func attachSampleBufferLayer(_ layer: AVSampleBufferDisplayLayer) {
@@ -193,11 +430,11 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             layer.controlTimebase = tb
         }
 
-        // 先送入首帧以激活 ContentSource
-        enqueueCurrentFrame()
+        // 仅送入单张首帧以就绪 ContentSource，不启动后台循环定时器（彻底消除 39MB/min 空转显存抖动！）
+        enqueueCurrentFrame(force: true)
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        configureAudioSession()
+        _ = configureAudioSession()
 
         let source = AVPictureInPictureController.ContentSource(
             sampleBufferDisplayLayer: layer,
@@ -206,11 +443,8 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         let ctrl = AVPictureInPictureController(contentSource: source)
         ctrl.delegate = self
         ctrl.canStartPictureInPictureAutomaticallyFromInline = autoStartPiPOnBackground
-        // 隐藏快进/快退 15 秒按钮，仅保留播放/暂停按钮用于一键启停脚本
         ctrl.requiresLinearPlayback = true
         self.pipController = ctrl
-
-        startRenderLoop()
     }
 
     func togglePiP() {
@@ -218,12 +452,12 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             LogStore.shared.warn("当前设备或窗口尚未就绪画中画控制器")
             return
         }
-        configureAudioSession()
+        _ = configureAudioSession()
         if !isBackgroundAudioActive {
-            startSilentAudio()
+            setBackgroundAudioEnabled(true)
         }
         ctrl.canStartPictureInPictureAutomaticallyFromInline = autoStartPiPOnBackground
-        enqueueCurrentFrame()
+        enqueueCurrentFrame(force: true)
 
         if ctrl.isPictureInPictureActive {
             ctrl.stopPictureInPicture()
@@ -235,21 +469,26 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     private func startRenderLoop() {
         renderTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: renderQueue)
-        timer.schedule(deadline: .now() + 0.2, repeating: 0.75)
+        timer.schedule(deadline: .now() + 0.1, repeating: 1.0)
         timer.setEventHandler { [weak self] in
-            self?.renderAndEnqueueOnQueue()
+            self?.renderAndEnqueueOnQueue(force: false)
         }
         timer.resume()
         renderTimer = timer
     }
 
-    private func enqueueCurrentFrame() {
+    private func stopRenderLoop() {
+        renderTimer?.cancel()
+        renderTimer = nil
+    }
+
+    private func enqueueCurrentFrame(force: Bool) {
         renderQueue.async { [weak self] in
-            self?.renderAndEnqueueOnQueue()
+            self?.renderAndEnqueueOnQueue(force: force)
         }
     }
 
-    private func renderAndEnqueueOnQueue() {
+    private func renderAndEnqueueOnQueue(force: Bool) {
         guard let layer = displayLayer else { return }
         let width = 560
         let height = 220
@@ -257,23 +496,34 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         let running = isScriptRunningProvider?() ?? false
         let banner = statusBanner
         let recentLogs = LogStore.shared.snapshot(limit: 4)
+        let timeStr = Self.sharedTimeFormatter.string(from: Date())
+        let lastSeq = recentLogs.last?.seq ?? 0
+        let sig = "\(running)|\(banner)|\(lastSeq)|\(timeStr)"
 
-        guard let pixelBuffer = Self.drawDashboardPixelBuffer(
-            width: width,
-            height: height,
-            isRunning: running,
-            banner: banner,
-            logs: recentLogs
-        ),
-        let sampleBuffer = Self.makeSampleBuffer(from: pixelBuffer) else {
+        if !force && sig == lastRenderedSignature {
             return
         }
+        lastRenderedSignature = sig
 
-        DispatchQueue.main.async {
-            if layer.status == .failed {
-                layer.flush()
+        autoreleasepool {
+            guard let pixelBuffer = Self.drawDashboardPixelBuffer(
+                width: width,
+                height: height,
+                isRunning: running,
+                banner: banner,
+                timeStr: timeStr,
+                logs: recentLogs
+            ),
+            let sampleBuffer = Self.makeSampleBuffer(from: pixelBuffer) else {
+                return
             }
-            layer.enqueue(sampleBuffer)
+
+            DispatchQueue.main.async {
+                if layer.status == .failed {
+                    layer.flush()
+                }
+                layer.enqueue(sampleBuffer)
+            }
         }
     }
 
@@ -282,6 +532,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         height: Int,
         isRunning: Bool,
         banner: String,
+        timeStr: String,
         logs: [LogEntry]
     ) -> CVPixelBuffer? {
         let attrs: [CFString: Any] = [
@@ -318,7 +569,6 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             bitmapInfo: bitmapInfo
         ) else { return nil }
 
-        // 翻转坐标系为 UIKit 左上角原点以便绘制富文本
         ctx.translateBy(x: 0, y: CGFloat(height))
         ctx.scaleBy(x: 1.0, y: -1.0)
 
@@ -329,7 +579,6 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         UIColor(red: 0.05, green: 0.07, blue: 0.10, alpha: 1.0).setFill()
         UIRectFill(fullRect)
 
-        // 顶部状态栏背景
         let headerRect = CGRect(x: 0, y: 0, width: width, height: 42)
         (isRunning
             ? UIColor(red: 0.08, green: 0.32, blue: 0.18, alpha: 1.0)
@@ -349,16 +598,12 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         ]
         (titleText as NSString).draw(in: CGRect(x: 36, y: 10, width: width - 150, height: 24), withAttributes: titleAttrs)
 
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm:ss"
-        let timeStr = fmt.string(from: Date())
         let timeAttrs: [NSAttributedString.Key: Any] = [
             .font: UIFont.monospacedSystemFont(ofSize: 14, weight: .medium),
             .foregroundColor: UIColor(white: 0.78, alpha: 1.0)
         ]
         (timeStr as NSString).draw(in: CGRect(x: width - 96, y: 12, width: 84, height: 22), withAttributes: timeAttrs)
 
-        // 绘制最近 4 条实时日志
         var yOffset: CGFloat = 52
         if logs.isEmpty {
             let emptyAttrs: [NSAttributedString.Key: Any] = [
@@ -433,30 +678,61 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     }
 }
 
+extension KeepAlivePiPManager: CLLocationManagerDelegate {
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        stateLock.lock()
+        let wanted = locationWanted
+        stateLock.unlock()
+        guard wanted else { return }
+
+        let status: CLAuthorizationStatus
+        if #available(iOS 14.0, *) {
+            status = manager.authorizationStatus
+        } else {
+            status = CLLocationManager.authorizationStatus()
+        }
+        if status == .authorizedAlways || status == .authorizedWhenInUse {
+            manager.startUpdatingLocation()
+            DispatchQueue.main.async { self.isLocationKeepAliveActive = true }
+            LogStore.shared.info("位置授权已生效，3km 粗略基站辅助保活已自动启动")
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        // 仅借用 CoreLocation 后台活跃断言，不采集或存储任何位置坐标
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        // 忽略飞行模式或无信号时的定位回调错误
+    }
+}
+
 extension KeepAlivePiPManager: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DispatchQueue.main.async { self.isPiPActive = true }
+        startRenderLoop()
         LogStore.shared.info("画中画实时日志悬浮窗已开启")
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        stopRenderLoop()
         DispatchQueue.main.async { self.isPiPActive = false }
-        LogStore.shared.info("画中画悬浮窗已收起")
+        LogStore.shared.info("画中画悬浮窗已收起（已自动停止渲染循环以节省显存）")
     }
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        stopRenderLoop()
         LogStore.shared.warn("画中画启动失败: \(error.localizedDescription)")
     }
 }
 
 extension KeepAlivePiPManager: AVPictureInPictureSampleBufferPlaybackDelegate {
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
-        // 用户点击悬浮窗上的暂停按钮时，立即触发安全停止当前自动化脚本
         if !playing {
             onStopScriptRequested?()
         }
         pictureInPictureController.invalidatePlaybackState()
-        enqueueCurrentFrame()
+        enqueueCurrentFrame(force: true)
     }
 
     func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
@@ -468,7 +744,7 @@ extension KeepAlivePiPManager: AVPictureInPictureSampleBufferPlaybackDelegate {
     }
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
-        enqueueCurrentFrame()
+        enqueueCurrentFrame(force: true)
     }
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {

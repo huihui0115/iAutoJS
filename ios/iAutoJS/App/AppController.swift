@@ -1,6 +1,6 @@
 //
 //  AppController.swift
-//  iAutoJS v0.2.0 应用核心协调器（统一管理驱动、JS 运行时、脚本库、保活/PiP、免电脑自激活与本地 Web IDE）
+//  iAutoJS v0.4.0 应用核心协调器（统一管理驱动、隔离式 JS 运行时、四重保活、内存自愈、免电脑自激活、本地 Web Studio 与自建云控底座）
 //
 
 import Combine
@@ -20,15 +20,24 @@ final class AppController: ObservableObject {
     let scriptStore = ScriptStore()
     let keepAliveManager = KeepAlivePiPManager()
     let pairingController = SelfPairingController()
+    let cloudAgent = CloudAgent()
+    let healthMonitor = MemoryAndDeviceMonitor.shared
     private(set) var localServer: LocalServer!
 
     private var loopTimer: DispatchSourceTimer?
     private var cancellables = Set<AnyCancellable>()
 
     init() {
+        // 确保主线程设备指标缓存在第一时间初始化
+        _ = DeviceMetricsCache.shared
+        _ = MemoryAndDeviceMonitor.shared
+
         self.localServer = LocalServer(controller: self, port: 8900)
         self.jsRuntime.scriptStore = self.scriptStore
+        self.jsRuntime.keepAliveManager = self.keepAliveManager
+        self.jsRuntime.cloudAgent = self.cloudAgent
         self.pairingController.attach(appController: self)
+        self.cloudAgent.attach(appController: self)
 
         // 绑定 JSRuntime 与画中画悬浮窗状态联动
         self.jsRuntime.onPiPStatusUpdate = { [weak self] banner in
@@ -47,6 +56,11 @@ final class AppController: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
+        cloudAgent.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
         refreshDeviceState()
         localServer.start()
     }
@@ -56,35 +70,41 @@ final class AppController: ObservableObject {
     }
 
     func refreshDeviceState() {
-        let prov = SelfRunnerBridge.inspectEmbeddedProvisioning()
-        let ip = SelfRunnerBridge.localWiFiIPAddress()
-        pairingController.refreshPairingFileStatus()
-        DispatchQueue.main.async {
-            self.provisioningInfo = prov
-            self.wifiIP = ip
-            self.driverName = self.jsRuntime.driver.name
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let prov = SelfRunnerBridge.inspectEmbeddedProvisioning()
+            let ip = SelfRunnerBridge.localWiFiIPAddress()
+            self.pairingController.refreshPairingFileStatus()
+            let snap = DeviceMetricsCache.shared.snapshot
+            let drvName = self.jsRuntime.driver.name
+
+            DispatchQueue.main.async {
+                DeviceMetricsCache.shared.refreshOnMainThread()
+                self.provisioningInfo = prov
+                self.wifiIP = ip
+                self.driverName = drvName
+            }
+            let gta = (prov["getTaskAllow"] as? Bool) ?? false
+            let parsed = (prov["parsed"] as? Bool) ?? false
+            LogStore.shared.info("状态已刷新 | PID=\(SelfRunnerBridge.currentProcessID()) | \(snap.hardwareMachine) iOS \(snap.systemVersion) | RAM=\(Int(snap.totalRAMMB))MB | IP=\(ip) | get-task-allow=\(parsed ? String(gta) : "未解析")")
         }
-        let gta = (prov["getTaskAllow"] as? Bool) ?? false
-        let parsed = (prov["parsed"] as? Bool) ?? false
-        LogStore.shared.info("状态已刷新 | PID=\(SelfRunnerBridge.currentProcessID()) | iOS=\(UIDevice.current.systemVersion) | IP=\(ip) | get-task-allow=\(parsed ? String(gta) : "未解析")")
     }
 
+    /// 任意线程 100% 零 DispatchQueue.main.sync 阻塞生成完整状态快照
     func buildStatusDictionary() -> [String: Any] {
-        let mapper = CoordinateMapper.current()
-        var model = ""
-        var sysVer = ""
-        let read = {
-            model = UIDevice.current.model
-            sysVer = UIDevice.current.systemVersion
-        }
-        if Thread.isMainThread { read() } else { DispatchQueue.main.sync(execute: read) }
+        let snap = DeviceMetricsCache.shared.snapshot
+        let mapper = CoordinateMapper(screenWidthPt: snap.widthPt, screenHeightPt: snap.heightPt, scale: snap.scale)
+        let drv = jsRuntime.driver
 
         return [
-            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0",
+            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0",
             "bundleId": Bundle.main.bundleIdentifier ?? "",
             "pid": Int(SelfRunnerBridge.currentProcessID()),
-            "model": model,
-            "systemVersion": sysVer,
+            "model": snap.model,
+            "machine": snap.hardwareMachine,
+            "systemVersion": snap.systemVersion,
+            "totalRAMMB": snap.totalRAMMB,
+            "isLowMemoryDevice": snap.isLowMemoryDevice,
             "widthPt": mapper.screenWidthPt,
             "heightPt": mapper.screenHeightPt,
             "scale": mapper.scale,
@@ -92,14 +112,17 @@ final class AppController: ObservableObject {
             "pixelHeight": mapper.pixelHeight,
             "wifiIP": SelfRunnerBridge.localWiFiIPAddress(),
             "httpPort": Int(localServer.port),
-            "driverName": jsRuntime.driver.name,
-            "driverActive": jsRuntime.driver.isActive,
+            "driverName": drv.name,
+            "driverActive": drv.isActive,
             "jsRunning": jsRuntime.isRunning,
             "activeScriptName": jsRuntime.activeScriptName,
             "keepAliveActive": keepAliveManager.isBackgroundAudioActive,
+            "locationKeepAliveActive": keepAliveManager.isLocationKeepAliveActive,
             "pipActive": keepAliveManager.isPiPActive,
             "pipStatus": keepAliveManager.statusBanner,
             "foregroundApp": SelfRunnerBridge.foregroundApplicationSummary(),
+            "health": MemoryAndDeviceMonitor.shared.healthDictionary(),
+            "cloud": cloudAgent.statusDictionary(),
             "pairing": pairingController.statusDictionary(),
             "provisioning": SelfRunnerBridge.inspectEmbeddedProvisioning()
         ]
@@ -108,11 +131,11 @@ final class AppController: ObservableObject {
     // MARK: - 脚本运行与定时循环调度
 
     @discardableResult
-    func runScript(code: String, name: String) -> Bool {
+    func runScript(code: String, name: String, completion: ((Bool, String?) -> Void)? = nil) -> Bool {
         if autoKeepAliveWhenRunning && !keepAliveManager.isBackgroundAudioActive {
             keepAliveManager.setBackgroundAudioEnabled(true)
         }
-        return jsRuntime.run(code: code, name: name)
+        return jsRuntime.run(code: code, name: name, completion: completion)
     }
 
     func startLoopingSelectedScript(intervalSeconds: Int) {
@@ -147,6 +170,7 @@ final class AppController: ObservableObject {
 
     func stopAllExecution() {
         stopLoopTimerOnly()
+        cloudAgent.resumeHumanIntervention(approved: false)
         jsRuntime.stop()
     }
 
@@ -172,10 +196,11 @@ final class AppController: ObservableObject {
             let loadedClasses = classes.filter { $0.value }.map { $0.key }.sorted()
             LogStore.shared.info("就绪核心类 (\(loadedClasses.count)): \(loadedClasses.joined(separator: ", "))")
             if classes["XCAXClient_iOS"] == true || classes["XCTRunnerDaemonSession"] == true {
-                jsRuntime.driver = SelfRunnerDriver()
-                DispatchQueue.main.async { self.driverName = self.jsRuntime.driver.name }
+                let newDrv = SelfRunnerDriver()
+                jsRuntime.driver = newDrv
+                DispatchQueue.main.async { self.driverName = newDrv.name }
                 keepAliveManager.updateStatusBanner("驱动已激活")
-                LogStore.shared.info("已切换自动化驱动至: \(jsRuntime.driver.name)")
+                LogStore.shared.info("已切换自动化驱动至: \(newDrv.name)")
             }
         }
         updateLastReport(["action": "xctest_probe", "result": result])
@@ -214,9 +239,11 @@ final class AppController: ObservableObject {
 
     @discardableResult
     func runDumpForegroundNodes(maxDepth: Int = 28, maxNodes: Int = 600, includeSpringBoard: Bool = true) -> [String: Any] {
+        let opts = NodeSnapshotCache.shared.currentTreeOptions()
         let result = SelfRunnerBridge.dumpForegroundNodes(
             maxDepth: maxDepth,
             maxNodes: maxNodes,
+            maxChildren: opts.maxChildren,
             includeSpringBoard: includeSpringBoard
         )
         let ok = (result["ok"] as? Bool) ?? false
@@ -233,12 +260,16 @@ final class AppController: ObservableObject {
 
     @discardableResult
     func runSynthesizeTap(x: Double, y: Double, durationMs: Int = 40) -> [String: Any] {
-        SelfRunnerBridge.synthesizeTap(x: x, y: y, durationMs: durationMs)
+        NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
+        VisionEngine.invalidateLiveCachesOnAction()
+        return SelfRunnerBridge.synthesizeTap(x: x, y: y, durationMs: durationMs)
     }
 
     @discardableResult
     func runSynthesizeSwipe(x1: Double, y1: Double, x2: Double, y2: Double, durationMs: Int = 320) -> [String: Any] {
-        SelfRunnerBridge.synthesizeSwipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: durationMs)
+        NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
+        VisionEngine.invalidateLiveCachesOnAction()
+        return SelfRunnerBridge.synthesizeSwipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: durationMs)
     }
 
     func runQuickOCRPreview() {

@@ -1,6 +1,6 @@
 //
 //  ContentView.swift
-//  iAutoJS v0.2.0 手机端四标签工作台（脚本库 / 免电脑6位码激活 / 节点与视觉 / 日志控制台，100% 兼容 iOS 15.0+）
+//  iAutoJS v0.4.0 手机端四标签工作台（脚本库+苹果7双重保活 / 免电脑6位码激活 / 节点与视觉异步探针 / 自建云控与日志，100% 兼容 iOS 15.0+）
 //
 
 import SwiftUI
@@ -20,7 +20,7 @@ struct ContentView: View {
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            // 隐藏挂载的 AVSampleBufferDisplayLayer，保障画中画实时日志悬浮窗随时可唤起
+            // 隐藏挂载的 AVSampleBufferDisplayLayer（未开启 PiP 时零空转开销）
             PiPLayerHostRepresentable(manager: controller.keepAliveManager)
                 .frame(width: 1, height: 1)
 
@@ -29,7 +29,9 @@ struct ContentView: View {
                     controller: controller,
                     scriptStore: controller.scriptStore,
                     jsRuntime: jsRuntime,
-                    keepAlive: controller.keepAliveManager
+                    keepAlive: controller.keepAliveManager,
+                    health: controller.healthMonitor,
+                    cloud: controller.cloudAgent
                 )
                 .tabItem {
                     Label("脚本库", systemImage: "play.rectangle.fill")
@@ -54,33 +56,36 @@ struct ContentView: View {
                 ConsoleTabView(
                     controller: controller,
                     localServer: localServer,
+                    cloud: controller.cloudAgent,
                     logStore: logStore
                 )
                 .tabItem {
-                    Label("日志与Web", systemImage: "terminal.fill")
+                    Label("云控与日志", systemImage: "terminal.fill")
                 }
             }
         }
     }
 }
 
-// MARK: - Tab 1: 脚本管理、编辑器、后台保活与画中画悬浮窗
+// MARK: - Tab 1: 脚本管理、苹果 7 四重保活、内存健康与悬浮窗
 
 private struct ScriptsTabView: View {
     @ObservedObject var controller: AppController
     @ObservedObject var scriptStore: ScriptStore
     @ObservedObject var jsRuntime: JSRuntime
     @ObservedObject var keepAlive: KeepAlivePiPManager
+    @ObservedObject var health: MemoryAndDeviceMonitor
+    @ObservedObject var cloud: CloudAgent
 
     @State private var editingScript: ScriptItem?
     @State private var showNewSheet = false
     @State private var newName = ""
-    @State private var newCode = "// 新建自动化脚本\npip.setStatus(\"执行中\");\nlog(\"iOS:\", device.systemVersion);\n"
+    @State private var newCode = "// 新建自动化脚本\nstatus(\"Running\");\nlog(\"iOS:\", device.systemVersion, device.health());\n"
 
     var body: some View {
         NavigationView {
             List {
-                Section(header: Text("运行状态与后台悬浮窗")) {
+                Section(header: Text("驱动、内存健康与苹果 7 防杀后台")) {
                     HStack {
                         Circle()
                             .fill(jsRuntime.driver.isActive ? Color.green : Color.orange)
@@ -90,18 +95,58 @@ private struct ScriptsTabView: View {
                         Spacer()
                     }
 
-                    Toggle("无声混音后台保活（跨 App 不挂起）", isOn: Binding(
+                    HStack {
+                        Text("内存 \(String(format: "%.1f", health.footprintMB))MB")
+                            .font(.system(.caption, design: .monospaced))
+                        if health.batteryPercent >= 0 {
+                            Text("· 电量 \(health.batteryPercent)%\(health.isCharging ? "⚡" : "")")
+                                .font(.system(.caption, design: .monospaced))
+                        }
+                        Text("· 温度 \(health.thermalState)")
+                            .font(.system(.caption, design: .monospaced))
+                        Spacer()
+                        Button("释放内存") {
+                            DispatchQueue.global(qos: .utility).async {
+                                health.performMemoryRelief(reason: "界面手动释放")
+                            }
+                        }
+                        .font(.caption.bold())
+                    }
+                    .foregroundColor(.secondary)
+
+                    Toggle("无声混音后台保活（2.5s 断流自动复活）", isOn: Binding(
                         get: { keepAlive.isBackgroundAudioActive },
                         set: { keepAlive.setBackgroundAudioEnabled($0) }
+                    ))
+
+                    Toggle("苹果 7 基站双保险保活（防直播/抢麦杀后台）", isOn: Binding(
+                        get: { keepAlive.isLocationKeepAliveActive },
+                        set: { keepAlive.setLocationKeepAliveEnabled($0) }
+                    ))
+
+                    Toggle("挂机降亮度省电防烫模式", isOn: Binding(
+                        get: { health.isPowerSaveEnabled },
+                        set: { health.setPowerSaveMode($0) }
                     ))
 
                     if keepAlive.isPiPSupported {
                         Button(action: { keepAlive.togglePiP() }) {
                             HStack {
                                 Image(systemName: keepAlive.isPiPActive ? "pip.exit" : "pip.enter")
-                                Text(keepAlive.isPiPActive ? "收起画中画实时日志浮窗" : "开启画中画实时日志悬浮窗")
+                                Text(keepAlive.isPiPActive ? "收起画中画实时日志浮窗" : "按需开启画中画日志浮窗")
                                     .fontWeight(.semibold)
                             }
+                        }
+                    }
+
+                    if cloud.isWaitingForHuman {
+                        Button(action: { cloud.resumeHumanIntervention(approved: true) }) {
+                            HStack {
+                                Image(systemName: "hand.tap.fill")
+                                Text("已完成人工验证 (\(cloud.humanWaitReason)) · 点击继续脚本")
+                                    .fontWeight(.bold)
+                            }
+                            .foregroundColor(.orange)
                         }
                     }
 
@@ -167,15 +212,15 @@ private struct ScriptsTabView: View {
                 }
 
                 Section(header: Text("定时循环挂机")) {
-                    Button("每 30 秒自动循环运行首个选中脚本") {
+                    Button("每 30 秒自动循环运行选中脚本") {
                         controller.startLoopingSelectedScript(intervalSeconds: 30)
                     }
-                    Button("每 5 分钟自动循环运行首个选中脚本") {
+                    Button("每 5 分钟自动循环运行选中脚本") {
                         controller.startLoopingSelectedScript(intervalSeconds: 300)
                     }
                 }
             }
-            .navigationTitle("iAutoJS v0.2.0")
+            .navigationTitle("iAutoJS v0.4.0")
             .sheet(item: $editingScript) { item in
                 ScriptEditorSheet(
                     title: "编辑脚本",
@@ -335,7 +380,7 @@ private struct ActivationTabView: View {
     }
 }
 
-// MARK: - Tab 3: 原生节点树、Vision OCR 与跨 App 快捷实测
+// MARK: - Tab 3: 原生节点树、Vision OCR 与跨 App 快捷实测（全后台异步执行防卡 UI）
 
 private struct InspectorTabView: View {
     @ObservedObject var controller: AppController
@@ -345,29 +390,48 @@ private struct InspectorTabView: View {
     var body: some View {
         NavigationView {
             List {
-                Section(header: Text("混合感知引擎快捷实测")) {
+                Section(header: Text("混合感知与存储清理快捷实测")) {
                     Button("1. 抓取当前前台原生无障碍节点树") {
-                        controller.runDumpForegroundNodes()
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            _ = controller.runDumpForegroundNodes()
+                        }
                     }
                     Button("2. 执行全屏 Apple Vision 硬件加速 OCR") {
                         controller.runQuickOCRPreview()
+                    }
+                    Button("3. 清理脚本历史导入相册缓存 (cleanAlbum)") {
+                        DispatchQueue.global(qos: .utility).async {
+                            let removed = JSSystemBridge().cleanAlbum()
+                            LogStore.shared.info("手动执行 cleanAlbum 完成，共清理 \(removed) 项脚本导入素材")
+                        }
                     }
                     HStack {
                         TextField("目标 Bundle ID", text: $targetBundleId)
                             .font(.system(size: 13, design: .monospaced))
                             .autocapitalization(.none)
                         Button("跨App启动") {
-                            _ = SelfRunnerBridge.launchApplication(bundleID: targetBundleId)
+                            let bid = targetBundleId
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                _ = SelfRunnerBridge.launchApplication(bundleID: bid)
+                            }
                         }
                         .foregroundColor(.blue)
                     }
                 }
 
-                Section(header: Text("底层引擎手动探针 (调试排障用)")) {
-                    Button("扫描 DDI 与 usr/lib 路径") { controller.runDDIScan() }
-                    Button("手动执行 dlopen(XCTest) 加载") { controller.runXCTestLoadProbe() }
-                    Button("探测 XCTRunnerDaemonSession 握手") { controller.runDaemonSessionProbe() }
-                    Button("显式请求开启系统自动化模式") { controller.runEnableAutomationMode() }
+                Section(header: Text("底层引擎手动探针 (后台异步排障)")) {
+                    Button("扫描 DDI 与 usr/lib 路径") {
+                        DispatchQueue.global(qos: .userInitiated).async { _ = controller.runDDIScan() }
+                    }
+                    Button("手动执行 dlopen(XCTest) 加载") {
+                        DispatchQueue.global(qos: .userInitiated).async { _ = controller.runXCTestLoadProbe() }
+                    }
+                    Button("探测 XCTRunnerDaemonSession 握手") {
+                        DispatchQueue.global(qos: .userInitiated).async { _ = controller.runDaemonSessionProbe() }
+                    }
+                    Button("显式请求开启系统自动化模式") {
+                        DispatchQueue.global(qos: .userInitiated).async { _ = controller.runEnableAutomationMode() }
+                    }
                 }
 
                 if !controller.lastReportJSON.isEmpty {
@@ -383,11 +447,12 @@ private struct InspectorTabView: View {
     }
 }
 
-// MARK: - Tab 4: 电脑 Web Studio 地址与实时日志控制台
+// MARK: - Tab 4: 自建云控服务器连接、电脑 Web Studio 地址与实时日志控制台
 
 private struct ConsoleTabView: View {
     @ObservedObject var controller: AppController
     @ObservedObject var localServer: LocalServer
+    @ObservedObject var cloud: CloudAgent
     @ObservedObject var logStore: LogStore
     @State private var copiedURL = false
     @State private var copiedDiag = false
@@ -396,16 +461,70 @@ private struct ConsoleTabView: View {
         "http://\(controller.wifiIP):\(localServer.port)"
     }
 
+    private var cloudStateText: String {
+        switch cloud.state {
+        case .disconnected: return "未连接"
+        case .connecting: return "连接中..."
+        case .connected: return "✅ 已在线"
+        case .reconnecting(let n): return "重连中 (第\(n)次)"
+        }
+    }
+
     var body: some View {
         NavigationView {
             List {
-                Section(header: Text("💻 电脑端可视化 Web Studio (投屏 + 节点拾取)")) {
+                Section(
+                    header: Text("☁️ 自建云控 / 群控中控服务器 (WebSocket)"),
+                    footer: Text("设备固定 ID: \(cloud.deviceId)（重签覆盖安装不变）。后期搭建服务器后填入 ws://IP:端口/ws/v1/agent 即可实现多机任务下发、远程投屏与心跳监控。")
+                ) {
+                    HStack {
+                        Text("连接状态").foregroundColor(.secondary)
+                        Spacer()
+                        Text(cloudStateText)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .foregroundColor(cloud.state == .connected ? .green : .primary)
+                    }
+
+                    TextField("ws://服务器IP:9100/ws/v1/agent", text: $cloud.serverURL)
+                        .font(.system(size: 12, design: .monospaced))
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+
+                    HStack {
+                        TextField("机位编号 (如 A01)", text: $cloud.deviceAlias)
+                            .font(.system(size: 12, design: .monospaced))
+                        Divider()
+                        TextField("分组标签 (如 US,TikTok)", text: $cloud.groupTags)
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+
+                    SecureField("鉴权 Token (可选)", text: $cloud.token)
+                        .font(.system(size: 12, design: .monospaced))
+
+                    Toggle("启动 App 自动连接云控服务器", isOn: $cloud.autoConnect)
+
+                    HStack {
+                        Button(cloud.state == .connected ? "重新连接服务器" : "连接云控服务器") {
+                            cloud.connect()
+                        }
+                        .foregroundColor(.blue)
+                        Spacer()
+                        if cloud.state != .disconnected {
+                            Button("断开") {
+                                cloud.disconnect()
+                            }
+                            .foregroundColor(.red)
+                        }
+                    }
+                }
+
+                Section(header: Text("💻 局域网可视化 Web Studio (投屏 + 节点拾取 + 截小图)")) {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(localServer.isListening ? studioURL : "Web 服务未启动")
                                 .font(.system(.headline, design: .monospaced))
                                 .foregroundColor(.blue)
-                            Text("电脑浏览器打开上方地址即可实时投屏、鼠标点屏幕高亮原生节点并一键生成脚本代码")
+                            Text("电脑浏览器打开上方地址即可实时投屏、拾取节点、框选制作找图小图模板")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -446,7 +565,7 @@ private struct ConsoleTabView: View {
                     }
                 }
             }
-            .navigationTitle("控制台与日志")
+            .navigationTitle("云控与日志")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("刷新IP") { controller.refreshDeviceState() }

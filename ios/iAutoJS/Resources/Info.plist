@@ -42,7 +42,12 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>location</string>
 	</array>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>iAutoJS 在低内存老机型（如 iPhone 7）跨应用运行大型任务时，可选使用低功耗粗略基站保活防止系统挂起后台脚本（不收集或上传任何位置数据）。</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>iAutoJS 在低内存老机型（如 iPhone 7）跨应用运行大型任务时，可选使用低功耗粗略基站保活防止系统挂起后台脚本（不收集或上传任何位置数据）。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>iAutoJS 需要本地网络权限以提供 Web 可视化调试台、热更新脚本与本机免电脑无线自配对自激活。</string>
 	<key>NSPhotoLibraryUsageDescription</key>

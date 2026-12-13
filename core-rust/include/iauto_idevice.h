@@ -54,6 +54,7 @@ int32_t iauto_self_activate_rp(
     uint32_t scope_id,
     const char *pairing_file_path,
     uint32_t target_pid,
+    uint8_t ios_major_version,
     IAutoAuthorizedCb authorized_cb,
     void *ctx,
     IAutoFFIResult *out

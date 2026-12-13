@@ -13,6 +13,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// 返回当前主 App 进程 PID
 + (int)currentProcessID;
 
+/// 同步更新主线程缓存的屏幕逻辑宽高、倍率与界面方向（供后台线程零阻塞读取与横竖屏触控合成）
++ (void)updateCachedScreenWidth:(double)widthPt
+                         height:(double)heightPt
+                          scale:(double)scale
+                    orientation:(NSInteger)orientation
+    NS_SWIFT_NAME(updateCachedScreen(width:height:scale:orientation:));
+
+/// 清空已缓存的无障碍节点句柄映射（脚本停止或内存告警时释放）
++ (void)clearCachedAXElements;
+
+/// 主动通知 libmalloc 释放空闲脏页物理内存回系统内核（防 2GB 老机型 Jetsam 强杀）
++ (void)relieveMemoryPressure;
+
 /// 获取当前局域网 Wi-Fi (en0) IPv4 地址，未连接时返回 "127.0.0.1"
 + (NSString *)localWiFiIPAddress;
 
@@ -37,6 +50,13 @@ NS_ASSUME_NONNULL_BEGIN
                                                        maxNodes:(NSInteger)maxNodes
                                              includeSpringBoard:(BOOL)includeSpringBoard
     NS_SWIFT_NAME(dumpForegroundNodes(maxDepth:maxNodes:includeSpringBoard:));
+
+/// 带单层最大子节点裁剪的极速原生节点树拉取（专为 TikTok 超长信息流/评论列表与 A9/A10 老机型加速）
++ (NSDictionary<NSString *, id> *)dumpForegroundNodesWithMaxDepth:(NSInteger)maxDepth
+                                                       maxNodes:(NSInteger)maxNodes
+                                                    maxChildren:(NSInteger)maxChildren
+                                             includeSpringBoard:(BOOL)includeSpringBoard
+    NS_SWIFT_NAME(dumpForegroundNodes(maxDepth:maxNodes:maxChildren:includeSpringBoard:));
 
 /// 通过无障碍语义动作 (AXPress / 2010) 直接触发指定快照节点的点击
 + (NSDictionary<NSString *, id> *)performSemanticClickWithNodeUID:(NSString *)nodeUID

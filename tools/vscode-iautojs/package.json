@@ -1,8 +1,8 @@
 {
   "name": "iautojs-studio",
   "displayName": "iAutoJS Studio (iOS Automation)",
-  "description": "One-click run, stop, live console, UI node snapshot & TikTok snippets for self-hosted iAutoJS iOS framework.",
-  "version": "0.3.0",
+  "description": "One-click run, stop, live console, UI node & Accelerate template matching for self-hosted iAutoJS v0.4.0 iOS framework.",
+  "version": "0.4.0",
   "publisher": "iautojs",
   "engines": {
     "vscode": "^1.75.0"

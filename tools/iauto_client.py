@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS 电脑端核心通信与编排客户端 (供 CLI / MCP Server / VS Code 插件共同调用)
-支持：Wi-Fi 无线直连 & USB 自动端口转发双通道自动切换、本地 require 模块依赖自动同步、AI 高密度节点树摘要压缩。
+iAutoJS v0.4.0 电脑端核心通信与编排客户端 (供 CLI / MCP Server / VS Code 插件共同调用)
+支持：
+1. Wi-Fi 无线直连 & USB 自动端口转发双通道真实 HTTP 存活探测与无感切换；
+2. 本地 require('./...') / require('../...') 模块依赖 + findImage/clickImage 小图模板自动同步；
+3. AI 高密度原生无障碍节点树摘要压缩。
 """
 
+import base64
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import time
@@ -20,6 +23,8 @@ from typing import Any, Dict, List, Optional, Tuple
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SNAP_DIR = PROJECT_ROOT / ".iauto"
 CONFIG_FILE = SNAP_DIR / "connection.json"
+
+BINARY_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".m4v", ".plist", ".bin"}
 
 
 def load_connection_config() -> Dict[str, Any]:
@@ -36,13 +41,19 @@ def save_connection_config(cfg: Dict[str, Any]) -> None:
     CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _tcp_reachable(host: str, port: int, timeout: float = 0.8) -> bool:
-    if not host:
+def _http_status_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
+    """真实探测 HTTP /api/status JSON 响应，避免拔掉数据线后残留僵尸 usbmux forward 端口假活"""
+    if not host or port <= 0:
         return False
+    url = f"http://{host}:{port}/api/status"
     try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+            return isinstance(data, dict) and ("pid" in data)
+    except Exception:
         return False
 
 
@@ -65,6 +76,14 @@ def _detect_usb_udid() -> Optional[str]:
         return (usb[0] if usb else devs[0]).get("UniqueDeviceID")
     except Exception:
         return None
+
+
+def _strip_js_comments(code: str) -> str:
+    # 移除多行注释与单行注释，保留字符串字面量不被误删
+    pattern = re.compile(
+        r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(/\*[\s\S]*?\*/|//[^\r\n]*)"""
+    )
+    return pattern.sub(lambda m: m.group(1) if m.group(1) else "", code)
 
 
 class IAutoClient:
@@ -92,25 +111,27 @@ class IAutoClient:
         # 1. 显式指定了 host
         if self.host_override and self.host_override.lower() != "usb":
             port = self.port_override or int(self.cfg.get("port", 8900))
-            if not _tcp_reachable(self.host_override, port, timeout=1.5):
-                raise RuntimeError(f"无法连接指定手机地址 http://{self.host_override}:{port}，请确认手机 iAutoJS 已打开且在同一局域网。")
+            if not _http_status_reachable(self.host_override, port, timeout=1.8):
+                raise RuntimeError(
+                    f"无法连接指定手机地址 http://{self.host_override}:{port}，请确认手机 iAutoJS 已打开且在同一局域网。"
+                )
             self.base_url = f"http://{self.host_override}:{port}"
             self.channel = f"wifi({self.host_override}:{port})"
             return self.base_url
 
-        # 2. 若 mode == wifi 且已配 wifiHost
         mode = str(self.cfg.get("mode", "auto")).lower()
         saved_wifi = str(self.cfg.get("wifiHost", "")).strip()
         remote_port = int(self.cfg.get("port", 8900))
         usb_port = int(self.cfg.get("usbLocalPort", 18900))
 
-        if mode == "wifi" and saved_wifi and _tcp_reachable(saved_wifi, remote_port, timeout=1.2):
+        # 2. 若 mode == wifi 且已配 wifiHost
+        if mode == "wifi" and saved_wifi and _http_status_reachable(saved_wifi, remote_port, timeout=1.5):
             self.base_url = f"http://{saved_wifi}:{remote_port}"
             self.channel = f"wifi({saved_wifi}:{remote_port})"
             return self.base_url
 
-        # 3. 复用已存在的本地 USB 转发端口
-        if _tcp_reachable("127.0.0.1", usb_port, timeout=0.4):
+        # 3. 复用已存在且真实响应 /api/status 的本地 USB 转发端口
+        if _http_status_reachable("127.0.0.1", usb_port, timeout=0.6):
             self.base_url = f"http://127.0.0.1:{usb_port}"
             self.channel = f"usb-existing(127.0.0.1:{usb_port})"
             self._remember_wifi_ip_quietly()
@@ -124,8 +145,8 @@ class IAutoClient:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            for _ in range(12):
-                if _tcp_reachable("127.0.0.1", usb_port, timeout=0.4):
+            for _ in range(14):
+                if _http_status_reachable("127.0.0.1", usb_port, timeout=0.6):
                     self.base_url = f"http://127.0.0.1:{usb_port}"
                     self.channel = f"usb({udid[:10]}... -> 127.0.0.1:{usb_port})"
                     self._remember_wifi_ip_quietly()
@@ -134,7 +155,7 @@ class IAutoClient:
             self.close()
 
         # 5. USB 未插线时，自动回退尝试上次记录的手机局域网 Wi-Fi IP
-        if saved_wifi and _tcp_reachable(saved_wifi, remote_port, timeout=1.5):
+        if saved_wifi and _http_status_reachable(saved_wifi, remote_port, timeout=1.8):
             self.base_url = f"http://{saved_wifi}:{remote_port}"
             self.channel = f"wifi-fallback({saved_wifi}:{remote_port})"
             return self.base_url
@@ -228,11 +249,14 @@ class IAutoClient:
         return {
             "device": {
                 "model": st.get("model"),
+                "machine": st.get("machine", ""),
                 "ios": st.get("systemVersion"),
                 "widthPt": st.get("widthPt"),
                 "heightPt": st.get("heightPt"),
+                "scale": st.get("scale"),
                 "driverActive": st.get("driverActive"),
                 "foregroundApp": st.get("foregroundApp"),
+                "health": st.get("health", {}),
                 "channel": self.channel,
             },
             "totalNodes": len(raw_nodes),
@@ -252,24 +276,60 @@ class IAutoClient:
         }
 
     def sync_local_dependencies(self, entry_file: Path) -> List[str]:
-        """扫描脚本中的 require('./xxx') 并将本地依赖模块自动上传至手机 data/modules/"""
+        """自动扫描并同步本地 require('./...' / '../...') 模块以及 findImage/clickImage 引用的本地小图模板"""
         synced: List[str] = []
-        visited = set()
-        base_dir = entry_file.resolve().parent
-        pattern = re.compile(r"""require\(\s*['"](\./[^'"]+)['"]\s*\)""")
+        visited_js = set()
+        synced_tpl = set()
+        entry_resolved = entry_file.resolve()
+        base_dir = entry_resolved.parent
+
+        req_pattern = re.compile(r"""require\(\s*['"]((?:\./|\.\./)[^'"]+)['"]\s*\)""")
+        img_pattern = re.compile(
+            r"""(?:findImage|findAllImages|existsImage|waitImage|clickImage)\(\s*['"]([^'"]+)['"]"""
+        )
+
+        def _try_sync_template(img_ref: str, caller_dir: Path) -> None:
+            if not img_ref or img_ref.startswith("data:image/") or img_ref in synced_tpl:
+                return
+            candidates = [
+                caller_dir / img_ref,
+                caller_dir / "templates" / img_ref,
+                PROJECT_ROOT / "templates" / img_ref,
+                PROJECT_ROOT / "scripts" / "templates" / img_ref,
+                PROJECT_ROOT / img_ref,
+            ]
+            for c in list(candidates):
+                if not c.suffix:
+                    candidates.append(c.with_suffix(".png"))
+            for cand in candidates:
+                if cand.is_file():
+                    synced_tpl.add(img_ref)
+                    remote_rel = img_ref if "/" in img_ref.replace("\\", "/") else f"templates/{cand.name}"
+                    self.push_binary_file(remote_rel, cand.read_bytes())
+                    synced.append(f"tpl:{remote_rel}")
+                    break
 
         def _walk(file_path: Path) -> None:
-            if not file_path.exists() or file_path in visited:
+            if not file_path.exists() or file_path in visited_js:
                 return
-            visited.add(file_path)
-            text = file_path.read_text(encoding="utf-8")
-            for match in pattern.findall(text):
-                rel = match[2:]
-                cand = (file_path.parent / rel).resolve()
+            visited_js.add(file_path)
+            raw_text = file_path.read_text(encoding="utf-8")
+            clean_text = _strip_js_comments(raw_text)
+
+            for img_ref in img_pattern.findall(clean_text):
+                _try_sync_template(img_ref.strip(), file_path.parent)
+
+            for req_rel in req_pattern.findall(clean_text):
+                cand = (file_path.parent / req_rel).resolve()
                 if not cand.exists() and not cand.suffix:
                     cand = cand.with_suffix(".js")
-                if cand.exists():
-                    rel_to_base = cand.relative_to(base_dir).as_posix() if cand.is_relative_to(base_dir) else cand.name
+                if cand.is_file():
+                    if cand.is_relative_to(base_dir):
+                        rel_to_base = cand.relative_to(base_dir).as_posix()
+                    elif cand.is_relative_to(PROJECT_ROOT):
+                        rel_to_base = cand.relative_to(PROJECT_ROOT).as_posix()
+                    else:
+                        rel_to_base = cand.name
                     mod_code = cand.read_text(encoding="utf-8")
                     self.request_json(
                         "POST",
@@ -279,7 +339,7 @@ class IAutoClient:
                     synced.append(rel_to_base)
                     _walk(cand)
 
-        _walk(entry_file.resolve())
+        _walk(entry_resolved)
         return synced
 
     def eval_expression(self, expr: str) -> Dict[str, Any]:
@@ -306,10 +366,34 @@ class IAutoClient:
     def push_data_file(self, remote_rel_path: str, content: str) -> Dict[str, Any]:
         return self.request_json("POST", "/api/fs/write", {"path": remote_rel_path, "content": content})
 
+    def push_binary_file(self, remote_rel_path: str, raw_bytes: bytes) -> Dict[str, Any]:
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return self.request_json("POST", "/api/fs/write-base64", {"path": remote_rel_path, "base64": b64})
+
     def pull_data_file(self, remote_rel_path: str) -> str:
         q = urllib.parse.quote(remote_rel_path)
         res = self.request_json("GET", f"/api/fs/read?path={q}")
         return str(res.get("content", ""))
+
+    def pull_binary_file(self, remote_rel_path: str) -> bytes:
+        q = urllib.parse.quote(remote_rel_path)
+        res = self.request_json("GET", f"/api/fs/read-base64?path={q}")
+        return base64.b64decode(str(res.get("base64", "")))
+
+    def crop_template_on_device(self, name: str, region: List[float]) -> Dict[str, Any]:
+        return self.request_json("POST", "/api/vision/crop-template", {"name": name, "region": region})
+
+    def find_image_on_device(
+        self,
+        template: str,
+        threshold: float = 0.82,
+        region: Optional[List[float]] = None,
+        limit: int = 5,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"template": template, "threshold": threshold, "limit": limit}
+        if region and len(region) >= 4:
+            payload["region"] = region[:4]
+        return self.request_json("POST", "/api/vision/find-image", payload)
 
 
 def format_compact_ui_tree(raw_nodes: List[Dict[str, Any]], max_items: int = 140) -> List[str]:
@@ -335,7 +419,6 @@ def format_compact_ui_tree(raw_nodes: List[Dict[str, Any]], max_items: int = 140
         val = str(n.get("value", "")).strip()
         txt = label or title or val
 
-        # 过滤既无文案也无 ID 的纯空白布局容器 Other / Group / Window
         if not txt and not ident and ntype not in interactive_types:
             continue
         if ntype in ("StaticText", "Cell") and not txt and not ident:

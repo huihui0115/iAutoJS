@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS 标准 MCP Server (stdio JSON-RPC 2.0)
+iAutoJS v0.4.0 标准 MCP Server (stdio JSON-RPC 2.0)
 兼容所有主流 AI 客户端：OpenAI Codex CLI、Claude Code、VS Code Cline/Roo Code (DeepSeek)、Cursor、Continue、Antigravity。
-同时自适应支持 newline-delimited JSON (MCP 2024-11-05+) 与 Content-Length 帧头模式。
+同时自适应支持 newline-delimited JSON (MCP 2024-11-05+) 与分片安全的 Content-Length 帧头模式。
 """
 
 import json
@@ -11,19 +11,19 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 from iauto_client import IAutoClient, PROJECT_ROOT
 
 SERVER_INFO = {
     "name": "iautojs-mcp",
-    "version": "0.3.0",
+    "version": "0.4.0",
 }
 
 TOOLS_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "iauto_status",
-        "description": "Get connected iPhone device info, iOS version, screen resolution (pt), foreground app, and driver activation state.",
+        "description": "Get connected iPhone device info, hardware model, iOS version, screen resolution (pt), memory footprint/battery health, cloud agent state, foreground app, and driver activation state.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -49,23 +49,60 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "iauto_eval",
-        "description": "Execute a quick one-line iAutoJS concise JavaScript expression on the iPhone and immediately return its result (e.g. `click('Profile')`, `openApp('tiktok')`, `checkIP()`, `readBelow('Followers')`). Ideal for step-by-step interactive UI exploration.",
+        "description": "Execute a quick one-line iAutoJS concise JavaScript expression on the iPhone in an isolated JS session and immediately return its result (e.g. `click('Profile')`, `openApp('tiktok')`, `clickImage('like.png')`, `device.health()`, `readBelow('Followers')`).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "expression": {"type": "string", "description": "JavaScript expression using iAutoJS Prelude API."},
+                "expression": {"type": "string", "description": "JavaScript expression using iAutoJS v0.4.0 Prelude API."},
                 "host": {"type": "string"}
             },
             "required": ["expression"],
         },
     },
     {
-        "name": "iauto_run_script",
-        "description": "Push and execute a JavaScript automation script (or local .js file path) on the iPhone, wait for execution logs, and return collected logs for verification.",
+        "name": "iauto_crop_template",
+        "description": "Crop a logical point rectangle [x, y, width, height] directly from the live iPhone screen and save it as a PNG template under `Documents/data/templates/<name>` on the phone for millisecond `findImage` / `clickImage` matching.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "file_path": {"type": "string", "description": "Optional path to a local .js file (auto-syncs local require('./...') modules)."},
+                "name": {"type": "string", "description": "Template filename, e.g. 'gift_icon.png'."},
+                "region": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "[x, y, width, height] in logical points (pt)."
+                },
+                "host": {"type": "string"}
+            },
+            "required": ["name", "region"],
+        },
+    },
+    {
+        "name": "iauto_find_image",
+        "description": "Test hardware-accelerated Accelerate template matching (`findImage`) on the live iPhone screen and return matched coordinates, similarity score, and cost in milliseconds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "template": {"type": "string", "description": "Template filename in phone `templates/` or local `.png` path."},
+                "threshold": {"type": "number", "default": 0.82},
+                "region": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": "Optional search ROI [x, y, width, height] in pt."
+                },
+                "host": {"type": "string"}
+            },
+            "required": ["template"],
+        },
+    },
+    {
+        "name": "iauto_run_script",
+        "description": "Push and execute a JavaScript automation script (auto-syncing local require() modules and referenced PNG templates) on the iPhone, wait for execution logs, and return collected logs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string", "description": "Optional path to a local .js file (auto-syncs local modules & PNG templates)."},
                 "code": {"type": "string", "description": "Inline JS script source code (used if file_path is not provided)."},
                 "name": {"type": "string", "description": "Script display name.", "default": "ai_task.js"},
                 "wait_seconds": {"type": "number", "description": "Seconds to wait and collect live execution logs.", "default": 8},
@@ -95,7 +132,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "iauto_deploy_script",
-        "description": "Save a verified script permanently into the iPhone's on-device offline script library so the user can run it unplugged.",
+        "description": "Save a verified script (and its local module/template dependencies) permanently into the iPhone's on-device offline script library so the user can run it unplugged.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -146,6 +183,25 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
             expr = str(args.get("expression", ""))
             return json.dumps(client.eval_expression(expr), ensure_ascii=False, indent=2)
 
+        if name == "iauto_crop_template":
+            tpl_name = str(args.get("name", "tpl.png"))
+            region = [float(x) for x in (args.get("region") or [0, 0, 32, 32])[:4]]
+            return json.dumps(client.crop_template_on_device(tpl_name, region), ensure_ascii=False, indent=2)
+
+        if name == "iauto_find_image":
+            tpl = str(args.get("template", ""))
+            p = Path(tpl)
+            if not p.is_absolute() and (PROJECT_ROOT / p).is_file():
+                p = (PROJECT_ROOT / p).resolve()
+            if p.is_file():
+                remote_name = f"templates/{p.name}"
+                client.push_binary_file(remote_name, p.read_bytes())
+                tpl = remote_name
+            th = float(args.get("threshold", 0.82) or 0.82)
+            reg = args.get("region")
+            reg_list = [float(x) for x in reg[:4]] if isinstance(reg, list) and len(reg) >= 4 else None
+            return json.dumps(client.find_image_on_device(tpl, threshold=th, region=reg_list), ensure_ascii=False, indent=2)
+
         if name == "iauto_run_script":
             fp = str(args.get("file_path", "") or "").strip()
             script_name = str(args.get("name", "ai_task.js") or "ai_task.js")
@@ -172,7 +228,7 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
                 for x in client.get_logs(limit=120)
             ]
             return json.dumps(
-                {"started": start_res, "syncedModules": synced, "stillRunning": client.get_status().get("jsRunning"), "logs": logs},
+                {"started": start_res, "syncedDependencies": synced, "stillRunning": client.get_status().get("jsRunning"), "logs": logs},
                 ensure_ascii=False,
                 indent=2,
             )
@@ -204,14 +260,24 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
             else:
                 code = str(args.get("code", ""))
             res = client.deploy_script(name=target_name, code=code)
-            return json.dumps({"ok": res.get("ok"), "name": target_name, "syncedModules": synced}, ensure_ascii=False)
+            return json.dumps({"ok": res.get("ok"), "name": target_name, "syncedDependencies": synced}, ensure_ascii=False)
 
     raise ValueError(f"Unknown tool: {name}")
 
 
 # ============================================================================
-# 自适应 JSON-RPC 2.0 stdio 传输层 (兼容行分隔 JSON 与 Content-Length 帧头)
+# 自适应 JSON-RPC 2.0 stdio 传输层 (分片读取保护，兼容行分隔 JSON 与 Content-Length 帧头)
 # ============================================================================
+
+def _read_exact(stream: BinaryIO, length: int) -> Optional[bytes]:
+    buf = bytearray()
+    while len(buf) < length:
+        chunk = stream.read(length - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
 
 def read_message() -> Tuple[Optional[Dict[str, Any]], str]:
     stdin = sys.stdin.buffer
@@ -227,9 +293,13 @@ def read_message() -> Tuple[Optional[Dict[str, Any]], str]:
             length = int(stripped.split(b":", 1)[1].strip())
             while True:
                 hdr = stdin.readline()
-                if not hdr or hdr in (b"\r\n", b"\n"):
+                if not hdr:
+                    return None, "header"
+                if hdr in (b"\r\n", b"\n"):
                     break
-            body = stdin.read(length)
+            body = _read_exact(stdin, length)
+            if body is None:
+                return None, "header"
             return json.loads(body.decode("utf-8")), "header"
 
         return json.loads(stripped.decode("utf-8")), "line"
@@ -252,7 +322,6 @@ def handle_rpc(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     msg_id = msg.get("id")
     params = msg.get("params") or {}
 
-    # Notifications have no id
     if msg_id is None:
         return None
 

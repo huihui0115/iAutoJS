@@ -193,7 +193,28 @@ final class SelfPairingController: ObservableObject {
     private var netService: NetService?
     private var permissionProbe: LocalNetworkPermissionProbe?
     private var bonjourResolver: RemotedBonjourResolver?
+    private let stateLock = NSLock()
     private var busy = false
+
+    private func tryAcquireBusy() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if busy { return false }
+        busy = true
+        return true
+    }
+
+    private func releaseBusy() {
+        stateLock.lock()
+        busy = false
+        stateLock.unlock()
+    }
+
+    private var isBusy: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return busy
+    }
 
     init(appController: AppController? = nil) {
         self.appController = appController
@@ -247,8 +268,7 @@ final class SelfPairingController: ObservableObject {
 
     /// 启动 iOS 27+ 免电脑 6 位码无线自配对
     func startSixDigitPairing() {
-        guard !busy else { return }
-        busy = true
+        guard tryAcquireBusy() else { return }
         DispatchQueue.main.async { self.phase = .waitingForSettings }
 
         // 请求通知权限，以便用户在『设置 › 开发者』页面时直接在顶部横幅看到 6 位配对码
@@ -265,7 +285,7 @@ final class SelfPairingController: ObservableObject {
             guard let self = self else { return }
             self.permissionProbe = nil
             if !granted {
-                self.busy = false
+                self.releaseBusy()
                 let msg = "未获得本地网络权限，请在『设置 › 隐私与安全性 › 本地网络』中允许 iAutoJS"
                 LogStore.shared.error(msg)
                 DispatchQueue.main.async { self.phase = .failed(msg) }
@@ -308,7 +328,7 @@ final class SelfPairingController: ObservableObject {
 
             DispatchQueue.main.async {
                 self.stopBonjourAdvertising()
-                self.busy = false
+                self.releaseBusy()
                 self.refreshPairingFileStatus()
                 if rc == 0 {
                     let summary = devName.isEmpty ? "本机配对凭证已生成" : "\(devName) 配对成功"
@@ -330,11 +350,11 @@ final class SelfPairingController: ObservableObject {
 
     /// 执行免电脑、免 VPN 本机自激活（优先走 RemotePairing 纯软件 CDTunnel，其次走传统 Lockdown）
     func startOnDeviceSelfActivation() {
-        guard !busy else { return }
+        guard !isBusy else { return }
         refreshPairingFileStatus()
 
         if FileManager.default.fileExists(atPath: Self.rpPairingFilePath) {
-            busy = true
+            guard tryAcquireBusy() else { return }
             DispatchQueue.main.async { self.phase = .activating("正在扫描本机 RemotePairing 服务...") }
             LogStore.shared.info("开始免电脑本机自激活 (纯软件 CDTunnel，无需 VPN 扩展权限)...")
 
@@ -350,7 +370,7 @@ final class SelfPairingController: ObservableObject {
                 guard let self = self else { return }
                 self.bonjourResolver = nil
                 guard let ep = ep else {
-                    self.busy = false
+                    self.releaseBusy()
                     let msg = "未在局域网发现本机 _remoted._tcp 服务（请确认已连接 Wi-Fi 且开发者模式已开启）"
                     LogStore.shared.warn(msg)
                     DispatchQueue.main.async { self.phase = .failed(msg) }
@@ -366,7 +386,7 @@ final class SelfPairingController: ObservableObject {
         }
 
         if FileManager.default.fileExists(atPath: Self.lockdownPairingFilePath) {
-            busy = true
+            guard tryAcquireBusy() else { return }
             DispatchQueue.main.async { self.phase = .activating("正在通过 Lockdown 授权本机 PID...") }
             runLockdownSelfActivation()
             return
@@ -380,6 +400,7 @@ final class SelfPairingController: ObservableObject {
     private func runRpSelfActivation(host: String, port: UInt16, scopeId: UInt32) {
         let pairPath = Self.rpPairingFilePath
         let pid = UInt32(SelfRunnerBridge.currentProcessID())
+        let major = UInt8(clamping: DeviceMetricsCache.shared.snapshot.iosMajorVersion)
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -392,6 +413,7 @@ final class SelfPairingController: ObservableObject {
                         scopeId,
                         pathC,
                         pid,
+                        major,
                         authorizedTrampoline,
                         retainedCtx,
                         &res
@@ -406,7 +428,7 @@ final class SelfPairingController: ObservableObject {
             Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
 
             DispatchQueue.main.async {
-                self.busy = false
+                self.releaseBusy()
                 if rc == 0 {
                     let msg = "免电脑自激活成功 (RSD服务:\(svcCount), Session:\(uuid.prefix(8)))"
                     LogStore.shared.info(msg)
@@ -423,7 +445,7 @@ final class SelfPairingController: ObservableObject {
     private func runLockdownSelfActivation() {
         let pairPath = Self.lockdownPairingFilePath
         let pid = UInt32(SelfRunnerBridge.currentProcessID())
-        let major = UInt8(Int(UIDevice.current.systemVersion.split(separator: ".").first ?? "16") ?? 16)
+        let major = UInt8(clamping: DeviceMetricsCache.shared.snapshot.iosMajorVersion)
         let host = parseManualEndpoint(manualEndpoint)?.0 ?? "127.0.0.1"
         let port = parseManualEndpoint(manualEndpoint)?.1 ?? 62078
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
@@ -450,7 +472,7 @@ final class SelfPairingController: ObservableObject {
             Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
 
             DispatchQueue.main.async {
-                self.busy = false
+                self.releaseBusy()
                 if rc == 0 {
                     let msg = "Lockdown 自激活成功 (Session:\(uuid.prefix(8)))"
                     LogStore.shared.info(msg)
@@ -545,7 +567,7 @@ final class SelfPairingController: ObservableObject {
         return [
             "phase": phaseText,
             "pin": currentPin,
-            "busy": busy,
+            "busy": isBusy,
             "hasRpPairingFile": hasRpPairingFile,
             "hasLockdownPairingFile": hasLockdownPairingFile,
             "rpPath": Self.rpPairingFilePath

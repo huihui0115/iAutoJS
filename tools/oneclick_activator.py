@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v0.2.0 Windows 全自动一键激活核心引擎
+iAutoJS v0.4.0 Windows 全自动一键激活核心引擎
 流程：识别 USB 真机 -> 自动检查/挂载 DDI -> 拉起手机 iAutoJS -> testmanagerd 授权 PID
      -> 手机进程内加载 XCTest 与 DaemonSession 握手 -> 脱机态原生节点树验收
 """
@@ -128,7 +128,7 @@ def ensure_ddi_mounted(udid: str) -> None:
 
 async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb_studio: bool) -> int:
     print("========================================================")
-    print("   ⚡ iAutoJS v0.2.0 一键脱机激活引擎 (iOS 15 - 27)")
+    print("   ⚡ iAutoJS v0.4.0 一键脱机激活引擎 (iOS 15 - 27)")
     print("========================================================")
     print("[1/6] 正在扫描 USB 连接的 iOS 真机...")
     udid, bundle_id, dev_info = detect_device_and_bundle(udid, bundle_id)
@@ -165,7 +165,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
 
         pid = int(status["pid"])
         wifi_ip = status.get("wifiIP", "127.0.0.1")
-        app_ver = status.get("appVersion", "0.2.0")
+        app_ver = status.get("appVersion", "0.4.0")
         print(f"      ✓ 已握手 iAutoJS v{app_ver} | PID={pid} | 手机 Wi-Fi IP={wifi_ip}")
 
         if status.get("driverActive"):
@@ -246,7 +246,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="iAutoJS v0.2.0 Windows 一键脱机激活引擎")
+    parser = argparse.ArgumentParser(description="iAutoJS v0.4.0 Windows 一键脱机激活引擎")
     parser.add_argument("--udid", default="", help="指定设备 UDID")
     parser.add_argument("--bundle-id", default="", help="指定 iAutoJS Bundle ID")
     parser.add_argument("--local-port", type=int, default=18900, help="USB 本地映射端口")

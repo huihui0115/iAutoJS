@@ -83,7 +83,7 @@ func main() {
 	for {
 		fmt.Println()
 		fmt.Println("╔══════════════════════════════════════════════════════════╗")
-		fmt.Println("║        iAutoJS v0.2.0 Windows 一键激活与调试助手         ║")
+		fmt.Println("║        iAutoJS v0.4.0 Windows 一键激活与调试助手         ║")
 		fmt.Println("╠══════════════════════════════════════════════════════════╣")
 		fmt.Println("║  [1] ⚡ 一键激活手机脱机自动化 (完成后即可直接拔线脱机)  ║")
 		fmt.Println("║  [2] 💻 一键激活 + 打开电脑可视化 Web Studio (USB零延迟) ║")

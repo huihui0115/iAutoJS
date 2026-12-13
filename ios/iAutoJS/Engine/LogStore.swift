@@ -1,13 +1,14 @@
 //
 //  LogStore.swift
-//  iAutoJS 线程安全日志中心（同时服务 SwiftUI 界面与本地 HTTP 调试台）
+//  iAutoJS 线程安全日志中心（内置 120ms UI 刷新节流、内存紧急瘦身与云控增量游标读取）
 //
 
 import Combine
 import Foundation
 
-/// 单条结构化日志
+/// 单条结构化日志（带单调递增序号 seq，供云控增量批量拉取）
 struct LogEntry: Identifiable, Codable {
+    let seq: UInt64
     let id: String
     let timestamp: String
     let level: String
@@ -26,6 +27,8 @@ final class LogStore: ObservableObject {
 
     private let lock = NSLock()
     private var buffer: [LogEntry] = []
+    private var nextSeq: UInt64 = 0
+    private var publishPending: Bool = false
     private let maxEntries = 300
     private let formatter: DateFormatter
 
@@ -36,11 +39,13 @@ final class LogStore: ObservableObject {
     }
 
     func log(_ message: String, level: String = "INFO") {
-        let ts: String
+        var shouldScheduleUI = false
         lock.lock()
-        ts = formatter.string(from: Date())
+        nextSeq += 1
+        let ts = formatter.string(from: Date())
         let entry = LogEntry(
-            id: UUID().uuidString,
+            seq: nextSeq,
+            id: "\(nextSeq)",
             timestamp: ts,
             level: level,
             message: message
@@ -49,12 +54,26 @@ final class LogStore: ObservableObject {
         if buffer.count > maxEntries {
             buffer.removeFirst(buffer.count - maxEntries)
         }
-        let snapshot = buffer
+        if !publishPending {
+            publishPending = true
+            shouldScheduleUI = true
+        }
         lock.unlock()
 
-        DispatchQueue.main.async {
-            self.entries = snapshot
+        // 120ms 节流合并主线程 UI 刷新，防止后台脚本高频打印拖慢 A9/A10 CPU 或造成 SwiftUI 重排抖动
+        if shouldScheduleUI {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                self?.flushPublishedEntriesOnMain()
+            }
         }
+    }
+
+    private func flushPublishedEntriesOnMain() {
+        lock.lock()
+        let snap = buffer
+        publishPending = false
+        lock.unlock()
+        self.entries = snap
     }
 
     func info(_ message: String) { log(message, level: "INFO") }
@@ -65,9 +84,24 @@ final class LogStore: ObservableObject {
     func clear() {
         lock.lock()
         buffer.removeAll()
+        publishPending = false
         lock.unlock()
         DispatchQueue.main.async {
             self.entries = []
+        }
+    }
+
+    /// 供苹果 7 内存自愈守护在物理内存逼近警戒线时主动瘦身日志缓存
+    func trimTo(limit: Int) {
+        let cap = max(30, limit)
+        lock.lock()
+        if buffer.count > cap {
+            buffer.removeFirst(buffer.count - cap)
+        }
+        let snap = buffer
+        lock.unlock()
+        DispatchQueue.main.async {
+            self.entries = snap
         }
     }
 
@@ -78,6 +112,16 @@ final class LogStore: ObservableObject {
             return buffer
         }
         return Array(buffer.suffix(limit))
+    }
+
+    /// 拉取序号大于 afterSeq 的增量日志（供 CloudAgent 批量流式上报中控服务器）
+    func entriesAfter(seq afterSeq: UInt64, limit: Int = 100) -> (entries: [LogEntry], latestSeq: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        let filtered = buffer.filter { $0.seq > afterSeq }
+        let sliced = filtered.count <= limit ? filtered : Array(filtered.suffix(limit))
+        let latest = sliced.last?.seq ?? afterSeq
+        return (sliced, latest)
     }
 
     func exportPlainText() -> String {

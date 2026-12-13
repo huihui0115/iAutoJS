@@ -1,6 +1,6 @@
 //
 //  NodeSelector.swift
-//  iAutoJS 原生节点模型（含父子层级）、链式选择器与统一坐标映射器
+//  iAutoJS v0.4.0 原生节点模型、链式选择器、零阻塞坐标映射器与 90ms 动作感知/withSnapshot 锁帧节点缓存
 //
 
 import CoreGraphics
@@ -97,7 +97,7 @@ struct UINode: Identifiable, Codable {
     }
 }
 
-/// 统一坐标映射器（屏蔽逻辑点 pt、物理像素 px 与归一化坐标差异）
+/// 统一坐标映射器（基于 DeviceMetricsCache 原子快照，100% 零 DispatchQueue.main.sync 死锁）
 struct CoordinateMapper {
     let screenWidthPt: Double
     let screenHeightPt: Double
@@ -107,22 +107,12 @@ struct CoordinateMapper {
     var pixelHeight: Int { Int((screenHeightPt * scale).rounded()) }
 
     static func current() -> CoordinateMapper {
-        var width: Double = 0
-        var height: Double = 0
-        var scale: Double = 1
-
-        let read = {
-            let bounds = UIScreen.main.bounds
-            width = Double(bounds.width)
-            height = Double(bounds.height)
-            scale = Double(UIScreen.main.scale)
-        }
-        if Thread.isMainThread {
-            read()
-        } else {
-            DispatchQueue.main.sync(execute: read)
-        }
-        return CoordinateMapper(screenWidthPt: width, screenHeightPt: height, scale: scale)
+        let snap = DeviceMetricsCache.shared.snapshot
+        return CoordinateMapper(
+            screenWidthPt: snap.widthPt,
+            screenHeightPt: snap.heightPt,
+            scale: snap.scale
+        )
     }
 
     /// 归一化坐标 (0~1) -> 逻辑点 (pt)
@@ -144,6 +134,114 @@ struct CoordinateMapper {
     }
 }
 
+/// 原生节点树全局裁剪参数与 90ms 动作感知微缓存 + withSnapshot 作用域锁帧管理器
+final class NodeSnapshotCache {
+    static let shared = NodeSnapshotCache()
+
+    private let lock = NSLock()
+    private var defaultMaxDepth: Int = 28
+    private var defaultMaxNodes: Int = 800
+    private var defaultMaxChildren: Int = 80
+    private var defaultIncludeSpringBoard: Bool = true
+
+    private var cachedNodes: [UINode] = []
+    private var cachedTimestamp: TimeInterval = 0
+    private var cachedDepth: Int = 0
+    private var cachedIncludeSB: Bool = false
+    private var lockDepth: Int = 0
+
+    /// 极短微缓存窗口：消除同一 JS 判断语句连续多次 exists/findOne 造成的重复 AX IPC
+    private let microCacheTTL: TimeInterval = 0.090
+
+    private init() {
+        MemoryAndDeviceMonitor.shared.registerCachePurgeHook { [weak self] in
+            self?.invalidate(forceEvenIfLocked: false)
+        }
+    }
+
+    func updateTreeOptions(maxDepth: Int?, maxNodes: Int?, maxChildren: Int?, includeSpringBoard: Bool?) {
+        lock.lock()
+        if let d = maxDepth, d >= 1 { defaultMaxDepth = min(64, d) }
+        if let n = maxNodes, n >= 20 { defaultMaxNodes = min(3000, n) }
+        if let c = maxChildren, c >= 5 { defaultMaxChildren = min(500, c) }
+        if let sb = includeSpringBoard { defaultIncludeSpringBoard = sb }
+        cachedNodes.removeAll()
+        cachedTimestamp = 0
+        lock.unlock()
+    }
+
+    func currentTreeOptions() -> (maxDepth: Int, maxNodes: Int, maxChildren: Int, includeSpringBoard: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (defaultMaxDepth, defaultMaxNodes, defaultMaxChildren, defaultIncludeSpringBoard)
+    }
+
+    /// 进入 withSnapshot 锁帧区间：锁定当前节点树与屏幕帧，区间内零重复跨进程抓树
+    func lockSnapshot() {
+        lock.lock()
+        lockDepth += 1
+        lock.unlock()
+    }
+
+    /// 退出 withSnapshot 锁帧区间
+    func unlockSnapshot() {
+        lock.lock()
+        if lockDepth > 0 {
+            lockDepth -= 1
+        }
+        if lockDepth == 0 {
+            cachedNodes.removeAll()
+            cachedTimestamp = 0
+        }
+        lock.unlock()
+    }
+
+    func resetAllLocks() {
+        lock.lock()
+        lockDepth = 0
+        cachedNodes.removeAll()
+        cachedTimestamp = 0
+        lock.unlock()
+    }
+
+    /// 任何点击、滑动、输入、按键、切 App 动作触发时立即失效缓存，杜绝脏读旧界面
+    func invalidate(forceEvenIfLocked: Bool = false) {
+        lock.lock()
+        if forceEvenIfLocked || lockDepth == 0 {
+            cachedNodes.removeAll()
+            cachedTimestamp = 0
+        }
+        lock.unlock()
+    }
+
+    func readCachedIfValid(requiredDepth: Int, includeSpringBoard: Bool) -> [UINode]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cachedNodes.isEmpty else { return nil }
+        guard cachedDepth >= requiredDepth else { return nil }
+        if includeSpringBoard && !cachedIncludeSB { return nil }
+
+        if lockDepth > 0 {
+            return cachedNodes
+        }
+        let age = ProcessInfo.processInfo.systemUptime - cachedTimestamp
+        if age >= 0 && age <= microCacheTTL {
+            return cachedNodes
+        }
+        return nil
+    }
+
+    func storeSnapshot(_ nodes: [UINode], depth: Int, includeSpringBoard: Bool) {
+        guard !nodes.isEmpty else { return }
+        lock.lock()
+        cachedNodes = nodes
+        cachedDepth = depth
+        cachedIncludeSB = includeSpringBoard
+        cachedTimestamp = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
+    }
+}
+
 /// 链式原生节点查询条件（在原生 Swift 层求值，避免全量 XML 序列化开销）
 final class NodeQuery {
     var elementType: String?
@@ -157,8 +255,8 @@ final class NodeQuery {
     var enabledFilter: Bool?
     var selectedFilter: Bool?
     var boundsContainer: NodeRect?
-    var maxDepthValue: Int = 32
-    var includeSystemAlertsValue: Bool = true
+    var maxDepthValue: Int = NodeSnapshotCache.shared.currentTreeOptions().maxDepth
+    var includeSystemAlertsValue: Bool = NodeSnapshotCache.shared.currentTreeOptions().includeSpringBoard
 
     func matches(_ node: UINode, screenWidth: Double, screenHeight: Double) -> Bool {
         if node.depth > maxDepthValue { return false }
@@ -266,6 +364,7 @@ final class InactiveProbeDriver: AutomationDriver {
     }
 
     func openURL(_ urlString: String) -> Bool {
+        VisionEngine.invalidateLiveCachesOnAction()
         let res = SelfRunnerBridge.openURL(urlString)
         return (res["ok"] as? Bool) ?? false
     }
@@ -281,10 +380,24 @@ final class SelfRunnerDriver: AutomationDriver {
     private(set) var isActive: Bool = true
     let supportsNodeTree: Bool = true
 
+    private func invalidateLiveCachesBeforeMutation() {
+        NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
+        VisionEngine.invalidateLiveCachesOnAction()
+    }
+
     func snapshotNodes(maxDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool) -> [UINode] {
+        if let hit = NodeSnapshotCache.shared.readCachedIfValid(
+            requiredDepth: maxDepth,
+            includeSpringBoard: includeSpringBoard
+        ) {
+            return hit
+        }
+
+        let opts = NodeSnapshotCache.shared.currentTreeOptions()
         let res = SelfRunnerBridge.dumpForegroundNodes(
             maxDepth: maxDepth,
-            maxNodes: 800,
+            maxNodes: opts.maxNodes,
+            maxChildren: opts.maxChildren,
             includeSpringBoard: includeSpringBoard
         )
         guard let rawList = res["nodes"] as? [[String: Any]] else {
@@ -294,7 +407,6 @@ final class SelfRunnerDriver: AutomationDriver {
         out.reserveCapacity(rawList.count)
         for item in rawList {
             let visible = (item["visible"] as? Bool) ?? true
-            // 注意：即便 visibleOnly 为 true，仍保留完整树索引关系由上层过滤，防止父节点因 CGRectZero 被提前丢弃断链
             let rect = NodeRect(
                 x: (item["x"] as? Double) ?? 0,
                 y: (item["y"] as? Double) ?? 0,
@@ -319,10 +431,12 @@ final class SelfRunnerDriver: AutomationDriver {
                 process: (item["process"] as? String) ?? ""
             ))
         }
+        NodeSnapshotCache.shared.storeSnapshot(out, depth: maxDepth, includeSpringBoard: includeSpringBoard)
         return out
     }
 
     func tap(x: Double, y: Double, durationMs: Int) -> Bool {
+        invalidateLiveCachesBeforeMutation()
         let res = SelfRunnerBridge.synthesizeTap(x: x, y: y, durationMs: durationMs)
         let ok = (res["ok"] as? Bool) ?? false
         if !ok {
@@ -333,6 +447,7 @@ final class SelfRunnerDriver: AutomationDriver {
     }
 
     func swipe(x1: Double, y1: Double, x2: Double, y2: Double, durationMs: Int) -> Bool {
+        invalidateLiveCachesBeforeMutation()
         let res = SelfRunnerBridge.synthesizeSwipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: durationMs)
         let ok = (res["ok"] as? Bool) ?? false
         if !ok {
@@ -343,6 +458,7 @@ final class SelfRunnerDriver: AutomationDriver {
     }
 
     func performSemanticClick(nodeUid: String) -> Bool {
+        invalidateLiveCachesBeforeMutation()
         let res = SelfRunnerBridge.performSemanticClick(nodeUID: nodeUid)
         let ok = (res["ok"] as? Bool) ?? false
         if !ok {
@@ -353,6 +469,7 @@ final class SelfRunnerDriver: AutomationDriver {
     }
 
     func inputText(_ text: String) -> Bool {
+        invalidateLiveCachesBeforeMutation()
         let res = SelfRunnerBridge.synthesizeInputText(text)
         let ok = (res["ok"] as? Bool) ?? false
         if !ok {
@@ -363,11 +480,13 @@ final class SelfRunnerDriver: AutomationDriver {
     }
 
     func pressKey(_ key: String) -> Bool {
+        invalidateLiveCachesBeforeMutation()
         let res = SelfRunnerBridge.pressHardwareButton(named: key)
         return (res["ok"] as? Bool) ?? false
     }
 
     func launchApp(bundleId: String) -> Bool {
+        invalidateLiveCachesBeforeMutation()
         let res = SelfRunnerBridge.launchApplication(bundleID: bundleId)
         let ok = (res["ok"] as? Bool) ?? false
         if !ok {
@@ -378,6 +497,7 @@ final class SelfRunnerDriver: AutomationDriver {
     }
 
     func terminateApp(bundleId: String) -> Bool {
+        invalidateLiveCachesBeforeMutation()
         let res = SelfRunnerBridge.terminateApplication(bundleID: bundleId)
         let ok = (res["ok"] as? Bool) ?? false
         if !ok {
@@ -388,6 +508,7 @@ final class SelfRunnerDriver: AutomationDriver {
     }
 
     func openURL(_ urlString: String) -> Bool {
+        invalidateLiveCachesBeforeMutation()
         let res = SelfRunnerBridge.openURL(urlString)
         return (res["ok"] as? Bool) ?? false
     }

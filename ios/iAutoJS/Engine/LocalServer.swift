@@ -1,6 +1,7 @@
 //
 //  LocalServer.swift
-//  iAutoJS v0.2.0 零第三方依赖本地 HTTP 服务与内置全功能 Web Studio (实时投屏 / 原生节点拾取器 / 取色 / OCR / 多脚本 IDE)
+//  iAutoJS v0.4.0 零第三方依赖并发 HTTP 服务与内置全功能 Web Studio
+//  （并发 Worker 路由防阻塞 / 实时投屏 / 原生节点拾取器 / 框选一键截小图模板 / Accelerate 找图测试 / 云控配置 / 多脚本 IDE）
 //
 
 import Combine
@@ -12,7 +13,8 @@ final class LocalServer: ObservableObject {
     @Published private(set) var port: UInt16 = 8900
 
     private var listener: NWListener?
-    private let queue = DispatchQueue(label: "com.iautojs.httpserver", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.iautojs.httpserver.io", qos: .userInitiated)
+    private let workerQueue = DispatchQueue(label: "com.iautojs.httpserver.worker", qos: .userInitiated, attributes: .concurrent)
     private unowned let controller: AppController
 
     init(controller: AppController, port: UInt16 = 8900) {
@@ -37,7 +39,7 @@ final class LocalServer: ObservableObject {
                 case .ready:
                     DispatchQueue.main.async { self.isListening = true }
                     let ip = SelfRunnerBridge.localWiFiIPAddress()
-                    LogStore.shared.info("iAutoJS Web Studio 已启动: http://\(ip):\(self.port)")
+                    LogStore.shared.info("iAutoJS Web Studio v0.4.0 已启动: http://\(ip):\(self.port)")
                 case .failed(let err):
                     DispatchQueue.main.async { self.isListening = false }
                     LogStore.shared.error("HTTP 服务启动失败: \(err.localizedDescription)")
@@ -50,7 +52,7 @@ final class LocalServer: ObservableObject {
             newListener.newConnectionHandler = { [weak self] conn in
                 self?.handleConnection(conn)
             }
-            newListener.start(queue: queue)
+            newListener.start(queue: ioQueue)
             self.listener = newListener
         } catch {
             LogStore.shared.error("创建 NWListener 异常: \(error.localizedDescription)")
@@ -64,17 +66,35 @@ final class LocalServer: ObservableObject {
     }
 
     private func handleConnection(_ connection: NWConnection) {
-        connection.start(queue: queue)
-        receiveLoop(connection: connection, buffer: Data())
+        connection.start(queue: ioQueue)
+        // 30s 半开空闲连接自动清理保护，防止异常客户端占用 socket 句柄
+        let timeoutWork = DispatchWorkItem { [weak connection] in
+            connection?.cancel()
+        }
+        ioQueue.asyncAfter(deadline: .now() + 30.0, execute: timeoutWork)
+        receiveLoop(connection: connection, buffer: Data(), parsedHeader: nil, timeoutWork: timeoutWork)
     }
 
-    private func receiveLoop(connection: NWConnection, buffer: Data) {
+    private struct ParsedHTTPHeader {
+        let text: String
+        let bodyStartOffset: Int
+        let contentLength: Int
+    }
+
+    private func receiveLoop(
+        connection: NWConnection,
+        buffer: Data,
+        parsedHeader: ParsedHTTPHeader?,
+        timeoutWork: DispatchWorkItem
+    ) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self = self else {
+                timeoutWork.cancel()
                 connection.cancel()
                 return
             }
             if error != nil {
+                timeoutWork.cancel()
                 connection.cancel()
                 return
             }
@@ -84,31 +104,47 @@ final class LocalServer: ObservableObject {
                 nextBuffer.append(data)
             }
 
-            if nextBuffer.count > 4 * 1024 * 1024 {
+            if nextBuffer.count > 8 * 1024 * 1024 {
+                timeoutWork.cancel()
                 self.sendResponse(connection: connection, status: "413 Payload Too Large", contentType: "text/plain; charset=utf-8", body: Data("请求体过大".utf8))
                 return
             }
 
-            let sep = Data("\r\n\r\n".utf8)
-            if let headerRange = nextBuffer.range(of: sep) {
-                let headerData = nextBuffer[..<headerRange.lowerBound]
-                let headerText = String(data: headerData, encoding: .utf8) ?? ""
-                let contentLength = self.parseContentLength(headerText)
-                let bodyStart = headerRange.upperBound
-                let receivedBodyCount = nextBuffer.count - bodyStart
+            var headerInfo = parsedHeader
+            if headerInfo == nil {
+                let sep = Data("\r\n\r\n".utf8)
+                if let headerRange = nextBuffer.range(of: sep) {
+                    let headerData = nextBuffer[..<headerRange.lowerBound]
+                    let headerText = String(data: headerData, encoding: .utf8) ?? ""
+                    let cl = self.parseContentLength(headerText)
+                    headerInfo = ParsedHTTPHeader(
+                        text: headerText,
+                        bodyStartOffset: headerRange.upperBound,
+                        contentLength: cl
+                    )
+                }
+            }
 
-                if receivedBodyCount >= contentLength || isComplete {
-                    let bodyEnd = min(nextBuffer.count, bodyStart + contentLength)
-                    let bodyData = nextBuffer[bodyStart..<bodyEnd]
-                    self.routeRequest(connection: connection, headerText: headerText, bodyData: Data(bodyData))
+            if let h = headerInfo {
+                let receivedBodyCount = nextBuffer.count - h.bodyStartOffset
+                if receivedBodyCount >= h.contentLength || isComplete {
+                    timeoutWork.cancel()
+                    let bodyEnd = min(nextBuffer.count, h.bodyStartOffset + h.contentLength)
+                    let bodySlice = Data(nextBuffer[h.bodyStartOffset..<bodyEnd])
+                    let headerText = h.text
+                    // 派发至并发工作池处理路由，确保 /api/js/stop 与 /api/status 永不被长耗时 eval/ocr 阻塞！
+                    self.workerQueue.async { [weak self] in
+                        self?.routeRequest(connection: connection, headerText: headerText, bodyData: bodySlice)
+                    }
                     return
                 }
             }
 
             if isComplete {
+                timeoutWork.cancel()
                 connection.cancel()
             } else {
-                self.receiveLoop(connection: connection, buffer: nextBuffer)
+                self.receiveLoop(connection: connection, buffer: nextBuffer, parsedHeader: headerInfo, timeoutWork: timeoutWork)
             }
         }
     }
@@ -130,8 +166,8 @@ final class LocalServer: ObservableObject {
         for pair in query.split(separator: "&") {
             let kv = pair.split(separator: "=", maxSplits: 1)
             if kv.count == 2 {
-                let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
-                let v = String(kv[1]).removingPercentEncoding ?? String(kv[1])
+                let k = String(kv[0]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(kv[0])
+                let v = String(kv[1]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(kv[1])
                 map[k] = v
             }
         }
@@ -143,7 +179,8 @@ final class LocalServer: ObservableObject {
         let parts = firstLine.split(separator: " ")
         let method = parts.count > 0 ? String(parts[0]).uppercased() : "GET"
         let rawPath = parts.count > 1 ? String(parts[1]) : "/"
-        let path = rawPath.split(separator: "?").first.map(String.init) ?? "/"
+        let rawRoute = rawPath.split(separator: "?").first.map(String.init) ?? "/"
+        let path = rawRoute.removingPercentEncoding ?? rawRoute
         let query = parseQueryParams(rawPath)
 
         if method == "OPTIONS" {
@@ -158,10 +195,15 @@ final class LocalServer: ObservableObject {
             sendResponse(connection: connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(Self.studioHTML.utf8))
         case ("GET", "/api/status"):
             sendJSON(connection: connection, object: controller.buildStatusDictionary())
+        case ("GET", "/api/health"):
+            sendJSON(connection: connection, object: ["ok": true, "health": MemoryAndDeviceMonitor.shared.healthDictionary()])
+        case ("POST", "/api/health/gc"):
+            MemoryAndDeviceMonitor.shared.performMemoryRelief(reason: "HTTP API 手动请求内存清理")
+            sendJSON(connection: connection, object: ["ok": true, "health": MemoryAndDeviceMonitor.shared.healthDictionary()])
         case ("GET", "/api/logs"):
             let limit = Int(query["limit"] ?? "250") ?? 250
             let logs = LogStore.shared.snapshot(limit: max(10, min(500, limit))).map {
-                ["id": $0.id, "timestamp": $0.timestamp, "level": $0.level, "message": $0.message]
+                ["seq": $0.seq, "id": $0.id, "timestamp": $0.timestamp, "level": $0.level, "message": $0.message] as [String: Any]
             }
             sendJSON(connection: connection, object: ["ok": true, "logs": logs])
         case ("POST", "/api/logs/clear"):
@@ -187,12 +229,18 @@ final class LocalServer: ObservableObject {
             let res = SelfRunnerBridge.inspectMethods(className: clsName)
             sendJSON(connection: connection, object: res)
 
-        // 实时画面、节点树、OCR 与取色
+        // 实时画面、节点树、OCR、取色、框选截小图模板与 Accelerate 找图测试
         case ("GET", "/api/nodes"):
             let maxDepth = Int(query["maxDepth"] ?? "28") ?? 28
             let maxNodes = Int(query["maxNodes"] ?? "600") ?? 600
+            let maxChildren = Int(query["maxChildren"] ?? "80") ?? 80
             let includeSB = (query["sb"] ?? "1") != "0"
-            let res = SelfRunnerBridge.dumpForegroundNodes(maxDepth: maxDepth, maxNodes: maxNodes, includeSpringBoard: includeSB)
+            let res = SelfRunnerBridge.dumpForegroundNodes(
+                maxDepth: maxDepth,
+                maxNodes: maxNodes,
+                maxChildren: maxChildren,
+                includeSpringBoard: includeSB
+            )
             sendJSON(connection: connection, object: res)
         case ("GET", "/api/screenshot"):
             let q = Double(query["q"] ?? "0.62") ?? 0.62
@@ -207,8 +255,11 @@ final class LocalServer: ObservableObject {
             if let arr = jsonBody?["region"] as? [NSNumber], arr.count >= 4 {
                 region = NodeRect(x: arr[0].doubleValue, y: arr[1].doubleValue, width: arr[2].doubleValue, height: arr[3].doubleValue)
             }
+            let fast = jsonBody?["fast"] as? Bool
+            let colorHex = jsonBody?["color"] as? String
+            let tol = (jsonBody?["tolerance"] as? NSNumber)?.intValue ?? 38
             let t0 = Date()
-            let items = VisionEngine.recognizeText(regionPt: region).map { $0.toDictionary() }
+            let items = VisionEngine.recognizeText(regionPt: region, fastOverride: fast, colorFilterHex: colorHex, colorTolerance: tol).map { $0.toDictionary() }
             let costMs = Int(Date().timeIntervalSince(t0) * 1000)
             sendJSON(connection: connection, object: ["ok": true, "costMs": costMs, "count": items.count, "items": items])
         case ("POST", "/api/color"):
@@ -216,6 +267,35 @@ final class LocalServer: ObservableObject {
             let y = (jsonBody?["y"] as? NSNumber)?.doubleValue ?? 0
             let hex = VisionEngine.getColorAtPt(x: x, y: y)
             sendJSON(connection: connection, object: ["ok": !hex.isEmpty, "x": x, "y": y, "hex": hex])
+        case ("POST", "/api/vision/crop-template"):
+            let rawName = ((jsonBody?["name"] as? String) ?? "tpl_\(Int(Date().timeIntervalSince1970)).png").trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeName = rawName.hasSuffix(".png") ? rawName : "\(rawName).png"
+            let relPath = safeName.contains("/") ? safeName : "templates/\(safeName)"
+            var region: NodeRect?
+            if let arr = jsonBody?["region"] as? [NSNumber], arr.count >= 4 {
+                region = NodeRect(x: arr[0].doubleValue, y: arr[1].doubleValue, width: arr[2].doubleValue, height: arr[3].doubleValue)
+            }
+            let res = VisionEngine.saveScreenshot(relativePath: relPath, regionPt: region, quality: 1.0)
+            sendJSON(connection: connection, object: res)
+        case ("POST", "/api/vision/find-image"):
+            let tpl = (jsonBody?["template"] as? String) ?? ""
+            let threshold = (jsonBody?["threshold"] as? NSNumber)?.doubleValue ?? 0.82
+            let limit = (jsonBody?["limit"] as? NSNumber)?.intValue ?? 5
+            let multiScale = (jsonBody?["multiScale"] as? Bool) ?? true
+            var region: NodeRect?
+            if let arr = jsonBody?["region"] as? [NSNumber], arr.count >= 4 {
+                region = NodeRect(x: arr[0].doubleValue, y: arr[1].doubleValue, width: arr[2].doubleValue, height: arr[3].doubleValue)
+            }
+            let t0 = Date()
+            let hits = VisionEngine.findImages(
+                templatePath: tpl,
+                regionPt: region,
+                threshold: threshold,
+                maxResults: max(1, limit),
+                multiScale: multiScale
+            ).map { $0.toDictionary() }
+            let costMs = Int(Date().timeIntervalSince(t0) * 1000)
+            sendJSON(connection: connection, object: ["ok": true, "costMs": costMs, "count": hits.count, "matches": hits])
 
         // 远程触控、输入与应用控制
         case ("POST", "/api/action/tap"):
@@ -234,26 +314,38 @@ final class LocalServer: ObservableObject {
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/action/text"):
             let text = (jsonBody?["text"] as? String) ?? ""
+            NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
+            VisionEngine.invalidateLiveCachesOnAction()
             let res = SelfRunnerBridge.synthesizeInputText(text)
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/action/semantic-click"):
             let uid = (jsonBody?["uid"] as? String) ?? ""
+            NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
+            VisionEngine.invalidateLiveCachesOnAction()
             let res = SelfRunnerBridge.performSemanticClick(nodeUID: uid)
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/action/key"):
             let key = (jsonBody?["key"] as? String) ?? "home"
+            NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
+            VisionEngine.invalidateLiveCachesOnAction()
             let res = SelfRunnerBridge.pressHardwareButton(named: key)
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/app/launch"):
             let bid = (jsonBody?["bundleId"] as? String) ?? "com.apple.Preferences"
+            NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
+            VisionEngine.invalidateLiveCachesOnAction()
             let res = SelfRunnerBridge.launchApplication(bundleID: bid)
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/app/terminate"):
             let bid = (jsonBody?["bundleId"] as? String) ?? ""
+            NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
+            VisionEngine.invalidateLiveCachesOnAction()
             let res = SelfRunnerBridge.terminateApplication(bundleID: bid)
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/app/open-url"):
             let url = (jsonBody?["url"] as? String) ?? ""
+            NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
+            VisionEngine.invalidateLiveCachesOnAction()
             let res = SelfRunnerBridge.openURL(url)
             sendJSON(connection: connection, object: res)
 
@@ -285,16 +377,14 @@ final class LocalServer: ObservableObject {
             let res = controller.jsRuntime.evaluateQuickExpression(expr)
             sendJSON(connection: connection, object: res)
 
-        // 数据文件同步与相册导入 (供 VS Code 插件 / CLI / AI 工具读写账号队列与结果报表)
+        // 数据与二进制小图模板文件同步 (供 VS Code 插件 / CLI / MCP / AI 工具读写)
         case ("GET", "/api/fs/list"):
             let sub = query["dir"] ?? ""
-            let fsBridge = JSFileSystemBridge(scriptStore: controller.scriptStore)
             guard let url = JSFileSystemBridge.resolveSafeDataURL(sub) else {
                 sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "非法路径"])
                 return
             }
             let files = (try? FileManager.default.contentsOfDirectory(atPath: url.path))?.sorted() ?? []
-            let _ = fsBridge
             sendJSON(connection: connection, object: ["ok": true, "dir": sub, "files": files])
         case ("GET", "/api/fs/read"):
             let rel = query["path"] ?? ""
@@ -304,12 +394,35 @@ final class LocalServer: ObservableObject {
             } else {
                 sendJSON(connection: connection, status: "404 Not Found", object: ["ok": false, "error": "文件不存在: \(rel)"])
             }
+        case ("GET", "/api/fs/read-base64"):
+            let rel = query["path"] ?? ""
+            let fsBridge = JSFileSystemBridge(scriptStore: controller.scriptStore)
+            if let b64 = fsBridge.readBase64(rel) {
+                sendJSON(connection: connection, object: ["ok": true, "path": rel, "base64": b64])
+            } else {
+                sendJSON(connection: connection, status: "404 Not Found", object: ["ok": false, "error": "文件不存在: \(rel)"])
+            }
         case ("POST", "/api/fs/write"):
             let rel = (jsonBody?["path"] as? String) ?? query["path"] ?? ""
-            let content = (jsonBody?["content"] as? String) ?? String(data: bodyData, encoding: .utf8) ?? ""
             guard let url = JSFileSystemBridge.resolveSafeDataURL(rel), url != JSFileSystemBridge.dataRootURL else {
                 sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "非法文件路径"])
                 return
+            }
+            // 支持 base64 二进制直接写入（例如上传 PNG 小图模板）或纯文本 content 写入
+            if let b64 = jsonBody?["base64"] as? String {
+                let ok = JSFileSystemBridge.writeBase64File(relativePath: rel, base64String: b64)
+                sendJSON(connection: connection, status: ok ? "200 OK" : "500 Internal Server Error", object: ["ok": ok, "path": rel])
+                return
+            }
+            let content: String
+            if let jsonDict = jsonBody {
+                guard let explicitContent = jsonDict["content"] as? String else {
+                    sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "缺少 content 或 base64 字段"])
+                    return
+                }
+                content = explicitContent
+            } else {
+                content = String(data: bodyData, encoding: .utf8) ?? ""
             }
             do {
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -318,6 +431,11 @@ final class LocalServer: ObservableObject {
             } catch {
                 sendJSON(connection: connection, status: "500 Internal Server Error", object: ["ok": false, "error": error.localizedDescription])
             }
+        case ("POST", "/api/fs/write-base64"):
+            let rel = (jsonBody?["path"] as? String) ?? query["path"] ?? ""
+            let b64 = (jsonBody?["base64"] as? String) ?? String(data: bodyData, encoding: .utf8) ?? ""
+            let ok = JSFileSystemBridge.writeBase64File(relativePath: rel, base64String: b64)
+            sendJSON(connection: connection, status: ok ? "200 OK" : "400 Bad Request", object: ["ok": ok, "path": rel])
         case ("POST", "/api/fs/delete"):
             let rel = (jsonBody?["path"] as? String) ?? query["path"] ?? ""
             let fsBridge = JSFileSystemBridge(scriptStore: controller.scriptStore)
@@ -327,15 +445,49 @@ final class LocalServer: ObservableObject {
             let sysBridge = JSSystemBridge()
             let ok = sysBridge.saveToAlbum(src)
             sendJSON(connection: connection, object: ["ok": ok])
+        case ("POST", "/api/album/clean"):
+            let sysBridge = JSSystemBridge()
+            let removed = sysBridge.cleanAlbum()
+            sendJSON(connection: connection, object: ["ok": true, "removed": removed])
 
-        // 后台保活、画中画与免电脑自配对控制
+        // 后台保活、画中画、云控集群与免电脑自配对控制
         case ("POST", "/api/keepalive/toggle"):
             let next = (jsonBody?["enabled"] as? Bool) ?? !controller.keepAliveManager.isBackgroundAudioActive
             controller.keepAliveManager.setBackgroundAudioEnabled(next)
-            sendJSON(connection: connection, object: ["ok": true, "keepAliveActive": next])
+            if let loc = jsonBody?["location"] as? Bool {
+                controller.keepAliveManager.setLocationKeepAliveEnabled(loc)
+            }
+            sendJSON(connection: connection, object: [
+                "ok": true,
+                "keepAliveActive": next,
+                "locationKeepAliveActive": controller.keepAliveManager.isLocationKeepAliveActive
+            ])
         case ("POST", "/api/pip/toggle"):
             DispatchQueue.main.async { self.controller.keepAliveManager.togglePiP() }
             sendJSON(connection: connection, object: ["ok": true])
+        case ("GET", "/api/cloud/status"):
+            sendJSON(connection: connection, object: controller.cloudAgent.statusDictionary())
+        case ("POST", "/api/cloud/config"):
+            controller.cloudAgent.updateConfiguration(
+                serverURL: jsonBody?["serverURL"] as? String,
+                token: jsonBody?["token"] as? String,
+                alias: jsonBody?["alias"] as? String,
+                tags: jsonBody?["tags"] as? String,
+                autoConnect: jsonBody?["autoConnect"] as? Bool
+            )
+            if jsonBody?["connectNow"] as? Bool == true {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    self.controller.cloudAgent.connect()
+                }
+            } else if jsonBody?["disconnectNow"] as? Bool == true {
+                controller.cloudAgent.disconnect()
+            }
+            sendJSON(connection: connection, object: ["ok": true, "cloud": controller.cloudAgent.statusDictionary()])
+        case ("POST", "/api/human/resume"):
+            let approved = (jsonBody?["approved"] as? Bool) ?? true
+            controller.cloudAgent.resumeHumanIntervention(approved: approved)
+            sendJSON(connection: connection, object: ["ok": true])
+
         case ("GET", "/api/pair/status"):
             sendJSON(connection: connection, object: controller.pairingController.statusDictionary())
         case ("POST", "/api/pair/start"):
@@ -370,7 +522,7 @@ final class LocalServer: ObservableObject {
             "Cache-Control: no-store",
             "Access-Control-Allow-Origin: *",
             "Access-Control-Allow-Methods: GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers: Content-Type",
+            "Access-Control-Allow-Headers: Content-Type, Authorization",
             "Connection: close",
             "",
             ""
@@ -383,14 +535,14 @@ final class LocalServer: ObservableObject {
         })
     }
 
-    // MARK: - 内置电脑端专业级三栏可视化 Web Studio (零 CDN 依赖，局域网离线秒开)
+    // MARK: - 内置电脑端专业级三栏可视化 Web Studio v0.4.0 (含框选一键截小图模板 + Accelerate 找图 + 节点拾取)
     private static let studioHTML = #"""
 <!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>iAutoJS Studio v0.2.0 — 原生节点拾取与自动化工作台</title>
+  <title>iAutoJS Studio v0.4.0 — 原生节点拾取 + 毫秒级找图工作台</title>
   <style>
     :root {
       --bg:#0b0f14; --panel:#131922; --panel2:#0e131a; --bd:#263040;
@@ -399,7 +551,7 @@ final class LocalServer: ObservableObject {
     * { box-sizing:border-box; }
     body { margin:0; background:var(--bg); color:var(--tx); font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif; height:100vh; display:flex; flex-direction:column; overflow:hidden; }
     header { height:46px; background:var(--panel); border-bottom:1px solid var(--bd); padding:0 14px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-shrink:0; }
-    .brand { display:flex; align-items:center; gap:10px; font-weight:700; font-size:15px; }
+    .brand { display:flex; align-items:center; gap:8px; font-weight:700; font-size:15px; flex-wrap:wrap; }
     .badge { font-size:11px; padding:2px 8px; border-radius:99px; background:#1f2937; color:var(--sub); font-weight:600; }
     .badge.ok { background:rgba(63,185,80,.16); color:var(--ok); border:1px solid rgba(63,185,80,.35); }
     .badge.err { background:rgba(248,81,73,.16); color:var(--err); border:1px solid rgba(248,81,73,.35); }
@@ -413,20 +565,18 @@ final class LocalServer: ObservableObject {
     button.active { outline:2px solid #58a6ff; background:#1f3a68; }
     select, input[type="text"] { background:var(--panel2); border:1px solid var(--bd); border-radius:6px; padding:4px 8px; font-size:12px; }
 
-    .workspace { flex:1; display:grid; grid-template-columns: 350px 380px 1fr; gap:1px; background:var(--bd); min-height:0; }
+    .workspace { flex:1; display:grid; grid-template-columns: 360px 380px 1fr; gap:1px; background:var(--bd); min-height:0; }
     .col { background:var(--panel); display:flex; flex-direction:column; min-height:0; overflow:hidden; }
     .col-hd { padding:8px 10px; background:var(--panel2); border-bottom:1px solid var(--bd); display:flex; align-items:center; justify-content:space-between; gap:6px; flex-shrink:0; font-weight:600; font-size:12px; }
     .toolbar { padding:6px 10px; border-bottom:1px solid var(--bd); display:flex; flex-wrap:wrap; gap:5px; align-items:center; flex-shrink:0; }
 
-    /* 左栏：真机投屏与节点高亮画布 */
     .screen-stage { flex:1; background:#070a0e; display:flex; align-items:center; justify-content:center; padding:8px; position:relative; min-height:0; overflow:hidden; }
     .canvas-box { position:relative; display:inline-block; max-height:100%; max-width:100%; line-height:0; border:1px solid var(--bd); border-radius:10px; overflow:hidden; box-shadow:0 8px 24px rgba(0,0,0,.5); }
-    #screenImg { display:block; max-height:calc(100vh - 210px); max-width:330px; width:auto; height:auto; user-select:none; -webkit-user-drag:none; }
+    #screenImg { display:block; max-height:calc(100vh - 215px); max-width:340px; width:auto; height:auto; user-select:none; -webkit-user-drag:none; }
     #overlayCanvas { position:absolute; left:0; top:0; width:100%; height:100%; cursor:crosshair; }
     .coord-bar { padding:6px 10px; border-top:1px solid var(--bd); background:var(--panel2); font-family:Consolas,Menlo,monospace; font-size:11px; color:var(--sub); display:flex; justify-content:space-between; align-items:center; flex-shrink:0; }
     .color-chip { display:inline-block; width:11px; height:11px; border-radius:3px; border:1px solid #fff; vertical-align:middle; margin-right:4px; }
 
-    /* 中栏：原生节点树与选择器生成 */
     .tree-list { flex:1; overflow:auto; padding:6px; font-family:Consolas,Menlo,monospace; font-size:11.5px; }
     .tree-row { padding:3px 6px; border-radius:4px; cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:#c9d1d9; }
     .tree-row:hover { background:#1d2635; }
@@ -439,7 +589,6 @@ final class LocalServer: ObservableObject {
     .kv-table { display:grid; grid-template-columns:72px 1fr; gap:3px 6px; font-size:11.5px; }
     .kv-table b { color:var(--sub); font-weight:500; }
 
-    /* 右栏：脚本编辑器与实时日志 */
     .editor-wrap { flex:1; display:flex; flex-direction:column; min-height:0; }
     #codeEditor { flex:1; width:100%; background:#080b10; color:#e6edf3; border:none; outline:none; padding:12px; font:13px/1.55 Consolas,Menlo,"JetBrains Mono",monospace; resize:none; tab-size:2; }
     .log-panel { height:225px; border-top:1px solid var(--bd); display:flex; flex-direction:column; background:#07090d; flex-shrink:0; }
@@ -459,9 +608,10 @@ final class LocalServer: ObservableObject {
   <header>
     <div class="brand">
       <span>⚡ iAutoJS Studio</span>
-      <span class="badge" id="verBadge">v0.2.0</span>
+      <span class="badge" id="verBadge">v0.4.0</span>
       <span class="badge" id="drvBadge">检测驱动中...</span>
       <span class="badge" id="devBadge">--</span>
+      <span class="badge" id="memBadge">RAM --</span>
     </div>
     <div class="top-actions">
       <button class="sec" id="btnKeepAlive" onclick="toggleKeepAlive()">后台保活: 关</button>
@@ -472,7 +622,6 @@ final class LocalServer: ObservableObject {
   </header>
 
   <div class="workspace">
-    <!-- 左栏：实时屏幕与鼠标交互 -->
     <div class="col">
       <div class="col-hd">
         <span>📱 真机画面与交互</span>
@@ -481,20 +630,21 @@ final class LocalServer: ObservableObject {
         </label>
       </div>
       <div class="toolbar">
-        <button id="modeInspect" class="sec active" onclick="setMode('inspect')">🎯 拾取节点</button>
-        <button id="modeControl" class="sec" onclick="setMode('control')">👆 反向控屏</button>
-        <button id="modeColor" class="sec" onclick="setMode('color')">🎨 吸管取色</button>
-        <button onclick="refreshSnapshotAndTree()">刷新快照+节点</button>
+        <button id="modeInspect" class="sec active" onclick="setMode('inspect')">🎯 拾取</button>
+        <button id="modeControl" class="sec" onclick="setMode('control')">👆 控屏</button>
+        <button id="modeColor" class="sec" onclick="setMode('color')">🎨 取色</button>
+        <button id="modeCrop" class="sec" onclick="setMode('crop')" title="在画面上拖拽框选小图图标保存为找图模板">✂️ 截小图</button>
+        <button onclick="refreshSnapshotAndTree()">刷新</button>
       </div>
       <div class="screen-stage">
         <div class="canvas-box">
-          <img id="screenImg" alt="点击『刷新快照+节点』获取真机实时画面" onload="syncCanvasSize()" />
+          <img id="screenImg" alt="点击『刷新』获取真机实时画面" onload="syncCanvasSize()" />
           <canvas id="overlayCanvas"></canvas>
         </div>
       </div>
       <div class="toolbar" style="border-top:1px solid var(--bd);border-bottom:none;justify-content:space-between;">
         <div style="display:flex;gap:4px;">
-          <button class="sec" onclick="pressKey('home')">Home键</button>
+          <button class="sec" onclick="pressKey('home')">Home</button>
           <button class="sec" onclick="pressKey('volumeUp')">音量+</button>
           <button class="sec" onclick="pressKey('lock')">锁屏</button>
         </div>
@@ -509,32 +659,33 @@ final class LocalServer: ObservableObject {
       </div>
     </div>
 
-    <!-- 中栏：原生节点树与一键代码生成 -->
     <div class="col">
       <div class="col-hd">
-        <span>🌲 原生无障碍节点树 (<span id="nodeCount">0</span>)</span>
-        <button class="sec" onclick="runFullOCR()" style="padding:3px 8px;">Vision OCR</button>
+        <span>🌲 原生节点树 (<span id="nodeCount">0</span>)</span>
+        <div style="display:flex;gap:4px;">
+          <button class="sec" onclick="testFindImagePrompt()" style="padding:3px 7px;">测试找图</button>
+          <button class="sec" onclick="runFullOCR()" style="padding:3px 7px;">OCR</button>
+        </div>
       </div>
       <div class="toolbar">
         <input type="text" id="treeFilter" placeholder="搜索节点文本 / type / identifier..." style="flex:1;" oninput="renderTree()" />
         <label style="font-size:11px;color:var(--sub);"><input type="checkbox" id="chkVisOnly" checked onchange="renderTree()" />仅可见</label>
       </div>
-      <div class="tree-list" id="treeList">点击左侧『刷新快照+节点』拉取当前前台 App 原生节点树...</div>
+      <div class="tree-list" id="treeList">点击左侧『刷新』拉取当前前台 App 原生节点树...</div>
       <div class="inspector">
         <div style="display:flex;justify-content:space-between;align-items:center;">
-          <b style="font-size:12px;">选中节点属性 & 智能选择器</b>
+          <b style="font-size:12px;">选中属性 & 智能一行流代码</b>
           <div style="display:flex;gap:4px;">
-            <button class="sec" style="padding:2px 7px;" onclick="copySelector()">复制代码</button>
+            <button class="sec" style="padding:2px 7px;" onclick="copySelector()">复制</button>
             <button style="padding:2px 7px;" onclick="insertSelectorToEditor()">插入脚本</button>
             <button class="ok" style="padding:2px 7px;" onclick="testClickSelectedNode()">测试点击</button>
           </div>
         </div>
-        <div class="code-gen" id="selectorBox">// 在左侧画面点击控件或在上方列表选择节点</div>
+        <div class="code-gen" id="selectorBox">// 点击控件、吸管取色或使用『✂️ 截小图』框选图标</div>
         <div class="kv-table" id="nodeDetailGrid"></div>
       </div>
     </div>
 
-    <!-- 右栏：多脚本管理、代码编辑器与实时日志 -->
     <div class="col">
       <div class="col-hd">
         <div style="display:flex;align-items:center;gap:6px;flex:1;">
@@ -565,12 +716,14 @@ final class LocalServer: ObservableObject {
   </div>
 
   <script>
-    let deviceStatus = { widthPt: 440, heightPt: 956, scale: 3 };
+    let deviceStatus = { widthPt: 375, heightPt: 667, scale: 2 };
     let allNodes = [];
     let selectedNode = null;
     let hoveredNode = null;
     let ocrItems = [];
-    let interactMode = 'inspect'; // inspect | control | color
+    let imageMatches = [];
+    let cropPreviewRect = null;
+    let interactMode = 'inspect'; // inspect | control | color | crop
     let liveTimer = null;
     let scriptsList = [];
     let currentScriptId = '';
@@ -578,20 +731,26 @@ final class LocalServer: ObservableObject {
 
     function setMode(m) {
       interactMode = m;
-      ['Inspect','Control','Color'].forEach(k => {
+      cropPreviewRect = null;
+      ['Inspect','Control','Color','Crop'].forEach(k => {
         document.getElementById('mode' + k).classList.toggle('active', k.toLowerCase() === m);
       });
+      drawOverlay();
     }
 
     async function fetchStatus() {
       try {
         const r = await fetch('/api/status').then(x => x.json());
         deviceStatus = r;
-        document.getElementById('verBadge').textContent = 'v' + (r.appVersion || '0.2.0');
+        document.getElementById('verBadge').textContent = 'v' + (r.appVersion || '0.4.0');
         const drv = document.getElementById('drvBadge');
         drv.textContent = r.driverActive ? ('已激活 · ' + (r.foregroundApp || '就绪')) : '驱动未激活';
         drv.className = 'badge ' + (r.driverActive ? 'ok' : 'err');
-        document.getElementById('devBadge').textContent = `iOS ${r.systemVersion} | ${r.widthPt}x${r.heightPt}pt | PID:${r.pid}`;
+        document.getElementById('devBadge').textContent = `${r.machine || r.model} iOS ${r.systemVersion} | ${r.widthPt}x${r.heightPt}pt`;
+        if (r.health) {
+          const bat = r.health.battery >= 0 ? ` · 🔋${r.health.battery}%` : '';
+          document.getElementById('memBadge').textContent = `占用 ${r.health.footprintMB}MB${bat}`;
+        }
         const kaBtn = document.getElementById('btnKeepAlive');
         kaBtn.textContent = '后台保活: ' + (r.keepAliveActive ? '开' : '关');
         kaBtn.classList.toggle('active', !!r.keepAliveActive);
@@ -618,6 +777,7 @@ final class LocalServer: ObservableObject {
 
     async function refreshSnapshotAndTree() {
       ocrItems = [];
+      imageMatches = [];
       await Promise.all([refreshScreenshotOnly(), fetchNodes()]);
     }
 
@@ -681,7 +841,6 @@ final class LocalServer: ObservableObject {
       const sx = cvs.width / deviceStatus.widthPt;
       const sy = cvs.height / deviceStatus.heightPt;
 
-      // 绘制 OCR 识别框
       for (const item of ocrItems) {
         const b = item.bounds;
         ctx.strokeStyle = 'rgba(210,153,34,0.85)';
@@ -689,7 +848,23 @@ final class LocalServer: ObservableObject {
         ctx.strokeRect(b.x * sx, b.y * sy, b.width * sx, b.height * sy);
       }
 
-      if (hoveredNode && hoveredNode !== selectedNode) {
+      for (const m of imageMatches) {
+        ctx.strokeStyle = '#ff7b72';
+        ctx.fillStyle = 'rgba(255,123,114,0.20)';
+        ctx.lineWidth = 2;
+        ctx.fillRect(m.x * sx, m.y * sy, m.width * sx, m.height * sy);
+        ctx.strokeRect(m.x * sx, m.y * sy, m.width * sx, m.height * sy);
+      }
+
+      if (cropPreviewRect) {
+        ctx.strokeStyle = '#a371f7';
+        ctx.fillStyle = 'rgba(163,113,247,0.18)';
+        ctx.lineWidth = 2;
+        ctx.fillRect(cropPreviewRect.x * sx, cropPreviewRect.y * sy, cropPreviewRect.w * sx, cropPreviewRect.h * sy);
+        ctx.strokeRect(cropPreviewRect.x * sx, cropPreviewRect.y * sy, cropPreviewRect.w * sx, cropPreviewRect.h * sy);
+      }
+
+      if (hoveredNode && hoveredNode !== selectedNode && interactMode === 'inspect') {
         ctx.strokeStyle = 'rgba(88,166,255,0.85)';
         ctx.fillStyle = 'rgba(88,166,255,0.12)';
         ctx.lineWidth = 1.5;
@@ -697,7 +872,7 @@ final class LocalServer: ObservableObject {
         ctx.strokeRect(hoveredNode.x * sx, hoveredNode.y * sy, hoveredNode.width * sx, hoveredNode.height * sy);
       }
 
-      if (selectedNode) {
+      if (selectedNode && interactMode === 'inspect') {
         ctx.strokeStyle = '#3fb950';
         ctx.fillStyle = 'rgba(63,185,80,0.18)';
         ctx.lineWidth = 2;
@@ -713,6 +888,14 @@ final class LocalServer: ObservableObject {
       if (interactMode === 'inspect') {
         const hit = hitTestSmallestNode(pt);
         if (hit !== hoveredNode) { hoveredNode = hit; drawOverlay(); }
+      } else if (interactMode === 'crop' && dragStart) {
+        cropPreviewRect = {
+          x: Math.min(dragStart.pt.x, pt.x),
+          y: Math.min(dragStart.pt.y, pt.y),
+          w: Math.abs(pt.x - dragStart.pt.x),
+          h: Math.abs(pt.y - dragStart.pt.y)
+        };
+        drawOverlay();
       }
     });
 
@@ -734,6 +917,28 @@ final class LocalServer: ObservableObject {
           document.getElementById('colorInfo').innerHTML = `<span class="color-chip" style="background:${r.hex}"></span>${r.hex}`;
           document.getElementById('selectorBox').textContent = `clickColor("${r.hex}"); // matchColor(${Math.round(pt.x)}, ${Math.round(pt.y)}, "${r.hex}")`;
         }
+      } else if (interactMode === 'crop' && dragStart) {
+        const rx = Math.round(Math.min(dragStart.pt.x, pt.x));
+        const ry = Math.round(Math.min(dragStart.pt.y, pt.y));
+        const rw = Math.round(Math.abs(pt.x - dragStart.pt.x));
+        const rh = Math.round(Math.abs(pt.y - dragStart.pt.y));
+        if (rw >= 6 && rh >= 6) {
+          const scaleSuffix = Math.round(deviceStatus.scale || 2) >= 3 ? '@3x' : '@2x';
+          const defaultName = `icon_${Date.now() % 10000}${scaleSuffix}.png`;
+          const name = prompt(`保存框选区域 [${rx}, ${ry}, ${rw}, ${rh}] 为找图小图模板:`, defaultName);
+          if (name) {
+            const r = await fetch('/api/vision/crop-template', {
+              method: 'POST', headers: {'Content-Type':'application/json'},
+              body: JSON.stringify({ name, region: [rx, ry, rw, rh] })
+            }).then(x => x.json());
+            if (r.ok) {
+              const shortName = name.endsWith('.png') ? name : (name + '.png');
+              document.getElementById('selectorBox').textContent = `clickImage(${JSON.stringify(shortName)}); // saved to data/${r.path}`;
+            }
+          }
+        }
+        cropPreviewRect = null;
+        drawOverlay();
       } else if (interactMode === 'control' && dragStart) {
         const dx = pt.x - dragStart.pt.x;
         const dy = pt.y - dragStart.pt.y;
@@ -754,6 +959,23 @@ final class LocalServer: ObservableObject {
       }
       dragStart = null;
     });
+
+    async function testFindImagePrompt() {
+      const tpl = prompt('输入要测试匹配的模板文件名 (位于 data/templates/):', '');
+      if (!tpl) return;
+      const r = await fetch('/api/vision/find-image', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ template: tpl, threshold: 0.80 })
+      }).then(x => x.json());
+      imageMatches = r.matches || [];
+      drawOverlay();
+      if (imageMatches.length > 0) {
+        const m = imageMatches[0];
+        document.getElementById('selectorBox').textContent = `clickImage(${JSON.stringify(tpl)}); // 命中 (${Math.round(m.centerX)}, ${Math.round(m.centerY)}) 相似度=${m.score} 耗时=${r.costMs}ms`;
+      } else {
+        document.getElementById('selectorBox').textContent = `// 未匹配到模板 ${tpl} (耗时 ${r.costMs}ms)`;
+      }
+    }
 
     function buildSmartSelector(n) {
       const txt = (n.label || n.title || n.value || '').trim();
@@ -896,7 +1118,7 @@ final class LocalServer: ObservableObject {
       if (!name) return;
       const r = await fetch('/api/scripts/save', {
         method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({ name, code: '// 新建自动化脚本\nlog("开始运行:", device.model);\n' })
+        body: JSON.stringify({ name, code: '// 新建自动化脚本\nstatus("Running");\nlog("开始运行:", device.model);\n' })
       }).then(x => x.json());
       await loadScripts();
       if (r.script) {

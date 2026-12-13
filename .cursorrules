@@ -1,1 +1,6 @@
-Read and follow `AGENTS.md` and `types/iauto.d.ts` at the workspace root before writing any `.js` automation script. Always inspect real iPhone UI nodes via MCP (`iauto_inspect_ui`) or CLI (`.\iauto.cmd inspect`) instead of guessing element names.
+# Cursor AI Rules for iAutoJS v0.4.0
+
+Follow `AGENTS.md` and `types/iauto.d.ts` strictly:
+- Always inspect live UI first via `iautojs` MCP (`iauto_inspect_ui`, `iauto_eval`, `iauto_crop_template`, `iauto_find_image`, `iauto_run_script`) or `.\iauto.cmd inspect`.
+- Write concise English one-liner scripts (`click`, `clickRightOf`, `clickImage`, `withSnapshot`, `readBelow`, `paste`, `ensureCountry`, `totpFresh`, `cleanAlbum`, `tiktok.*`, `fs.*`, `runFlow`).
+- Never write manual memory release code; protect iPhone 7 (2GB RAM) with `keepAlive({ audio: true, location: true })`, `setOcrLang(["en-US"])`, and `setOcrMode("fast")`.

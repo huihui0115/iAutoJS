@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS 通用命令行工具 (CLI)
-供开发者、VS Code 任务以及任何命令行 AI Agent (Codex / Claude Code / DeepSeek / Aider) 直接控制真机与调试脚本。
+iAutoJS v0.4.0 通用命令行工具 (CLI)
+供开发者、VS Code 任务以及任何命令行 AI Agent (Codex / Claude Code / DeepSeek / Aider) 直接控制真机、找图测试与调试脚本。
 """
 
 import argparse
@@ -10,9 +10,16 @@ import json
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
-from iauto_client import IAutoClient, PROJECT_ROOT, load_connection_config, save_connection_config
+from iauto_client import (
+    BINARY_EXTENSIONS,
+    IAutoClient,
+    PROJECT_ROOT,
+    load_connection_config,
+    save_connection_config,
+)
 
 
 def cmd_connect(args: argparse.Namespace) -> int:
@@ -35,7 +42,10 @@ def cmd_connect(args: argparse.Namespace) -> int:
 
     with IAutoClient() as client:
         st = client.get_status()
-        print(f"✓ 连通成功 [{st['_channel']}] -> iOS {st.get('systemVersion')} | 驱动激活={st.get('driverActive')}")
+        print(
+            f"✓ 连通成功 [{st['_channel']}] -> iAutoJS v{st.get('appVersion', '0.4.0')} | "
+            f"iOS {st.get('systemVersion')} | 驱动激活={st.get('driverActive')}"
+        )
     return 0
 
 
@@ -59,9 +69,12 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             return 0
 
         dev = snap["device"]
+        hp = dev.get("health") or {}
+        mem_tag = f" | 内存={hp.get('footprintMB')}MB" if hp.get("footprintMB") else ""
         print(
-            f"=== 真机界面快照 | iOS {dev['ios']} | {dev['widthPt']}x{dev['heightPt']}pt | "
-            f"前台={dev['foregroundApp']} | 驱动激活={dev['driverActive']} | 耗时={snap['costMs']}ms ==="
+            f"=== 真机界面快照 | {dev.get('machine') or dev.get('model')} iOS {dev['ios']} | "
+            f"{dev['widthPt']}x{dev['heightPt']}pt | 前台={dev['foregroundApp']} | "
+            f"驱动激活={dev['driverActive']}{mem_tag} | 耗时={snap['costMs']}ms ==="
         )
         if snap["screenshotPath"]:
             print(f"截图已保存: {snap['screenshotPath']}")
@@ -92,7 +105,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     with IAutoClient(host_override=args.host) as client:
         synced = client.sync_local_dependencies(script_path)
         if synced:
-            print(f"已自动同步 {len(synced)} 个本地 require 模块: {', '.join(synced)}")
+            print(f"已自动同步 {len(synced)} 个本地依赖 (模块/小图模板): {', '.join(synced)}")
 
         seen_ids = set()
         if not args.clear_logs:
@@ -119,7 +132,6 @@ def cmd_run(args: argparse.Namespace) -> int:
                     print(f"[{item.get('timestamp')}] [{item.get('level')}] {item.get('message')}")
             st = client.get_status()
             if not st.get("jsRunning"):
-                # 再读一次尾部日志确保不丢最后一行
                 for item in client.get_logs(limit=50):
                     eid = item.get("id")
                     if eid not in seen_ids:
@@ -157,35 +169,68 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     with IAutoClient(host_override=args.host) as client:
         synced = client.sync_local_dependencies(script_path)
         res = client.deploy_script(name=name, code=code)
-        print(f"✓ 已部署至手机本地脱机脚本库: {name} (附加模块: {len(synced)}) -> ok={res.get('ok')}")
+        print(f"✓ 已部署至手机本地脱机脚本库: {name} (同步依赖: {len(synced)}) -> ok={res.get('ok')}")
     return 0
 
 
 def cmd_data(args: argparse.Namespace) -> int:
     with IAutoClient(host_override=args.host) as client:
         if args.sub == "list":
-            q = args.remote or ""
+            q = urllib.parse.quote(args.remote or "")
             res = client.request_json("GET", f"/api/fs/list?dir={q}")
             for f in res.get("files", []):
                 print(f)
         elif args.sub == "push":
             local_p = Path(args.local).resolve()
+            if not local_p.is_file():
+                print(f"本地文件不存在: {local_p}", file=sys.stderr)
+                return 1
             remote_p = args.remote or local_p.name
-            res = client.push_data_file(remote_p, local_p.read_text(encoding="utf-8"))
-            print(f"✓ 已上传 {local_p.name} -> 手机 data/{remote_p} ({res.get('bytes', 0)} bytes)")
-        elif args.sub == "pull":
-            content = client.pull_data_file(args.remote)
-            if args.local:
-                out_p = Path(args.local).resolve()
-                out_p.write_text(content, encoding="utf-8")
-                print(f"✓ 已下载手机 data/{args.remote} -> {out_p}")
+            if local_p.suffix.lower() in BINARY_EXTENSIONS:
+                raw = local_p.read_bytes()
+                client.push_binary_file(remote_p, raw)
+                print(f"✓ 已上传二进制文件 {local_p.name} -> 手机 data/{remote_p} ({len(raw)} bytes)")
             else:
-                print(content)
+                res = client.push_data_file(remote_p, local_p.read_text(encoding="utf-8"))
+                print(f"✓ 已上传文本文件 {local_p.name} -> 手机 data/{remote_p} ({res.get('bytes', 0)} bytes)")
+        elif args.sub == "pull":
+            ext = Path(args.remote).suffix.lower()
+            if ext in BINARY_EXTENSIONS:
+                raw = client.pull_binary_file(args.remote)
+                out_p = Path(args.local or Path(args.remote).name).resolve()
+                out_p.write_bytes(raw)
+                print(f"✓ 已下载二进制文件 data/{args.remote} -> {out_p} ({len(raw)} bytes)")
+            else:
+                content = client.pull_data_file(args.remote)
+                if args.local:
+                    out_p = Path(args.local).resolve()
+                    out_p.write_text(content, encoding="utf-8")
+                    print(f"✓ 已下载手机 data/{args.remote} -> {out_p}")
+                else:
+                    print(content)
+    return 0
+
+
+def cmd_template(args: argparse.Namespace) -> int:
+    with IAutoClient(host_override=args.host) as client:
+        if args.sub == "crop":
+            res = client.crop_template_on_device(args.name, [args.x, args.y, args.w, args.h])
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        if args.sub == "test":
+            local_cand = Path(args.name)
+            tpl_name = args.name
+            if local_cand.is_file():
+                tpl_name = f"templates/{local_cand.name}"
+                client.push_binary_file(tpl_name, local_cand.read_bytes())
+            res = client.find_image_on_device(tpl_name, threshold=args.threshold)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("count", 0) > 0 else 1
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="iauto", description="iAutoJS 真机控制、节点探查与脚本热推 CLI 工具")
+    p = argparse.ArgumentParser(prog="iauto", description="iAutoJS v0.4.0 真机控制、节点探查、高速找图与脚本热推 CLI 工具")
     p.add_argument("--host", default="", help="可选：临时指定手机 Wi-Fi IP 或 'usb'")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -193,7 +238,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_conn.add_argument("target", help="手机 IP[:端口] 或 usb / auto")
     sp_conn.set_defaults(func=cmd_connect)
 
-    sp_st = sub.add_parser("status", help="查看真机状态与驱动激活信息")
+    sp_st = sub.add_parser("status", help="查看真机状态、内存健康、云控连接与驱动激活信息")
     sp_st.set_defaults(func=cmd_status)
 
     sp_act = sub.add_parser("activate", help="USB 一键挂载 DDI 并激活手机脱机驱动")
@@ -205,10 +250,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ins.set_defaults(func=cmd_inspect)
 
     sp_ev = sub.add_parser("eval", help="在真机上单步执行一行极简 JS 表达式并返回结果")
-    sp_ev.add_argument("expression", help="例如: \"click('Follow')\" 或 \"checkIP()\"")
+    sp_ev.add_argument("expression", help="例如: \"click('Follow')\" 或 \"device.health()\"")
     sp_ev.set_defaults(func=cmd_eval)
 
-    sp_run = sub.add_parser("run", help="推送本地 .js 脚本到真机运行并流式输出日志")
+    sp_run = sub.add_parser("run", help="推送本地 .js 脚本（自动同步 require 与小图模板）到真机运行")
     sp_run.add_argument("file", help="本地 JS 脚本路径")
     sp_run.add_argument("--wait", type=int, default=15, help="等待并流式输出日志的最长秒数 (0=立即返回)")
     sp_run.add_argument("--clear-logs", action="store_true", help="运行前清空旧日志")
@@ -227,11 +272,24 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dep.add_argument("--name", default="", help="可选：保存在手机上的脚本名")
     sp_dep.set_defaults(func=cmd_deploy)
 
-    sp_data = sub.add_parser("data", help="读写手机沙盒 Documents/data/ 下的账号队列或采集报表")
+    sp_data = sub.add_parser("data", help="读写手机沙盒 Documents/data/ 下的账号队列、小图或报表")
     sp_data.add_argument("sub", choices=["list", "push", "pull"])
     sp_data.add_argument("remote", nargs="?", default="", help="手机 data/ 相对路径 (push 时为本地路径)")
     sp_data.add_argument("local", nargs="?", default="", help="本地目标或远端名称")
     sp_data.set_defaults(func=cmd_data)
+
+    sp_tpl = sub.add_parser("template", help="从真机当前屏幕截取小图模板或实测 Accelerate 找图耗时")
+    tpl_sub = sp_tpl.add_subparsers(dest="sub", required=True)
+    sp_crop = tpl_sub.add_parser("crop", help="从真机当前屏幕指定 pt 矩形截取保存小图模板到 data/templates/")
+    sp_crop.add_argument("name", help="模板文件名，如 like_btn.png")
+    sp_crop.add_argument("x", type=float)
+    sp_crop.add_argument("y", type=float)
+    sp_crop.add_argument("w", type=float)
+    sp_crop.add_argument("h", type=float)
+    sp_test = tpl_sub.add_parser("test", help="在真机当前屏幕上测试模板匹配并返回耗时与坐标")
+    sp_test.add_argument("name", help="手机 templates/ 下的模板名或本地 .png 文件路径")
+    sp_test.add_argument("--threshold", type=float, default=0.82, help="相似度阈值 (0.5~0.99)")
+    sp_tpl.set_defaults(func=cmd_template)
 
     return p
 
@@ -239,7 +297,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    # 修正 data push <local> [remote] 参数顺序人性化体验
     if args.cmd == "data" and args.sub == "push":
         local_arg = args.remote
         remote_arg = args.local
