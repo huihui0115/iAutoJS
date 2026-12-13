@@ -222,8 +222,8 @@ final class SelfPairingController: ObservableObject {
 
     func refreshPairingFileStatus() {
         let fm = FileManager.default
-        let rpExists = fm.fileExistsAtPath(Self.rpPairingFilePath)
-        let ldExists = fm.fileExistsAtPath(Self.lockdownPairingFilePath)
+        let rpExists = fm.fileExists(atPath: Self.rpPairingFilePath)
+        let ldExists = fm.fileExists(atPath: Self.lockdownPairingFilePath)
         DispatchQueue.main.async {
             self.hasRpPairingFile = rpExists
             self.hasLockdownPairingFile = ldExists
@@ -333,7 +333,7 @@ final class SelfPairingController: ObservableObject {
         guard !busy else { return }
         refreshPairingFileStatus()
 
-        if FileManager.default.fileExistsAtPath(Self.rpPairingFilePath) {
+        if FileManager.default.fileExists(atPath: Self.rpPairingFilePath) {
             busy = true
             DispatchQueue.main.async { self.phase = .activating("正在扫描本机 RemotePairing 服务...") }
             LogStore.shared.info("开始免电脑本机自激活 (纯软件 CDTunnel，无需 VPN 扩展权限)...")
@@ -365,7 +365,7 @@ final class SelfPairingController: ObservableObject {
             return
         }
 
-        if FileManager.default.fileExistsAtPath(Self.lockdownPairingFilePath) {
+        if FileManager.default.fileExists(atPath: Self.lockdownPairingFilePath) {
             busy = true
             DispatchQueue.main.async { self.phase = .activating("正在通过 Lockdown 授权本机 PID...") }
             runLockdownSelfActivation()

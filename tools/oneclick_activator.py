@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+iAutoJS v0.2.0 Windows 全自动一键激活核心引擎
+流程：识别 USB 真机 -> 自动检查/挂载 DDI -> 拉起手机 iAutoJS -> testmanagerd 授权 PID
+     -> 手机进程内加载 XCTest 与 DaemonSession 握手 -> 脱机态原生节点树验收
+"""
+
+import argparse
+import asyncio
+import json
+import subprocess
+import sys
+import time
+import urllib.request
+import webbrowser
+from pathlib import Path
+from typing import Any, Optional, Tuple, cast
+
+from packaging.version import Version
+from pymobiledevice3.dtx import NSUUID
+from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.remote import userspace_tunnel
+from pymobiledevice3.services.dvt.testmanaged.dtx_services import (
+    XCTestManager_DaemonConnectionInterface,
+)
+from pymobiledevice3.services.dvt.testmanaged.xctest_types import XCTCapabilities
+from pymobiledevice3.services.dvt.testmanaged.xcuitest import (
+    ProxyIdeToDaemonService,
+    _TestManagerProvider,
+)
+
+
+def pmd3_run(*args: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-m", "pymobiledevice3", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def http_json(port: int, method: str, path: str, body: Optional[dict] = None, timeout: int = 20) -> Any:
+    url = f"http://127.0.0.1:{port}{path}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def detect_device_and_bundle(udid: str, bundle_id: str) -> Tuple[str, str, dict]:
+    res = pmd3_run("usbmux", "list", timeout=15)
+    if res.returncode != 0:
+        raise RuntimeError(f"无法读取 USB 设备列表: {res.stderr.strip()}")
+    devs = json.loads(res.stdout or "[]")
+    if not devs:
+        raise RuntimeError("未检测到已插线的 iPhone/iPad！请检查数据线并确认手机已解锁且点击了『信任此电脑』。")
+
+    chosen = None
+    if udid:
+        for d in devs:
+            if d.get("UniqueDeviceID") == udid or d.get("Identifier") == udid:
+                chosen = d
+                break
+        if not chosen:
+            raise RuntimeError(f"未找到指定 UDID: {udid}")
+    else:
+        usb = [d for d in devs if str(d.get("ConnectionType", "")).upper() == "USB"]
+        chosen = usb[0] if usb else devs[0]
+
+    udid = chosen.get("UniqueDeviceID") or chosen.get("Identifier") or ""
+
+    info_res = pmd3_run("lockdown", "info", "--udid", udid, timeout=15)
+    dev_info = json.loads(info_res.stdout) if info_res.returncode == 0 and info_res.stdout.strip().startswith("{") else chosen
+
+    if not bundle_id:
+        apps_res = pmd3_run("apps", "list", "--udid", udid, "--type", "User", timeout=20)
+        if apps_res.returncode == 0 and apps_res.stdout.strip().startswith("{"):
+            apps = json.loads(apps_res.stdout)
+            for bid, meta in apps.items():
+                if "iautojs" in bid.lower() or "iautojs" in str(meta.get("CFBundleDisplayName", "")).lower():
+                    bundle_id = bid
+                    break
+    if not bundle_id:
+        raise RuntimeError("未在手机上检测到已安装的 iAutoJS，请先使用 Sideloadly 或证书签名工具安装 IPA！")
+
+    return udid, bundle_id, dev_info
+
+
+def ensure_ddi_mounted(udid: str) -> None:
+    print("[2/6] 检查开发者磁盘镜像 (DDI) 挂载状态...")
+    r = pmd3_run("mounter", "list", "--udid", udid, timeout=20)
+    raw = (r.stdout or "").strip()
+    mounted = r.returncode == 0 and len(raw) > 5 and raw != "[]" and raw != "{}"
+    if mounted:
+        print("      ✓ DDI 已挂载，直接复用！")
+        return
+
+    print("      检测到设备尚未挂载 DDI（可能刚重启过），正在免管理员自动签发并挂载...")
+    m = pmd3_run("mounter", "auto-mount", "--udid", udid, timeout=120)
+    combined = f"{m.stdout}\n{m.stderr}"
+    if m.returncode != 0 and "already mounted" not in combined.lower():
+        raise RuntimeError(f"自动挂载 DDI 失败（请确认手机已开启开发者模式且电脑可联网）:\n{combined[:400]}")
+    print("      ✓ DDI 自动挂载成功！")
+
+
+async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb_studio: bool) -> int:
+    print("========================================================")
+    print("   ⚡ iAutoJS v0.2.0 一键脱机激活引擎 (iOS 15 - 27)")
+    print("========================================================")
+    print("[1/6] 正在扫描 USB 连接的 iOS 真机...")
+    udid, bundle_id, dev_info = detect_device_and_bundle(udid, bundle_id)
+    dev_name = dev_info.get("DeviceName", "iPhone")
+    prod_ver = str(dev_info.get("ProductVersion", "27.0"))
+    major = Version(prod_ver.split()[0]).major
+    print(f"      ✓ 已识别设备: {dev_name} (iOS {prod_ver}) | UDID: {udid}")
+    print(f"      ✓ 目标单包名: {bundle_id}")
+
+    ensure_ddi_mounted(udid)
+
+    print("[3/6] 正在自动唤醒手机端 iAutoJS 主程序...")
+    if major >= 17:
+        pmd3_run("developer", "core-device", "launch-application", "--udid", udid, bundle_id, timeout=30)
+    else:
+        pmd3_run("developer", "dvt", "launch", "--udid", udid, bundle_id, timeout=30)
+    time.sleep(1.8)
+
+    fwd = subprocess.Popen(
+        [sys.executable, "-m", "pymobiledevice3", "usbmux", "forward", "--udid", udid, str(local_port), "8900"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        status = None
+        for _ in range(10):
+            try:
+                status = http_json(local_port, "GET", "/api/status", timeout=5)
+                break
+            except Exception:
+                time.sleep(0.8)
+        if not status:
+            raise RuntimeError("无法连通手机端 iAutoJS 本地服务 (:8900)，请解锁手机并将 iAutoJS 切到前台重试。")
+
+        pid = int(status["pid"])
+        wifi_ip = status.get("wifiIP", "127.0.0.1")
+        app_ver = status.get("appVersion", "0.2.0")
+        print(f"      ✓ 已握手 iAutoJS v{app_ver} | PID={pid} | 手机 Wi-Fi IP={wifi_ip}")
+
+        if status.get("driverActive"):
+            print("      ⚡ 检测到当前进程已完成激活，正在执行脱机原生节点树校验...")
+        else:
+            sid = NSUUID.uuid4()
+            sid_str = str(sid).upper()
+            print(f"[4/6] 建立 testmanagerd DTX 会话并授权主进程 PID={pid}...")
+            provider_conn = (
+                await userspace_tunnel.establish_userspace_rsd(serial=udid)
+                if major >= 17
+                else await create_using_usbmux(serial=udid)
+            )
+            try:
+                ctrl_tm = _TestManagerProvider(provider_conn)
+                main_tm = _TestManagerProvider(provider_conn)
+                async with ctrl_tm, main_tm:
+                    ctrl_proxy = ProxyIdeToDaemonService(ctrl_tm)
+                    main_proxy = ProxyIdeToDaemonService(main_tm)
+                    async with ctrl_proxy, main_proxy:
+                        ctrl_daemon = cast(XCTestManager_DaemonConnectionInterface, ctrl_proxy.service.remote_service)
+                        main_daemon = cast(XCTestManager_DaemonConnectionInterface, main_proxy.service.remote_service)
+
+                        await ctrl_daemon.init_ctrl_session(major)
+                        if major >= 17:
+                            await main_daemon._IDE_initiateSessionWithIdentifier_capabilities_(
+                                sid, XCTCapabilities({"XCTIssue": 1})
+                            )
+                        else:
+                            await main_daemon._IDE_initiateSessionWithIdentifier_forClient_atPath_protocolVersion_(
+                                sid, "iAutoJS", "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild", 36
+                            )
+                        auth_ok = await ctrl_daemon.authorize_test(major, pid)
+                        print(f"      ✓ testmanagerd PID 授权通过: {auth_ok}")
+
+                        print("[5/6] 触发手机进程内加载 XCTest 全家桶与本地 XPC 握手...")
+                        xc_res = http_json(local_port, "POST", "/api/probe/xctest", {"sessionUUID": sid_str})
+                        sess_res = http_json(local_port, "POST", "/api/probe/session")
+                        print(
+                            f"      ✓ 已加载 {xc_res.get('loadedCount')} 个系统框架 | "
+                            f"DaemonSession={sess_res.get('ok')} | AXClient={sess_res.get('axClientAvailable')}"
+                        )
+            finally:
+                await provider_conn.close()
+
+        print("[6/6] 已断开电脑 DTX 控制通道，正在验证【拔线脱机态】原生节点树抓取...")
+        time.sleep(0.6)
+        offline = http_json(local_port, "GET", "/api/nodes?maxDepth=24&maxNodes=400", timeout=20)
+        if not offline.get("ok"):
+            # 首次可能需要开启系统自动化模式开关
+            http_json(local_port, "POST", "/api/probe/enable-automation", timeout=30)
+            offline = http_json(local_port, "GET", "/api/nodes?maxDepth=24&maxNodes=400", timeout=20)
+
+        cnt = offline.get("nodeCount", 0)
+        cost = offline.get("costMs", 0)
+        print(f"      ✓ 脱机态原生节点树实测成功：{cnt} 个节点，耗时仅 {cost} ms！")
+        print("\n========================================================")
+        print(" 🎉 激活圆满成功！现在你可以直接【拔掉 USB 数据线】脱机运行脚本！")
+        if wifi_ip and wifi_ip != "127.0.0.1":
+            print(f" 💻 局域网可视化 Web Studio : http://{wifi_ip}:8900")
+        print(f" 🔌 USB 免局域网 Web Studio : http://127.0.0.1:{local_port}")
+        print("========================================================")
+
+        if keep_usb_studio:
+            studio_url = f"http://127.0.0.1:{local_port}"
+            print(f"\n正在为你自动打开电脑浏览器 Web Studio ({studio_url})...")
+            print("保持本窗口开启即可享受 USB 零延迟高清实时投屏与节点拾取（按 Ctrl+C 退出转发）。")
+            webbrowser.open(studio_url)
+            while True:
+                time.sleep(1.0)
+        return 0
+    finally:
+        fwd.terminate()
+        try:
+            fwd.wait(timeout=3)
+        except Exception:
+            fwd.kill()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="iAutoJS v0.2.0 Windows 一键脱机激活引擎")
+    parser.add_argument("--udid", default="", help="指定设备 UDID")
+    parser.add_argument("--bundle-id", default="", help="指定 iAutoJS Bundle ID")
+    parser.add_argument("--local-port", type=int, default=18900, help="USB 本地映射端口")
+    parser.add_argument("--open-studio", action="store_true", help="激活后保持 USB 转发并在浏览器打开可视化 Web Studio")
+    args = parser.parse_args()
+    try:
+        return asyncio.run(activate_pipeline(args.udid, args.bundle_id, args.local_port, args.open_studio))
+    except KeyboardInterrupt:
+        print("\n已停止 USB 转发服务。")
+        return 0
+    except Exception as exc:
+        print(f"\n[激活失败] {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

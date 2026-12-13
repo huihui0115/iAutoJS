@@ -366,7 +366,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
                 .foregroundColor: UIColor(white: 0.55, alpha: 1.0)
             ]
             ("等待脚本输出实时日志（点击暂停按钮可紧急停止脚本）" as NSString)
-                .draw(in: CGRect(x: 14, y: yOffset + 20, width: width - 28, height: 30), withAttributes: emptyAttrs)
+                .draw(in: CGRect(x: 14, y: CGFloat(yOffset + 20), width: CGFloat(width - 28), height: 30), withAttributes: emptyAttrs)
         } else {
             for entry in logs {
                 let color: UIColor
