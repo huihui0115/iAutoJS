@@ -247,13 +247,40 @@
         }
     }
 
+    // 关键：在首次访问 XCUIDevice.sharedDevice 之前，将 XCTestConfiguration 设为 UI Testing 模式
+    BOOL uiConfigApplied = NO;
+    Class cfgCls = NSClassFromString(@"XCTestConfiguration");
+    if (cfgCls != Nil) {
+        @try {
+            id cfg = [[cfgCls alloc] init];
+            SEL setUISel = NSSelectorFromString(@"setInitializeForUITesting:");
+            if ([cfg respondsToSelector:setUISel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, setUISel, YES);
+            }
+            SEL setPathSel = NSSelectorFromString(@"setAutomationFrameworkPath:");
+            if ([cfg respondsToSelector:setPathSel]) {
+                NSString *axPath = [fm fileExistsAtPath:@"/System/Developer/Library/PrivateFrameworks/XCTAutomationSupport.framework"]
+                    ? @"/System/Developer/Library/PrivateFrameworks/XCTAutomationSupport.framework"
+                    : @"/Developer/Library/PrivateFrameworks/XCTAutomationSupport.framework";
+                ((void (*)(id, SEL, id))objc_msgSend)(cfg, setPathSel, axPath);
+            }
+            SEL setActiveSel = NSSelectorFromString(@"setActiveTestConfiguration:");
+            if ([cfgCls respondsToSelector:setActiveSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(cfgCls, setActiveSel, cfg);
+                uiConfigApplied = YES;
+            }
+        } @catch (NSException *ignored) {
+            uiConfigApplied = NO;
+        }
+    }
+
     NSArray<NSString *> *targetClasses = @[
         @"XCTRunnerDaemonSession",
         @"XCAXClient_iOS",
         @"XCAccessibilityElement",
         @"XCSynthesizedEventRecord",
         @"XCPointerEventPath",
-        @"XCUIElementSnapshot",
+        @"XCElementSnapshot",
         @"XCUIScreen",
         @"XCTestDriver",
         @"XCUIDevice"
@@ -267,6 +294,7 @@
         @"pid": @([self currentProcessID]),
         @"sessionUUID": uuid,
         @"envVerified": @(readBack != NULL && strcmp(readBack, uuid.UTF8String) == 0),
+        @"uiConfigApplied": @(uiConfigApplied),
         @"loadedCount": @(loadedCount),
         @"loadLogs": loadLogs,
         @"classes": classStatus,
@@ -380,6 +408,22 @@
             daemonProxy = ((id (*)(id, SEL))objc_msgSend)(session, proxySel);
         }
 
+        // 触发 DaemonSession 完成 UI 自动化初始化
+        SEL finishUISel = NSSelectorFromString(@"finishInitializationForUIAutomation");
+        if ([session respondsToSelector:finishUISel]) {
+            @try {
+                ((void (*)(id, SEL))objc_msgSend)(session, finishUISel);
+            } @catch (NSException *ignored) {}
+        }
+
+        // 读取 XCUIDevice.configuredForUITesting 状态
+        BOOL deviceConfigured = NO;
+        id dev = [self sharedXCUIDevice];
+        SEL cfgSel = NSSelectorFromString(@"configuredForUITesting");
+        if (dev != nil && [dev respondsToSelector:cfgSel]) {
+            deviceConfigured = ((BOOL (*)(id, SEL))objc_msgSend)(dev, cfgSel);
+        }
+
         id axClient = [self sharedAXClient];
         NSMutableDictionary<NSString *, NSNumber *> *axSelStatus = [NSMutableDictionary dictionary];
         if (axClient != nil) {
@@ -405,6 +449,7 @@
             @"sessionDescription": [session description] ?: @"",
             @"hasDaemonProxy": @(daemonProxy != nil),
             @"daemonProxyDescription": daemonProxy ? ([daemonProxy description] ?: @"") : @"",
+            @"deviceConfiguredForUITesting": @(deviceConfigured),
             @"sessionSelectors": selStatus,
             @"axClientAvailable": @(axClient != nil),
             @"axClientSelectors": axSelStatus
@@ -691,10 +736,168 @@
         }
 
         NSInteger costMs = (NSInteger)([[NSDate date] timeIntervalSinceDate:start] * 1000.0);
+        if (nodes.count > 0) {
+            return @{
+                @"ok": @YES,
+                @"source": @"XCAXClient_iOS",
+                @"costMs": @(costMs),
+                @"targetCount": @(targets.count),
+                @"nodeCount": @(nodes.count),
+                @"errors": errors,
+                @"nodes": nodes
+            };
+        }
+        // 若 XCAXClient_iOS 返回空，继续尝试路线 A：直接经 XCTRunnerDaemonSession XPC 抓树
+        NSDictionary *fallback = [self dumpNodesViaDaemonSessionWithMaxDepth:depthLimit maxNodes:nodeLimit];
+        if ([fallback[@"ok"] boolValue]) {
+            return fallback;
+        }
         return @{
-            @"ok": @(nodes.count > 0),
+            @"ok": @NO,
+            @"source": @"XCAXClient_iOS+DaemonSession",
             @"costMs": @(costMs),
             @"targetCount": @(targets.count),
+            @"nodeCount": @0,
+            @"errors": errors,
+            @"fallback": fallback,
+            @"nodes": @[]
+        };
+    } @catch (NSException *exception) {
+        // 若 XCAXClient_iOS 抛异常，自动降级走路线 A：XCTRunnerDaemonSession XPC 直连抓树
+        NSDictionary *fallback = [self dumpNodesViaDaemonSessionWithMaxDepth:MAX(1, maxDepth) maxNodes:MAX(10, maxNodes)];
+        if ([fallback[@"ok"] boolValue]) {
+            return fallback;
+        }
+        return @{
+            @"ok": @NO,
+            @"message": [NSString stringWithFormat:@"XCAXClient 异常 %@: %@", exception.name, exception.reason ?: @""],
+            @"fallback": fallback
+        };
+    }
+}
+
+/// 路线 A 兜底：不依赖 XCUIDevice.configuredForUITesting，直接经 XCTRunnerDaemonSession XPC 抓节点树
++ (NSDictionary<NSString *, id> *)dumpNodesViaDaemonSessionWithMaxDepth:(NSInteger)maxDepth
+                                                               maxNodes:(NSInteger)maxNodes {
+    NSDate *start = [NSDate date];
+    @try {
+        id session = [self sharedDaemonSession];
+        if (session == nil) {
+            return @{ @"ok": @NO, @"message": @"DaemonSession 不可用" };
+        }
+
+        // 1. 请求加载系统无障碍服务
+        SEL loadAXSel = NSSelectorFromString(@"loadAccessibilityWithTimeout:reply:");
+        if ([session respondsToSelector:loadAXSel]) {
+            dispatch_semaphore_t semLoad = dispatch_semaphore_create(0);
+            void (^loadReply)(BOOL, NSError * _Nullable) = ^(BOOL loaded, NSError * _Nullable err) {
+                dispatch_semaphore_signal(semLoad);
+            };
+            ((void (*)(id, SEL, NSTimeInterval, id))objc_msgSend)(session, loadAXSel, 5.0, loadReply);
+            dispatch_semaphore_wait(semLoad, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)));
+        }
+
+        // 2. 获取目标应用的 XCAccessibilityElement（优先按屏幕中心点反查当前前台 App PID，其次当前自身 PID / deviceElement）
+        NSMutableArray *rootElems = [NSMutableArray array];
+        Class axElemCls = NSClassFromString(@"XCAccessibilityElement");
+        SEL elemAtPtSel = NSSelectorFromString(@"requestElementAtPoint:reply:");
+        if ([session respondsToSelector:elemAtPtSel]) {
+            dispatch_semaphore_t semPt = dispatch_semaphore_create(0);
+            __block id hitElem = nil;
+            void (^ptReply)(id _Nullable, NSError * _Nullable) = ^(id _Nullable elem, NSError * _Nullable err) {
+                hitElem = elem;
+                dispatch_semaphore_signal(semPt);
+            };
+            CGRect screenBounds = [UIScreen mainScreen].bounds;
+            CGPoint center = CGPointMake(CGRectGetMidX(screenBounds), CGRectGetMidY(screenBounds));
+            ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(session, elemAtPtSel, center, ptReply);
+            dispatch_semaphore_wait(semPt, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)));
+            if (hitElem != nil) {
+                SEL pidSel = NSSelectorFromString(@"processIdentifier");
+                int targetPid = 0;
+                if ([hitElem respondsToSelector:pidSel]) {
+                    targetPid = ((int (*)(id, SEL))objc_msgSend)(hitElem, pidSel);
+                }
+                SEL byPidSel = NSSelectorFromString(@"elementWithProcessIdentifier:");
+                if (targetPid > 0 && axElemCls != Nil && [axElemCls respondsToSelector:byPidSel]) {
+                    id appElem = ((id (*)(id, SEL, int))objc_msgSend)(axElemCls, byPidSel, targetPid);
+                    if (appElem != nil) { [rootElems addObject:appElem]; }
+                } else {
+                    [rootElems addObject:hitElem];
+                }
+            }
+        }
+        if (rootElems.count == 0 && axElemCls != Nil) {
+            SEL byPidSel = NSSelectorFromString(@"elementWithProcessIdentifier:");
+            if ([axElemCls respondsToSelector:byPidSel]) {
+                id selfElem = ((id (*)(id, SEL, int))objc_msgSend)(axElemCls, byPidSel, [self currentProcessID]);
+                if (selfElem != nil) { [rootElems addObject:selfElem]; }
+            }
+            SEL devElemSel = NSSelectorFromString(@"deviceElement");
+            if ([axElemCls respondsToSelector:devElemSel]) {
+                id devElem = ((id (*)(id, SEL))objc_msgSend)(axElemCls, devElemSel);
+                if (devElem != nil) { [rootElems addObject:devElem]; }
+            }
+        }
+
+        // 3. 经 DaemonSession XPC 拉取 XCElementSnapshot
+        SEL reqSnapSel = NSSelectorFromString(@"requestSnapshotForElement:attributes:parameters:reply:");
+        if (![session respondsToSelector:reqSnapSel]) {
+            reqSnapSel = NSSelectorFromString(@"fetchSnapshotForElement:attributes:parameters:reply:");
+        }
+        if (![session respondsToSelector:reqSnapSel]) {
+            reqSnapSel = NSSelectorFromString(@"snapshotForElement:attributes:parameters:reply:");
+        }
+        if (![session respondsToSelector:reqSnapSel]) {
+            return @{ @"ok": @NO, @"message": @"DaemonSession 不响应任何 snapshot reply selector" };
+        }
+
+        id attrs = nil;
+        Class snapCls = NSClassFromString(@"XCElementSnapshot");
+        SEL attrMapSel = NSSelectorFromString(@"axAttributesForElementSnapshotKeyPaths:isMacOS:");
+        if (snapCls != Nil && [snapCls respondsToSelector:attrMapSel]) {
+            attrs = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(
+                snapCls, attrMapSel,
+                @[@"elementType", @"identifier", @"label", @"title", @"value", @"frame", @"enabled", @"selected"],
+                NO
+            );
+        }
+        NSDictionary *params = @{ @"maxDepth": @(MAX(1, maxDepth)) };
+
+        NSMutableArray<NSDictionary<NSString *, id> *> *nodes = [NSMutableArray array];
+        NSMutableArray<NSString *> *errors = [NSMutableArray array];
+
+        for (id elem in rootElems) {
+            dispatch_semaphore_t semSnap = dispatch_semaphore_create(0);
+            __block id snapResult = nil;
+            __block NSError *snapErr = nil;
+            void (^snapReply)(id _Nullable, NSError * _Nullable) = ^(id _Nullable snap, NSError * _Nullable err) {
+                snapResult = snap;
+                snapErr = err;
+                dispatch_semaphore_signal(semSnap);
+            };
+            ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(session, reqSnapSel, elem, attrs, params, snapReply);
+            dispatch_semaphore_wait(semSnap, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)));
+            if (snapErr != nil) {
+                [errors addObject:snapErr.localizedDescription ?: [snapErr description]];
+            }
+            if (snapResult != nil) {
+                [self collectSnapshot:snapResult
+                                depth:0
+                             maxDepth:MAX(1, maxDepth)
+                             maxNodes:MAX(10, maxNodes)
+                          processName:@"DaemonSessionApp"
+                                 into:nodes];
+                if (nodes.count > 0) { break; }
+            }
+        }
+
+        NSInteger costMs = (NSInteger)([[NSDate date] timeIntervalSinceDate:start] * 1000.0);
+        return @{
+            @"ok": @(nodes.count > 0),
+            @"source": @"DaemonSessionXPC",
+            @"costMs": @(costMs),
+            @"rootCount": @(rootElems.count),
             @"nodeCount": @(nodes.count),
             @"errors": errors,
             @"nodes": nodes
@@ -702,7 +905,8 @@
     } @catch (NSException *exception) {
         return @{
             @"ok": @NO,
-            @"message": [NSString stringWithFormat:@"捕获异常 %@: %@", exception.name, exception.reason ?: @""]
+            @"source": @"DaemonSessionXPC",
+            @"message": [NSString stringWithFormat:@"DaemonSession 异常 %@: %@", exception.name, exception.reason ?: @""]
         };
     }
 }

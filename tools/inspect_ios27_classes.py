@@ -11,16 +11,11 @@ from pathlib import Path
 
 UDID = "00008140-0011782C14D8801C"
 CLASSES = [
-    "XCAXClient_iOS",
+    "XCAccessibilityElement",
+    "XCTestConfiguration",
+    "XCTestDriver",
     "XCTRunnerDaemonSession",
     "XCUIDevice",
-    "XCUIScreen",
-    "XCUIApplication",
-    "XCUIElement",
-    "XCElementSnapshot",
-    "XCSynthesizedEventRecord",
-    "XCPointerEventPath",
-    "XCTRunnerAutomationSession",
 ]
 
 
