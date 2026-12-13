@@ -157,6 +157,58 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     return address;
 }
 
++ (NSDictionary<NSString *, id> *)localNetworkInterfaceAddresses {
+    NSMutableArray<NSString *> *allIPs = [NSMutableArray array];
+    NSString *en0IPv6 = @"";
+    unsigned int en0Scope = if_nametoindex("en0");
+
+    struct ifaddrs *interfaces = NULL;
+    if (getifaddrs(&interfaces) == 0) {
+        struct ifaddrs *cursor = interfaces;
+        while (cursor != NULL) {
+            if (cursor->ifa_addr != NULL && cursor->ifa_name != NULL && (cursor->ifa_flags & IFF_UP) != 0) {
+                NSString *ifName = [NSString stringWithUTF8String:cursor->ifa_name];
+                sa_family_t fam = cursor->ifa_addr->sa_family;
+                if (fam == AF_INET) {
+                    char buf[INET_ADDRSTRLEN] = {0};
+                    struct sockaddr_in *sin4 = (struct sockaddr_in *)cursor->ifa_addr;
+                    if (inet_ntop(AF_INET, &(sin4->sin_addr), buf, sizeof(buf)) != NULL) {
+                        NSString *ip4 = [NSString stringWithUTF8String:buf];
+                        if (ip4.length > 0 && ![allIPs containsObject:ip4]) {
+                            [allIPs addObject:ip4];
+                        }
+                    }
+                } else if (fam == AF_INET6) {
+                    char buf6[INET6_ADDRSTRLEN] = {0};
+                    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)cursor->ifa_addr;
+                    if (inet_ntop(AF_INET6, &(sin6->sin6_addr), buf6, sizeof(buf6)) != NULL) {
+                        NSString *ip6 = [NSString stringWithUTF8String:buf6];
+                        if (ip6.length > 0) {
+                            if (![allIPs containsObject:ip6]) {
+                                [allIPs addObject:ip6];
+                            }
+                            if ([ifName isEqualToString:@"en0"] && [ip6.lowercaseString hasPrefix:@"fe80:"] && en0IPv6.length == 0) {
+                                en0IPv6 = ip6;
+                                if (sin6->sin6_scope_id != 0) {
+                                    en0Scope = sin6->sin6_scope_id;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cursor = cursor->ifa_next;
+        }
+        freeifaddrs(interfaces);
+    }
+
+    return @{
+        @"allIPs": allIPs,
+        @"en0IPv6": en0IPv6,
+        @"en0ScopeId": @(en0Scope)
+    };
+}
+
 + (NSDictionary<NSString *, id> *)detectVPNStatus {
     NSMutableArray<NSString *> *ipv4TunnelIfaces = [NSMutableArray array];
     struct ifaddrs *interfaces = NULL;

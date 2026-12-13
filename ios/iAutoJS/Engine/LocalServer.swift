@@ -597,14 +597,14 @@ final class LocalServer: ObservableObject {
         })
     }
 
-    // MARK: - 内置电脑端专业级三栏可视化 Web Studio v0.4.0 (含框选一键截小图模板 + Accelerate 找图 + 节点拾取)
+    // MARK: - 内置电脑端专业级三栏可视化 Web Studio v0.5.0 (精准等比画布零裁切 + 框选截小图 + Accelerate 找图 + 节点拾取)
     private static let studioHTML = #"""
 <!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>iAutoJS Studio v0.4.0 — 原生节点拾取 + 毫秒级找图工作台</title>
+  <title>iAutoJS Studio v0.5.0 — 原生节点拾取 + 毫秒级找图工作台</title>
   <style>
     :root {
       --bg:#0b0f14; --panel:#131922; --panel2:#0e131a; --bd:#263040;
@@ -633,8 +633,8 @@ final class LocalServer: ObservableObject {
     .toolbar { padding:6px 10px; border-bottom:1px solid var(--bd); display:flex; flex-wrap:wrap; gap:5px; align-items:center; flex-shrink:0; }
 
     .screen-stage { flex:1; background:#070a0e; display:flex; align-items:center; justify-content:center; padding:8px; position:relative; min-height:0; overflow:hidden; }
-    .canvas-box { position:relative; display:inline-block; max-height:100%; max-width:100%; line-height:0; border:1px solid var(--bd); border-radius:10px; overflow:hidden; box-shadow:0 8px 24px rgba(0,0,0,.5); }
-    #screenImg { display:block; max-height:calc(100vh - 215px); max-width:340px; width:auto; height:auto; user-select:none; -webkit-user-drag:none; }
+    .canvas-box { position:relative; box-sizing:content-box; line-height:0; border:1px solid var(--bd); border-radius:10px; overflow:hidden; box-shadow:0 8px 24px rgba(0,0,0,.5); flex-shrink:0; }
+    #screenImg { display:block; width:100%; height:100%; object-fit:fill; user-select:none; -webkit-user-drag:none; }
     #overlayCanvas { position:absolute; left:0; top:0; width:100%; height:100%; cursor:crosshair; }
     .coord-bar { padding:6px 10px; border-top:1px solid var(--bd); background:var(--panel2); font-family:Consolas,Menlo,monospace; font-size:11px; color:var(--sub); display:flex; justify-content:space-between; align-items:center; flex-shrink:0; }
     .color-chip { display:inline-block; width:11px; height:11px; border-radius:3px; border:1px solid #fff; vertical-align:middle; margin-right:4px; }
@@ -660,7 +660,7 @@ final class LocalServer: ObservableObject {
     @media (max-width: 1080px) {
       body { overflow:auto; height:auto; }
       .workspace { grid-template-columns:1fr; height:auto; }
-      #screenImg { max-height:480px; }
+      .screen-stage { min-height:520px; }
       .tree-list { max-height:320px; }
       #codeEditor { min-height:280px; }
     }
@@ -670,7 +670,7 @@ final class LocalServer: ObservableObject {
   <header>
     <div class="brand">
       <span>⚡ iAutoJS Studio</span>
-      <span class="badge" id="verBadge">v0.4.0</span>
+      <span class="badge" id="verBadge">v0.5.0</span>
       <span class="badge" id="drvBadge">检测驱动中...</span>
       <span class="badge" id="devBadge">--</span>
       <span class="badge" id="memBadge">RAM --</span>
@@ -778,7 +778,7 @@ final class LocalServer: ObservableObject {
   </div>
 
   <script>
-    let deviceStatus = { widthPt: 375, heightPt: 667, scale: 2 };
+    let deviceStatus = { widthPt: 0, heightPt: 0, scale: 3, loaded: false };
     let allNodes = [];
     let selectedNode = null;
     let hoveredNode = null;
@@ -790,6 +790,22 @@ final class LocalServer: ObservableObject {
     let scriptsList = [];
     let currentScriptId = '';
     let dragStart = null;
+
+    function getLogicalScreenSize() {
+      if (deviceStatus && deviceStatus.loaded && deviceStatus.widthPt > 0 && deviceStatus.heightPt > 0) {
+        return { w: deviceStatus.widthPt, h: deviceStatus.heightPt };
+      }
+      const appNode = allNodes.find(n => (n.type === 'Application' || n.type === 'Window') && n.width >= 300 && n.height >= 300);
+      if (appNode) {
+        return { w: appNode.width, h: appNode.height };
+      }
+      const img = document.getElementById('screenImg');
+      if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        const sc = (deviceStatus && deviceStatus.scale) ? deviceStatus.scale : (img.naturalWidth > 1000 ? 3 : 2);
+        return { w: img.naturalWidth / sc, h: img.naturalHeight / sc };
+      }
+      return { w: 375, h: 667 };
+    }
 
     function setMode(m) {
       interactMode = m;
@@ -803,12 +819,13 @@ final class LocalServer: ObservableObject {
     async function fetchStatus() {
       try {
         const r = await fetch('/api/status').then(x => x.json());
+        r.loaded = true;
         deviceStatus = r;
-        document.getElementById('verBadge').textContent = 'v' + (r.appVersion || '0.4.0');
+        document.getElementById('verBadge').textContent = 'v' + (r.appVersion || '0.5.0');
         const drv = document.getElementById('drvBadge');
         drv.textContent = r.driverActive ? ('已激活 · ' + (r.foregroundApp || '就绪')) : '驱动未激活';
         drv.className = 'badge ' + (r.driverActive ? 'ok' : 'err');
-        document.getElementById('devBadge').textContent = `${r.machine || r.model} iOS ${r.systemVersion} | ${r.widthPt}x${r.heightPt}pt`;
+        document.getElementById('devBadge').textContent = `${r.modelName || r.machine || r.model} iOS ${r.systemVersion} | ${r.widthPt}x${r.heightPt}pt`;
         if (r.health) {
           const bat = r.health.battery >= 0 ? ` · 🔋${r.health.battery}%` : '';
           document.getElementById('memBadge').textContent = `占用 ${r.health.footprintMB}MB${bat}`;
@@ -816,17 +833,44 @@ final class LocalServer: ObservableObject {
         const kaBtn = document.getElementById('btnKeepAlive');
         kaBtn.textContent = '后台保活: ' + (r.keepAliveActive ? '开' : '关');
         kaBtn.classList.toggle('active', !!r.keepAliveActive);
+        syncCanvasSize();
       } catch (e) {}
     }
 
     function syncCanvasSize() {
+      const stage = document.querySelector('.screen-stage');
+      const box = document.querySelector('.canvas-box');
       const img = document.getElementById('screenImg');
       const cvs = document.getElementById('overlayCanvas');
-      cvs.width = img.clientWidth || 1;
-      cvs.height = img.clientHeight || 1;
+      if (!stage || !box || !img || !cvs) return;
+
+      const logical = getLogicalScreenSize();
+      const natW = img.naturalWidth || logical.w;
+      const natH = img.naturalHeight || logical.h;
+      if (!natW || !natH) return;
+
+      const isNarrow = window.innerWidth <= 1080;
+      const stageW = Math.max(160, (stage.clientWidth || 340) - 18);
+      const stageH = isNarrow
+        ? Math.max(320, Math.min(620, Math.round(window.innerHeight * 0.72)))
+        : Math.max(180, (stage.clientHeight || 560) - 18);
+
+      // 严格按原图宽高比等比缩放，同时锁死容器、截图与 Canvas 尺寸，彻底杜绝底边被 overflow 裁切导致的坐标上移！
+      const fitScale = Math.min(stageW / natW, stageH / natH);
+      const dispW = Math.max(1, Math.round(natW * fitScale));
+      const dispH = Math.max(1, Math.round(natH * fitScale));
+
+      box.style.width = dispW + 'px';
+      box.style.height = dispH + 'px';
+      cvs.width = dispW;
+      cvs.height = dispH;
       drawOverlay();
     }
     window.addEventListener('resize', syncCanvasSize);
+    if (typeof ResizeObserver !== 'undefined') {
+      const stageEl = document.querySelector('.screen-stage');
+      if (stageEl) new ResizeObserver(() => syncCanvasSize()).observe(stageEl);
+    }
 
     function refreshScreenshotOnly() {
       return new Promise((resolve) => {
@@ -840,7 +884,11 @@ final class LocalServer: ObservableObject {
     async function refreshSnapshotAndTree() {
       ocrItems = [];
       imageMatches = [];
+      if (!deviceStatus.loaded) {
+        await fetchStatus();
+      }
       await Promise.all([refreshScreenshotOnly(), fetchNodes()]);
+      syncCanvasSize();
     }
 
     async function fetchNodes() {
@@ -870,38 +918,51 @@ final class LocalServer: ObservableObject {
     function clientToDevicePt(evt) {
       const cvs = document.getElementById('overlayCanvas');
       const rect = cvs.getBoundingClientRect();
+      const logical = getLogicalScreenSize();
       if (!rect.width || !rect.height) return { x: 0, y: 0 };
       const rx = (evt.clientX - rect.left) / rect.width;
       const ry = (evt.clientY - rect.top) / rect.height;
       return {
-        x: Math.max(0, Math.min(deviceStatus.widthPt, rx * deviceStatus.widthPt)),
-        y: Math.max(0, Math.min(deviceStatus.heightPt, ry * deviceStatus.heightPt))
+        x: Math.max(0, Math.min(logical.w, rx * logical.w)),
+        y: Math.max(0, Math.min(logical.h, ry * logical.h))
       };
     }
 
     function hitTestSmallestNode(pt) {
-      let best = null;
-      let bestArea = Infinity;
+      let bestSemantic = null;
+      let bestSemanticArea = Infinity;
+      let bestAny = null;
+      let bestAnyArea = Infinity;
       for (const n of allNodes) {
         if (!n.visible || n.width <= 0 || n.height <= 0) continue;
+        if (n.type === 'Application' || n.type === 'Window') continue;
         if (pt.x >= n.x && pt.x <= n.x + n.width && pt.y >= n.y && pt.y <= n.y + n.height) {
           const area = n.width * n.height;
-          if (area <= bestArea) {
-            bestArea = area;
-            best = n;
+          if (area <= bestAnyArea) {
+            bestAnyArea = area;
+            bestAny = n;
+          }
+          const hasSemantics = Boolean((n.label || '').trim() || (n.title || '').trim() || (n.value || '').trim() || (n.identifier || '').trim() || n.type !== 'Other');
+          if (hasSemantics && area <= bestSemanticArea) {
+            bestSemanticArea = area;
+            bestSemantic = n;
           }
         }
       }
-      return best;
+      if (bestSemantic && (!bestAny || bestSemanticArea <= bestAnyArea * 3.2)) {
+        return bestSemantic;
+      }
+      return bestAny || bestSemantic;
     }
 
     function drawOverlay() {
       const cvs = document.getElementById('overlayCanvas');
       const ctx = cvs.getContext('2d');
       ctx.clearRect(0, 0, cvs.width, cvs.height);
-      if (!deviceStatus.widthPt || !deviceStatus.heightPt) return;
-      const sx = cvs.width / deviceStatus.widthPt;
-      const sy = cvs.height / deviceStatus.heightPt;
+      const logical = getLogicalScreenSize();
+      if (!logical.w || !logical.h) return;
+      const sx = cvs.width / logical.w;
+      const sy = cvs.height / logical.h;
 
       for (const item of ocrItems) {
         const b = item.bounds;

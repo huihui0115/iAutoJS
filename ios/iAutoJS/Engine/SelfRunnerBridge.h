@@ -29,6 +29,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 获取当前局域网 Wi-Fi (en0) IPv4 地址，未连接时返回 "127.0.0.1"
 + (NSString *)localWiFiIPAddress;
 
+/// 获取本机全部活跃网卡的 IPv4/IPv6 地址集合以及 en0 Link-Local IPv6 地址（用于多机同局域网精准锁定本机 remoted 服务）
++ (NSDictionary<NSString *, id> *)localNetworkInterfaceAddresses;
+
 /// 毫秒级检测当前系统 VPN 隧道连接状态（结合 CFNetwork __SCOPED__ 路由表与 utun/ppp/ipsec 接口）
 + (NSDictionary<NSString *, id> *)detectVPNStatus;
 

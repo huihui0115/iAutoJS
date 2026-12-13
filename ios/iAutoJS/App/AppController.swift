@@ -81,8 +81,19 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         refreshDeviceState()
         localServer.start()
 
-        // 杀后台重进 App 全自动无感自激活（检测到已保存的配对凭证时 0.85s 后自动后台静默激活驱动）
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
+        // 杀后台重进 App 全自动无感自激活：冷启动 0.8s 首次触发 + 用户点完首次『允许本地网络』系统弹窗切回前台时立即自动触发 + 6s 温和兜底复查
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.attemptAutoSelfActivationOnLaunch()
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.attemptAutoSelfActivationOnLaunch()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
             self?.attemptAutoSelfActivationOnLaunch()
         }
     }

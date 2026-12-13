@@ -75,15 +75,34 @@ final class RemotedBonjourResolver: NSObject, NetServiceBrowserDelegate, NetServ
 
     private var browsers: [NetServiceBrowser] = []
     private var resolvingServices: [NetService] = []
+    private var nwAuthTriggerBrowser: NWBrowser?
+    private var localIPSet: Set<String> = []
+    private var fallbackCandidate: Endpoint?
     private var finishBlock: ((Endpoint?) -> Void)?
     private var finished = false
 
-    func discover(preferLocalIPv4: String, timeout: TimeInterval = 5.0, completion: @escaping (Endpoint?) -> Void) {
+    func discover(preferLocalIPv4: String, timeout: TimeInterval = 4.5, completion: @escaping (Endpoint?) -> Void) {
+        let ifaceInfo = SelfRunnerBridge.localNetworkInterfaceAddresses()
+        let rawList = (ifaceInfo["allIPs"] as? [String]) ?? []
+        var ipSet = Set(rawList.map { $0.lowercased() })
+        if !preferLocalIPv4.isEmpty && preferLocalIPv4 != "127.0.0.1" {
+            ipSet.insert(preferLocalIPv4.lowercased())
+        }
+
         DispatchQueue.main.async {
             self.finished = false
+            self.localIPSet = ipSet
+            self.fallbackCandidate = nil
             self.finishBlock = completion
             self.browsers.removeAll()
             self.resolvingServices.removeAll()
+
+            // 同时启动现代 NWBrowser，确保首次未点过 6 位码（由电脑直接导入凭证）的用户在冷启动时 100% 触发 iOS『允许本地网络』授权弹窗
+            let nwParams = NWParameters.tcp
+            nwParams.includePeerToPeer = true
+            let trigger = NWBrowser(for: .bonjour(type: "_remoted._tcp", domain: nil), using: nwParams)
+            trigger.start(queue: .main)
+            self.nwAuthTriggerBrowser = trigger
 
             for type in ["_remoted._tcp.", "_remotepairing._tcp."] {
                 let b = NetServiceBrowser()
@@ -94,7 +113,8 @@ final class RemotedBonjourResolver: NSObject, NetServiceBrowserDelegate, NetServ
             }
 
             DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
-                self?.complete(with: nil)
+                guard let self = self else { return }
+                self.complete(with: self.fallbackCandidate)
             }
         }
     }
@@ -103,7 +123,7 @@ final class RemotedBonjourResolver: NSObject, NetServiceBrowserDelegate, NetServ
         service.delegate = self
         service.includesPeerToPeer = true
         resolvingServices.append(service)
-        service.resolve(withTimeout: 3.5)
+        service.resolve(withTimeout: 3.2)
     }
 
     func netServiceDidResolveAddress(_ sender: NetService) {
@@ -111,6 +131,7 @@ final class RemotedBonjourResolver: NSObject, NetServiceBrowserDelegate, NetServ
         let defaultScope = if_nametoindex("en0")
         var chosenHost: String?
         var chosenScope: UInt32 = defaultScope
+        var matchedThisDevice = false
 
         if let addrs = sender.addresses {
             for data in addrs {
@@ -124,20 +145,28 @@ final class RemotedBonjourResolver: NSObject, NetServiceBrowserDelegate, NetServ
                         if inet_ntop(AF_INET6, &addr6, &buf, socklen_t(buf.count)) != nil {
                             let ipStr = String(cString: buf)
                             if !ipStr.isEmpty && ipStr != "::1" {
-                                chosenHost = ipStr
-                                if sin6.sin6_scope_id != 0 {
-                                    chosenScope = sin6.sin6_scope_id
+                                let isSelf = self.localIPSet.contains(ipStr.lowercased())
+                                if isSelf || chosenHost == nil {
+                                    chosenHost = ipStr
+                                    if sin6.sin6_scope_id != 0 {
+                                        chosenScope = sin6.sin6_scope_id
+                                    }
                                 }
+                                if isSelf { matchedThisDevice = true }
                             }
                         }
-                    } else if family == sa_family_t(AF_INET) && chosenHost == nil {
+                    } else if family == sa_family_t(AF_INET) {
                         let sin4 = base.assumingMemoryBound(to: sockaddr_in.self).pointee
                         var addr4 = sin4.sin_addr
                         var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
                         if inet_ntop(AF_INET, &addr4, &buf, socklen_t(buf.count)) != nil {
                             let ipStr = String(cString: buf)
                             if !ipStr.isEmpty {
-                                chosenHost = ipStr
+                                let isSelf = self.localIPSet.contains(ipStr.lowercased())
+                                if chosenHost == nil || (isSelf && !matchedThisDevice) {
+                                    chosenHost = ipStr
+                                }
+                                if isSelf { matchedThisDevice = true }
                             }
                         }
                     }
@@ -150,18 +179,26 @@ final class RemotedBonjourResolver: NSObject, NetServiceBrowserDelegate, NetServ
         }
 
         if let host = chosenHost {
-            complete(with: Endpoint(
+            let ep = Endpoint(
                 host: host,
                 port: UInt16(sender.port),
                 scopeId: chosenScope,
                 serviceType: sender.type
-            ))
+            )
+            if matchedThisDevice {
+                // 精准命中本机网卡 IP，立即完成！绝不误连同局域网其他 iPhone
+                complete(with: ep)
+            } else if fallbackCandidate == nil {
+                fallbackCandidate = ep
+            }
         }
     }
 
     private func complete(with endpoint: Endpoint?) {
         guard !finished else { return }
         finished = true
+        nwAuthTriggerBrowser?.cancel()
+        nwAuthTriggerBrowser = nil
         for b in browsers { b.stop() }
         for s in resolvingServices { s.stop() }
         browsers.removeAll()
@@ -353,7 +390,9 @@ final class SelfPairingController: ObservableObject {
         }
     }
 
-    /// 执行免电脑、免 VPN 本机自激活（支持 App 冷启动自动静默调用；优先走 RemotePairing 纯软件 CDTunnel，其次走传统 Lockdown 127.0.0.1 / Wi-Fi IP 双回退）
+    private static let cachedRpPortKey = "com.iautojs.rp.cachedPort"
+
+    /// 执行免电脑、免 VPN 本机自激活（支持 App 冷启动自动静默调用；优先走 RemotePairing 纯软件 CDTunnel，支持无 mDNS 缓存端口直连回退与传统 Lockdown 回退）
     func startOnDeviceSelfActivation(silentAuto: Bool = false) {
         guard !isBusy else { return }
         if appController?.jsRuntime.driver.isActive == true { return }
@@ -362,42 +401,90 @@ final class SelfPairingController: ObservableObject {
         if FileManager.default.fileExists(atPath: Self.rpPairingFilePath) {
             guard tryAcquireBusy() else { return }
             DispatchQueue.main.async { self.phase = .activating("正在自动连接本机驱动服务...") }
-            LogStore.shared.info(silentAuto ? "检测到本地配对凭证，正在后台全自动自激活驱动..." : "开始免电脑本机自激活 (纯软件 CDTunnel)...")
+            LogStore.shared.info(silentAuto ? "检测到本地 RemotePairing 凭证，正在后台全自动自激活驱动..." : "开始免电脑本机自激活 (纯软件 CDTunnel)...")
 
             if let manual = parseManualEndpoint(manualEndpoint) {
-                runRpSelfActivation(host: manual.0, port: manual.1, scopeId: if_nametoindex("en0"))
+                runRpSelfActivationCandidates([(manual.0, manual.1, if_nametoindex("en0"))], silentAuto: silentAuto)
                 return
             }
 
             let resolver = RemotedBonjourResolver()
             self.bonjourResolver = resolver
-            resolver.discover(preferLocalIPv4: SelfRunnerBridge.localWiFiIPAddress(), timeout: 5.0) { [weak self] ep in
+            resolver.discover(preferLocalIPv4: SelfRunnerBridge.localWiFiIPAddress(), timeout: 4.2) { [weak self] ep in
                 guard let self = self else { return }
                 self.bonjourResolver = nil
-                guard let ep = ep else {
-                    self.releaseBusy()
-                    // 若存在 Lockdown 凭证则自动降级尝试 Lockdown 自激活
-                    if FileManager.default.fileExists(atPath: Self.lockdownPairingFilePath) {
-                        if self.tryAcquireBusy() {
-                            self.runLockdownSelfActivation()
-                        }
-                        return
+
+                var candidates: [(String, UInt16, UInt32)] = []
+                if let ep = ep {
+                    LogStore.shared.info("已锁定本机服务 \(ep.serviceType) -> [\(ep.host)]:\(ep.port)")
+                    candidates.append((ep.host, ep.port, ep.scopeId))
+                }
+
+                // 补充无 mDNS 直连候选（上次成功缓存的 remoted 端口 + 默认 49152 端口），应对路由器 AP 隔离或户外 4G/5G 环境
+                let ifaceInfo = SelfRunnerBridge.localNetworkInterfaceAddresses()
+                let en0V6 = (ifaceInfo["en0IPv6"] as? String) ?? ""
+                let en0Scope = ((ifaceInfo["en0ScopeId"] as? NSNumber)?.uint32Value) ?? if_nametoindex("en0")
+                let wifiIP = SelfRunnerBridge.localWiFiIPAddress()
+
+                var fallbackPorts: [UInt16] = []
+                let savedPort = UserDefaults.standard.integer(forKey: Self.cachedRpPortKey)
+                if savedPort > 0 && savedPort <= 65535 {
+                    fallbackPorts.append(UInt16(savedPort))
+                }
+                if !fallbackPorts.contains(UInt16(49152)) {
+                    fallbackPorts.append(UInt16(49152))
+                }
+
+                for p in fallbackPorts {
+                    if !en0V6.isEmpty {
+                        candidates.append((en0V6, p, en0Scope))
                     }
-                    let msg = "未发现本机 _remoted._tcp 服务（请确认手机已连接 Wi-Fi 且开发者模式已开启）"
+                    if wifiIP != "127.0.0.1" {
+                        candidates.append((wifiIP, p, en0Scope))
+                    }
+                    candidates.append(("::1", p, UInt32(0)))
+                    candidates.append(("127.0.0.1", p, UInt32(0)))
+                }
+
+                // 去重
+                var uniqueCandidates: [(String, UInt16, UInt32)] = []
+                var seen = Set<String>()
+                for c in candidates {
+                    let key = "\(c.0):\(c.1)"
+                    if !seen.contains(key) {
+                        seen.insert(key)
+                        uniqueCandidates.append(c)
+                    }
+                }
+
+                if uniqueCandidates.isEmpty {
+                    self.releaseBusy()
+                    let msg = "未发现本机 _remoted._tcp 服务（请确认手机已开启开发者模式并在弹窗中允许本地网络权限）"
                     if !silentAuto { LogStore.shared.warn(msg) }
                     DispatchQueue.main.async { self.phase = silentAuto ? .idle : .failed(msg) }
                     return
                 }
-                LogStore.shared.info("已发现本机服务 \(ep.serviceType) -> [\(ep.host)]:\(ep.port)")
+
                 DispatchQueue.main.async {
                     self.phase = .activating("正在建立纯软件隧道并自授权...")
                 }
-                self.runRpSelfActivation(host: ep.host, port: ep.port, scopeId: ep.scopeId)
+                self.runRpSelfActivationCandidates(uniqueCandidates, silentAuto: silentAuto)
             }
             return
         }
 
         if FileManager.default.fileExists(atPath: Self.lockdownPairingFilePath) {
+            let major = DeviceMetricsCache.shared.snapshot.iosMajorVersion
+            if major >= 17 {
+                let msg = "当前为 iOS \(major)，需使用 RemotePairing 凭证自激活：请插电脑运行一次最新版激活器（自动免码导入）或点上方 6 位码配对一次"
+                if !silentAuto {
+                    LogStore.shared.warn(msg)
+                    DispatchQueue.main.async { self.phase = .failed(msg) }
+                } else {
+                    LogStore.shared.info(msg)
+                }
+                return
+            }
             guard tryAcquireBusy() else { return }
             DispatchQueue.main.async { self.phase = .activating("正在通过本机 Lockdown 自动激活驱动...") }
             runLockdownSelfActivation()
@@ -405,52 +492,78 @@ final class SelfPairingController: ObservableObject {
         }
 
         if !silentAuto {
-            let msg = "尚未保存本机配对凭证，请先执行一次 6 位码配对或插电脑运行一次激活器"
+            let msg = "尚未保存本机配对凭证，请先插电脑运行一次激活器或执行 6 位码配对"
             LogStore.shared.warn(msg)
             DispatchQueue.main.async { self.phase = .failed(msg) }
         }
     }
 
-    private func runRpSelfActivation(host: String, port: UInt16, scopeId: UInt32) {
+    private func runRpSelfActivationCandidates(_ candidates: [(String, UInt16, UInt32)], silentAuto: Bool) {
         let pairPath = Self.rpPairingFilePath
         let pid = UInt32(SelfRunnerBridge.currentProcessID())
         let major = UInt8(clamping: DeviceMetricsCache.shared.snapshot.iosMajorVersion)
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
 
         DispatchQueue.global(qos: .userInitiated).async {
-            var res = IAutoFFIResult()
-            let rc = host.withCString { hostC in
-                pairPath.withCString { pathC in
-                    iauto_self_activate_rp(
-                        hostC,
-                        port,
-                        scopeId,
-                        pathC,
-                        pid,
-                        major,
-                        authorizedTrampoline,
-                        retainedCtx,
-                        &res
-                    )
+            var finalRc: Int32 = 1
+            var finalUuid = ""
+            var finalSvcCount: Int32 = 0
+            var finalErr = ""
+            var hitPort: UInt16 = 0
+
+            for (host, port, scopeId) in candidates {
+                var res = IAutoFFIResult()
+                let rc = host.withCString { hostC in
+                    pairPath.withCString { pathC in
+                        iauto_self_activate_rp(
+                            hostC,
+                            port,
+                            scopeId,
+                            pathC,
+                            pid,
+                            major,
+                            authorizedTrampoline,
+                            retainedCtx,
+                            &res
+                        )
+                    }
+                }
+                let uuid = Self.readCStr(res.session_uuid)
+                let svcCount = res.rsd_service_count
+                let errText = Self.readCStr(res.error)
+                iauto_result_free(&res)
+
+                finalRc = rc
+                if rc == 0 {
+                    finalUuid = uuid
+                    finalSvcCount = svcCount
+                    hitPort = port
+                    break
+                } else if finalErr.isEmpty && !errText.isEmpty {
+                    finalErr = errText
                 }
             }
 
-            let uuid = Self.readCStr(res.session_uuid)
-            let svcCount = res.rsd_service_count
-            let errText = Self.readCStr(res.error)
-            iauto_result_free(&res)
             Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
 
             DispatchQueue.main.async {
                 self.releaseBusy()
-                if rc == 0 {
-                    let msg = "免电脑自激活成功 (RSD服务:\(svcCount), Session:\(uuid.prefix(8)))"
+                if finalRc == 0 {
+                    if hitPort > 0 {
+                        UserDefaults.standard.set(Int(hitPort), forKey: Self.cachedRpPortKey)
+                    }
+                    let msg = "本机全自动自激活成功 (RSD服务:\(finalSvcCount), Session:\(finalUuid.prefix(8)))"
                     LogStore.shared.info(msg)
                     self.phase = .activated(msg)
                 } else {
-                    let msg = errText.isEmpty ? "本机自激活失败 (code=\(rc))" : errText
-                    LogStore.shared.error("本机自激活失败: \(msg)")
-                    self.phase = .failed(msg)
+                    let msg = finalErr.isEmpty ? "本机自激活未连通 (code=\(finalRc))" : finalErr
+                    if !silentAuto {
+                        LogStore.shared.error("本机自激活失败: \(msg)")
+                        self.phase = .failed(msg)
+                    } else {
+                        LogStore.shared.warn("静默自激活暂未就绪: \(msg)")
+                        self.phase = .idle
+                    }
                 }
             }
         }

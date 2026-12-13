@@ -19,9 +19,11 @@ from typing import Any, Optional, Tuple, cast
 
 from packaging.version import Version
 from pymobiledevice3.dtx import NSUUID
+from pymobiledevice3.exceptions import RemotePairingCompletedError
 from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.usbmux import list_devices
 from pymobiledevice3.remote import userspace_tunnel
+from pymobiledevice3.remote.tunnel_service import RemotePairingLockdownService
 from pymobiledevice3.services.installation_proxy import InstallationProxyService
 from pymobiledevice3.services.dvt.testmanaged.dtx_services import (
     XCTestManager_DaemonConnectionInterface,
@@ -74,7 +76,7 @@ def http_json(port: int, method: str, path: str, body: Optional[dict] = None, ti
         return json.loads(resp.read().decode("utf-8"))
 
 
-async def detect_device_and_bundle(udid: str, bundle_id: str) -> Tuple[str, str, dict, Optional[dict]]:
+async def detect_device_and_bundle(udid: str, bundle_id: str) -> Tuple[str, str, dict, Optional[dict], Optional[bytes]]:
     devs = await list_devices()
     if not devs:
         raise RuntimeError("未检测到已插线的 iPhone/iPad！请检查数据线并确认手机已解锁且点击了『信任此电脑』。")
@@ -92,14 +94,22 @@ async def detect_device_and_bundle(udid: str, bundle_id: str) -> Tuple[str, str,
         chosen = usb[0] if usb else devs[0]
 
     udid = chosen.serial
+    rp_plist_bytes: Optional[bytes] = None
 
     async with await create_using_usbmux(serial=udid) as ld:
+        prod_ver = str(ld.product_version or "17.0")
         dev_info = {
             "DeviceName": ld.display_name or "iPhone",
-            "ProductVersion": str(ld.product_version or "17.0"),
+            "ProductVersion": prod_ver,
             "ProductType": getattr(ld, "product_type", ""),
         }
         pair_record = ld.pair_record if isinstance(ld.pair_record, dict) else None
+
+        # 开启无线 Lockdown 支持（供 iOS 15-16 老机型本机脱机重连 lockdownd:62078）
+        try:
+            await ld.set_value(True, domain="com.apple.mobile.wireless_lockdown", key="EnableWifiConnections")
+        except Exception:
+            pass
 
         if not bundle_id:
             apps = await InstallationProxyService(lockdown=ld).get_apps(
@@ -112,10 +122,36 @@ async def detect_device_and_bundle(udid: str, bundle_id: str) -> Tuple[str, str,
                     bundle_id = bid
                     break
 
+        # 针对 iOS 17 ~ 27：通过已授信的 USB Lockdown 通道免 6 位码、零弹窗生成 RemotePairing 凭证 (rp_pairing_file.plist)！
+        major_ver = Version(prod_ver.split()[0]).major
+        if major_ver >= 17:
+            try:
+                import plistlib
+                rp_svc = await RemotePairingLockdownService.create(ld)
+                try:
+                    await rp_svc.connect(autopair=True)
+                except RemotePairingCompletedError:
+                    pass
+                finally:
+                    await rp_svc.close()
+
+                pr = rp_svc.pair_record
+                if isinstance(pr, dict) and pr.get("public_key") and pr.get("private_key"):
+                    rp_dict = {
+                        "public_key": pr["public_key"],
+                        "private_key": pr["private_key"],
+                        "identifier": rp_svc.identifier,
+                    }
+                    if rp_svc.peer_alt_irk:
+                        rp_dict["alt_irk"] = rp_svc.peer_alt_irk
+                    rp_plist_bytes = plistlib.dumps(rp_dict)
+            except Exception as rp_exc:
+                print(f"      [提示] 自动生成 RemotePairing 凭证跳过: {rp_exc}")
+
     if not bundle_id:
         raise RuntimeError("未在手机上检测到已安装的 iAutoJS，请先使用 Sideloadly 或证书签名工具安装 IPA！")
 
-    return udid, bundle_id, dev_info, pair_record
+    return udid, bundle_id, dev_info, pair_record, rp_plist_bytes
 
 
 def ensure_ddi_mounted(udid: str) -> None:
@@ -135,10 +171,33 @@ def ensure_ddi_mounted(udid: str) -> None:
     print("      ✓ DDI 自动挂载成功！")
 
 
-def sync_pairing_record_to_phone(udid: str, local_port: int, pair_record: Optional[dict] = None) -> None:
-    """将电脑 usbmux 中保存的该手机 Lockdown 配对凭证自动推送写入手机沙盒，使手机杀后台重进时能免电脑全自动自激活！"""
+def sync_pairing_record_to_phone(
+    udid: str,
+    local_port: int,
+    pair_record: Optional[dict] = None,
+    rp_plist_bytes: Optional[bytes] = None,
+) -> None:
+    """将 Lockdown 凭证与 iOS 17-27 免 6 位码 RemotePairing 凭证同步写入手机沙盒，实现拔线后杀后台重开 100% 全自动自激活！"""
+    import plistlib
+
+    # 1. 写入 iOS 17 ~ 27 纯软件 CDTunnel 自激活核心凭证 (rp_pairing_file.plist)
+    if rp_plist_bytes:
+        try:
+            req_rp = urllib.request.Request(
+                f"http://127.0.0.1:{local_port}/api/pair/import?kind=rp",
+                data=rp_plist_bytes,
+                headers={"Content-Type": "application/octet-stream"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_rp, timeout=8) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+                if res.get("ok"):
+                    print("      ✓ 已免 6 位码自动写入 iOS 17~27 本机自激活凭证 (rp_pairing_file)！")
+        except Exception:
+            pass
+
+    # 2. 写入 Lockdown 配对凭证 (供 iOS 15 ~ 16 苹果 7 等机型本机自激活)
     try:
-        import plistlib
         raw_plist: Optional[bytes] = None
         if pair_record:
             raw_plist = plistlib.dumps(pair_record)
@@ -157,7 +216,7 @@ def sync_pairing_record_to_phone(udid: str, local_port: int, pair_record: Option
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
             res = json.loads(resp.read().decode("utf-8"))
-            if res.get("ok"):
+            if res.get("ok") and not rp_plist_bytes:
                 print("      ✓ 已自动将永久自激活配对凭证写入手机沙盒（后续杀后台重开 App 将自动激活）！")
     except Exception:
         pass
@@ -168,7 +227,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
     print("   ⚡ iAutoJS v0.5.0 一键脱机激活引擎 (iOS 15 - 27)")
     print("========================================================")
     print("[1/6] 正在扫描 USB 连接的 iOS 真机...")
-    udid, bundle_id, dev_info, pair_record = await detect_device_and_bundle(udid, bundle_id)
+    udid, bundle_id, dev_info, pair_record, rp_plist_bytes = await detect_device_and_bundle(udid, bundle_id)
     dev_name = dev_info.get("DeviceName", "iPhone")
     prod_ver = str(dev_info.get("ProductVersion", "27.0"))
     major = Version(prod_ver.split()[0]).major
@@ -204,7 +263,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
         wifi_ip = status.get("wifiIP", "127.0.0.1")
         app_ver = status.get("appVersion", "0.5.0")
         print(f"      ✓ 已握手 iAutoJS v{app_ver} | PID={pid} | 手机 Wi-Fi IP={wifi_ip}")
-        sync_pairing_record_to_phone(udid, local_port, pair_record)
+        sync_pairing_record_to_phone(udid, local_port, pair_record, rp_plist_bytes)
 
         if status.get("driverActive"):
             print("      ⚡ 检测到当前进程已完成激活，正在执行脱机原生节点树校验...")
