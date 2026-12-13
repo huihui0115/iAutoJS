@@ -24,6 +24,8 @@ dist/
 build/
 out/
 server_packages/
+.zsign_cache/
+.zsign_debug/
 
 # Python 虚拟环境与缓存
 .venv/

@@ -98,6 +98,7 @@ func main() {
 		fmt.Println("║  [2] 💻 一键激活 + 打开电脑可视化 Web Studio (USB零延迟) ║")
 		fmt.Println("║  [3] 📦 启动脚本包编号下载 & 云控 & 反射服务器 (:9100)   ║")
 		fmt.Println("║  [4] 🔍 运行 Stage 0 完整真机底层协议体检报告            ║")
+		fmt.Println("║  [5] 🔐 全权限重签安装 + 激活 (启用单包4G/5G离线自回环)  ║")
 		fmt.Println("║  [0] 退出程序 (后台 :9101 无线自激活守护保持常驻)        ║")
 		fmt.Println("╚══════════════════════════════════════════════════════════╝")
 		fmt.Print("请输入选项编号 (直接按回车默认执行 [1]): ")
@@ -129,6 +130,15 @@ func main() {
 			cmd.Dir = root
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
+			_ = cmd.Run()
+		case "5":
+			py := locatePython(root)
+			signer := filepath.Join(root, "tools", "iauto_signer.py")
+			cmd := exec.Command(py, signer)
+			cmd.Dir = root
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			cmd.Stdin = os.Stdin
 			_ = cmd.Run()
 		case "0", "q", "Q", "exit":
 			return
