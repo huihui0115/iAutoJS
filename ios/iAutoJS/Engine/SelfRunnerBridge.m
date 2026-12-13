@@ -1406,14 +1406,30 @@ static NSString *sLastForegroundSummary = @"";
         return @{ @"ok": @NO, @"message": @"bundleID 不能为空" };
     }
     @try {
-        // 优先使用标准同步接口 XCUIApplication.terminate（避免跨系统版本私有 block 签名差异）
+        // 优先使用标准同步接口 XCUIApplication.terminate（注意：XCUIApplication 要求在主线程调用）
         Class xcAppCls = NSClassFromString(@"XCUIApplication");
         SEL initBidSel = NSSelectorFromString(@"initWithBundleIdentifier:");
         SEL termSel = NSSelectorFromString(@"terminate");
         if (xcAppCls != Nil && [xcAppCls instancesRespondToSelector:initBidSel] && [xcAppCls instancesRespondToSelector:termSel]) {
-            id xcApp = ((id (*)(id, SEL, id))objc_msgSend)([xcAppCls alloc], initBidSel, bundleID);
-            if (xcApp != nil) {
-                ((void (*)(id, SEL))objc_msgSend)(xcApp, termSel);
+            __block BOOL termDone = NO;
+            __block NSString *termErr = @"";
+            void (^runOnMain)(void) = ^{
+                @try {
+                    id xcApp = ((id (*)(id, SEL, id))objc_msgSend)([xcAppCls alloc], initBidSel, bundleID);
+                    if (xcApp != nil) {
+                        ((void (*)(id, SEL))objc_msgSend)(xcApp, termSel);
+                        termDone = YES;
+                    }
+                } @catch (NSException *ex) {
+                    termErr = ex.reason ?: ex.name;
+                }
+            };
+            if ([NSThread isMainThread]) {
+                runOnMain();
+            } else {
+                dispatch_sync(dispatch_get_main_queue(), runOnMain);
+            }
+            if (termDone) {
                 return @{ @"ok": @YES, @"bundleID": bundleID, @"via": @"XCUIApplication" };
             }
         }
