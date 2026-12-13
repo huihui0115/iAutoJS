@@ -57,17 +57,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             for i in outPackets.indices where protocols[i].int32Value == AF_INET && outPackets[i].count >= 20 {
                 outPackets[i].withUnsafeMutableBytes { rawBuf in
-                    guard let base = rawBuf.baseAddress else { return }
-                    let words = base.assumingMemoryBound(to: UInt32.self)
-                    let src = UInt32(bigEndian: words[3])
-                    let dst = UInt32(bigEndian: words[4])
-                    // 成对互换 src (10.7.0.0) 与 dst (10.7.0.1)，16位反码校验和保持严格恒等不变
-                    if src == devIp && dst == fakeIp {
-                        words[3] = fakeIp.bigEndian
-                        words[4] = devIp.bigEndian
-                    } else if src == fakeIp && dst == devIp {
-                        words[3] = devIp.bigEndian
-                        words[4] = fakeIp.bigEndian
+                    guard rawBuf.count >= 20, let base = rawBuf.baseAddress else { return }
+                    let bytes = base.assumingMemoryBound(to: UInt8.self)
+                    let src = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+                    let dst = (UInt32(bytes[16]) << 24) | (UInt32(bytes[17]) << 16) | (UInt32(bytes[18]) << 8) | UInt32(bytes[19])
+                    // 按单字节安全成对互换 src (10.7.0.0) 与 dst (10.7.0.1)，彻底免疫 ARM64 未对齐指针异常且 16 位反码校验和恒等不变
+                    if (src == devIp && dst == fakeIp) || (src == fakeIp && dst == devIp) {
+                        for k in 0..<4 {
+                            let tmp = bytes[12 + k]
+                            bytes[12 + k] = bytes[16 + k]
+                            bytes[16 + k] = tmp
+                        }
                     }
                 }
             }

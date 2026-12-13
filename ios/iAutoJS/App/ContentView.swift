@@ -785,10 +785,15 @@ private struct ConsoleTabView: View {
     @ObservedObject var cloud: CloudAgent
     @ObservedObject var logStore: LogStore
     @State private var copiedURL = false
+    @State private var copiedToken = false
     @State private var copiedDiag = false
 
     private var studioURL: String {
         "http://\(controller.wifiIP):\(localServer.port)"
+    }
+
+    private var studioAuthURL: String {
+        "\(studioURL)/?token=\(localServer.apiToken)"
     }
 
     private var cloudStateText: String {
@@ -854,17 +859,38 @@ private struct ConsoleTabView: View {
                             Text(localServer.isListening ? studioURL : "Web 服务未启动")
                                 .font(.system(.headline, design: .monospaced))
                                 .foregroundColor(.blue)
-                            Text("电脑浏览器或 VS Code 侧边栏打开上方地址即可实时投屏、拾取节点、框选制作找图小图")
+                            Text("电脑插线激活后已自动同步口令；纯无线首次连接可点击右侧复制带口令地址在电脑浏览器打开")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
                         Spacer()
-                        Button(copiedURL ? "已复制✓" : "复制地址") {
-                            UIPasteboard.general.string = studioURL
+                        Button(copiedURL ? "已复制✓" : "复制免密地址") {
+                            UIPasteboard.general.string = studioAuthURL
                             copiedURL = true
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedURL = false }
                         }
                         .font(.caption.bold())
+                    }
+
+                    HStack {
+                        Text("局域网访问口令")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Text(localServer.apiToken)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .lineLimit(1)
+                        Spacer()
+                        Button(copiedToken ? "已复制✓" : "复制口令") {
+                            UIPasteboard.general.string = localServer.apiToken
+                            copiedToken = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedToken = false }
+                        }
+                        .font(.caption)
+                        Button("刷新") {
+                            _ = localServer.regenerateAPIToken()
+                        }
+                        .font(.caption)
+                        .foregroundColor(.orange)
                     }
                 }
 

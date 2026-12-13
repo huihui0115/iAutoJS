@@ -1,11 +1,13 @@
 const vscode = require("vscode");
 const cp = require("child_process");
 const fs = require("fs");
+const http = require("http");
 const path = require("path");
 
 let outputChannel;
 let runningProcess = null;
-let serverTerminal = null;
+let usbStudioForwardProc = null;
+let refreshDebounceTimer = null;
 let statusItemDevice;
 let statusItemProject;
 let statusItemRun;
@@ -32,7 +34,50 @@ function resolveFrameworkRoot() {
   if (fs.existsSync(path.join(bundledRoot, "tools", "iauto_cli.py"))) {
     return bundledRoot;
   }
-  return "f:\\ios自动化";
+  return folders.length > 0 ? folders[0].uri.fsPath : bundledRoot;
+}
+
+function killProcessTree(proc) {
+  if (!proc || !proc.pid) return;
+  const pid = proc.pid;
+  if (process.platform === "win32") {
+    try {
+      cp.execFile("taskkill", ["/PID", String(pid), "/T", "/F"], () => {});
+    } catch (_) {
+      try { proc.kill(); } catch (__) {}
+    }
+  } else {
+    try { proc.kill("SIGTERM"); } catch (_) {}
+  }
+}
+
+function probeHttpStatus(host, port, apiToken, timeoutMs = 1200) {
+  return new Promise((resolve) => {
+    if (!host || !port) return resolve(false);
+    const headers = apiToken ? { "X-IAuto-Token": apiToken } : {};
+    const req = http.get(
+      { host, port, path: "/api/status", headers, timeout: timeoutMs },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { raw += chunk; });
+        res.on("end", () => {
+          if (res.statusCode !== 200) return resolve(false);
+          try {
+            const j = JSON.parse(raw);
+            resolve(Boolean(j && typeof j.pid === "number"));
+          } catch (_) {
+            resolve(false);
+          }
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on("error", () => resolve(false));
+  });
 }
 
 function getPythonAndCli(root) {
@@ -133,7 +178,7 @@ function spawnCliStreaming(args, onExit) {
   const { py, cli } = getPythonAndCli(root);
 
   if (runningProcess) {
-    try { runningProcess.kill(); } catch (_) {}
+    killProcessTree(runningProcess);
     runningProcess = null;
   }
 
@@ -144,11 +189,13 @@ function spawnCliStreaming(args, onExit) {
   });
   runningProcess = proc;
 
+  proc.stdout.setEncoding("utf8");
+  proc.stderr.setEncoding("utf8");
   proc.stdout.on("data", (chunk) => {
-    outputChannel.append(chunk.toString("utf8"));
+    outputChannel.append(chunk);
   });
   proc.stderr.on("data", (chunk) => {
-    outputChannel.append(chunk.toString("utf8"));
+    outputChannel.append(chunk);
   });
   proc.on("close", (code) => {
     if (runningProcess === proc) runningProcess = null;
@@ -449,9 +496,15 @@ function activate(context) {
 
   refreshAllUI(context);
 
-  // 当切换打开的编辑器文件时自动联动刷新当前工程显示
+  // 当切换打开的编辑器文件时带 150ms 防抖自动联动刷新当前工程显示
   context.subscriptions.push(
-    vscode.window.onDidChangeActiveTextEditor(() => refreshAllUI(context))
+    vscode.window.onDidChangeActiveTextEditor(() => {
+      if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
+      refreshDebounceTimer = setTimeout(() => {
+        refreshDebounceTimer = null;
+        refreshAllUI(context);
+      }, 150);
+    })
   );
 
   // 1. 选择文件夹载入工程（空文件夹自动初始化 src/ + images/ + ui/ + project.json）
@@ -539,7 +592,7 @@ function activate(context) {
   // 4. 停止手机运行
   const cmdStop = vscode.commands.registerCommand("iautojs.stopScript", async () => {
     if (runningProcess) {
-      try { runningProcess.kill(); } catch (_) {}
+      killProcessTree(runningProcess);
       runningProcess = null;
     }
     const res = await execCliCapture(["stop"]);
@@ -597,20 +650,25 @@ function activate(context) {
     }
   });
 
-  // 7. 一键启动本机脚本包编号下载 & 云控测试服务器 (:9100)
+  // 7. 一键启动本机脚本包编号下载 & 云控测试服务器 (:9100)（采用免 Shell 解析的 ProcessExecution 兼容任意终端）
   const cmdStartServer = vscode.commands.registerCommand("iautojs.startLocalServer", async () => {
     const root = resolveFrameworkRoot();
     const { py } = getPythonAndCli(root);
     const srvScript = path.join(root, "tools", "cloud_server_demo.py");
-    if (serverTerminal) {
-      try { serverTerminal.dispose(); } catch (_) {}
-    }
-    serverTerminal = vscode.window.createTerminal({
-      name: "iAutoJS 脚本包下载服务器 (:9100)",
-      cwd: root
-    });
-    serverTerminal.show();
-    serverTerminal.sendText(`"${py}" "${srvScript}" --port 9100`);
+    const exec = new vscode.ProcessExecution(py, [srvScript, "--port", "9100"], { cwd: root });
+    const task = new vscode.Task(
+      { type: "iautojs", action: "cloud-server" },
+      vscode.TaskScope.Workspace,
+      "iAutoJS 脚本包下载服务器 (:9100)",
+      "iAutoJS",
+      exec
+    );
+    task.presentationOptions = {
+      reveal: vscode.TaskRevealKind.Always,
+      panel: vscode.TaskPanelKind.Dedicated,
+      focus: true
+    };
+    await vscode.tasks.executeTask(task);
     vscode.window.showInformationMessage("已启动本机脚本包服务器 (:9100)！在手机端填入 http://<电脑IP>:9100 并输入脚本编号即可下载。");
   });
 
@@ -649,17 +707,59 @@ function activate(context) {
     await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside, preview: true });
   });
 
-  // 10. 打开浏览器 Web 拾取台
+  // 10. 打开浏览器 Web 拾取台（自动携带局域网 Token；若跨网段仅插 USB 则自动建立持久本地 18900 转发）
   const cmdWebStudio = vscode.commands.registerCommand("iautojs.openWebStudio", async () => {
+    const root = resolveFrameworkRoot();
+    const cfgPath = path.join(root, ".iauto", "connection.json");
+    let savedToken = "";
+    let usbLocalPort = 18900;
+    if (fs.existsSync(cfgPath)) {
+      try {
+        const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+        savedToken = String(cfg.apiToken || "").trim();
+        usbLocalPort = Number(cfg.usbLocalPort || 18900);
+      } catch (_) {}
+    }
+
     const r = await execCliCapture(["status"]);
     try {
       const st = JSON.parse(r.stdout);
-      const url = (st.wifiIP && st.wifiIP !== "127.0.0.1")
-        ? `http://${st.wifiIP}:${st.httpPort || 8900}`
-        : "http://127.0.0.1:18900";
-      vscode.env.openExternal(vscode.Uri.parse(url));
+      const tok = String(st.apiToken || savedToken || "").trim();
+      const httpPort = Number(st.httpPort || 8900);
+
+      // 优先实测局域网 Wi-Fi 地址是否对本机浏览器可达
+      if (st.wifiIP && st.wifiIP !== "127.0.0.1") {
+        const wifiOk = await probeHttpStatus(st.wifiIP, httpPort, tok, 1200);
+        if (wifiOk) {
+          const qs = tok ? `/?token=${encodeURIComponent(tok)}` : "";
+          vscode.env.openExternal(vscode.Uri.parse(`http://${st.wifiIP}:${httpPort}${qs}`));
+          return;
+        }
+      }
+
+      // 若局域网跨网段或纯 USB 模式：确保本地持久 usbmux forward 已监听
+      let usbOk = await probeHttpStatus("127.0.0.1", usbLocalPort, tok, 600);
+      if (!usbOk) {
+        const { py } = getPythonAndCli(root);
+        if (usbStudioForwardProc) {
+          killProcessTree(usbStudioForwardProc);
+          usbStudioForwardProc = null;
+        }
+        usbStudioForwardProc = cp.spawn(
+          py,
+          ["-m", "pymobiledevice3", "usbmux", "forward", String(usbLocalPort), String(httpPort)],
+          { cwd: root, stdio: "ignore" }
+        );
+        usbStudioForwardProc.on("exit", () => { usbStudioForwardProc = null; });
+        for (let i = 0; i < 10; i++) {
+          await new Promise((res) => setTimeout(res, 250));
+          usbOk = await probeHttpStatus("127.0.0.1", usbLocalPort, tok, 500);
+          if (usbOk) break;
+        }
+      }
+      vscode.env.openExternal(vscode.Uri.parse(`http://127.0.0.1:${usbLocalPort}`));
     } catch (_) {
-      vscode.window.showWarningMessage("尚未连通手机，请先绑定手机 Wi-Fi IP 或插上 USB 数据线！");
+      vscode.window.showWarningMessage("尚未连通手机，请先插上 USB 数据线或绑定手机 Wi-Fi 免密地址！");
     }
   });
 
@@ -682,8 +782,8 @@ function activate(context) {
       refreshAllUI(context);
     } else if (pick.id === "wifi") {
       const ip = await vscode.window.showInputBox({
-        prompt: "请输入手机端『云控与日志』页显示的局域网 Wi-Fi IP（如 192.168.1.105）",
-        placeHolder: "192.168.1.105"
+        prompt: "请输入手机端『云控与日志』页显示的 Wi-Fi IP 或点击『复制免密地址』粘贴完整链接",
+        placeHolder: "http://192.168.1.105:8900/?token=ia_xxxx 或 192.168.1.105"
       });
       if (ip) {
         const r = await execCliCapture(["connect", ip.trim()]);
@@ -734,8 +834,17 @@ function activate(context) {
 }
 
 function deactivate() {
+  if (refreshDebounceTimer) {
+    clearTimeout(refreshDebounceTimer);
+    refreshDebounceTimer = null;
+  }
   if (runningProcess) {
-    try { runningProcess.kill(); } catch (_) {}
+    killProcessTree(runningProcess);
+    runningProcess = null;
+  }
+  if (usbStudioForwardProc) {
+    killProcessTree(usbStudioForwardProc);
+    usbStudioForwardProc = null;
   }
 }
 

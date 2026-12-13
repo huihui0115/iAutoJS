@@ -11,6 +11,14 @@ enum PreludeJS {
 (function (global) {
   "use strict";
 
+  // 立即将内存模块读取钩子捕获入私有闭包并从全局对象抹除，防止业务脚本或动态参数越权读取加密包源码
+  const __privateReadModuleScript = (typeof global.__readModuleScript === "function") ? global.__readModuleScript : null;
+  try {
+    delete global.__readModuleScript;
+  } catch (_) {
+    global.__readModuleScript = undefined;
+  }
+
   // =========================================================================
   // 1. Overseas & TikTok Ecosystem App Registry + Device Extensions
   // =========================================================================
@@ -989,12 +997,16 @@ enum PreludeJS {
   function getVpnInfo() {
     if (typeof __detectVPN === "function") {
       const info = __detectVPN() || {};
+      const list = Array.isArray(info.interfaces)
+        ? info.interfaces
+        : (Array.isArray(info.ipv4Tunnels) ? info.ipv4Tunnels : []);
       return {
         active: Boolean(info.active),
-        interfaces: Array.isArray(info.interfaces) ? info.interfaces : []
+        interfaces: list,
+        loopbackActive: Boolean(info.loopbackActive)
       };
     }
-    return { active: false, interfaces: [] };
+    return { active: false, interfaces: [], loopbackActive: false };
   }
 
   function isVpnActive() {
@@ -1311,6 +1323,9 @@ enum PreludeJS {
       return __fsNative.append(String(p), String(line ?? "") + "\n");
     },
     popLine: function (p) {
+      if (typeof __fsNative.popLine === "function") {
+        return __fsNative.popLine(String(p));
+      }
       const lines = fs.readLines(p);
       if (lines.length === 0) return null;
       const first = lines.shift();
@@ -1322,6 +1337,9 @@ enum PreludeJS {
       return fs.readLines(p).indexOf(target) !== -1;
     },
     addUnique: function (p, item) {
+      if (typeof __fsNative.addUnique === "function") {
+        return __fsNative.addUnique(String(p), String(item ?? ""));
+      }
       const target = String(item).trim();
       if (!target || fs.hasItem(p, target)) return false;
       return fs.appendLine(p, target);
@@ -1369,8 +1387,8 @@ enum PreludeJS {
   }
 
   function loadRawModuleSource(normKey) {
-    if (typeof __readModuleScript === "function") {
-      const hit = __readModuleScript(normKey);
+    if (__privateReadModuleScript) {
+      const hit = __privateReadModuleScript(normKey);
       if (hit) return hit;
     }
     return __fsNative.readScript(normKey);

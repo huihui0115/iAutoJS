@@ -8,6 +8,7 @@ import Darwin
 import Foundation
 import IAutoDeviceFFI
 import Network
+import NetworkExtension
 import UIKit
 import UserNotifications
 
@@ -727,6 +728,19 @@ final class SelfPairingController: ObservableObject {
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
 
         DispatchQueue.global(qos: .userInitiated).async {
+            var builtinTunnelManager: NETunnelProviderManager?
+            if BuiltinLoopbackTunnel.shared.hasEmbeddedExtensionBundle {
+                let (tOk, mgr, _) = BuiltinLoopbackTunnel.shared.ensureConnectedSync(timeoutSeconds: silentAuto ? 8.0 : 18.0)
+                if tOk {
+                    builtinTunnelManager = mgr
+                }
+            }
+            defer {
+                if let mgr = builtinTunnelManager, BuiltinLoopbackTunnel.shared.autoDisconnectAfterActivate {
+                    BuiltinLoopbackTunnel.shared.disconnect(mgr)
+                }
+            }
+
             var finalRc: Int32 = 1
             var finalUuid = ""
             var finalErr = ""

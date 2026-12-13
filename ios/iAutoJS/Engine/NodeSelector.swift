@@ -145,10 +145,12 @@ final class NodeSnapshotCache {
     private var defaultIncludeSpringBoard: Bool = true
 
     private var cachedNodes: [UINode] = []
+    private var cachedVisibleNodes: [UINode] = []
     private var cachedTimestamp: TimeInterval = 0
     private var cachedDepth: Int = 0
     private var cachedIncludeSB: Bool = false
-    private var lockDepth: Int = 0
+    /// 按线程标识独立追踪 withSnapshot 锁帧深度，防止主脚本与 threads.start 子线程互相提前解锁
+    private var threadLockDepths: [ObjectIdentifier: Int] = [:]
 
     /// 极短微缓存窗口：消除同一 JS 判断语句连续多次 exists/findOne 造成的重复 AX IPC
     private let microCacheTTL: TimeInterval = 0.090
@@ -166,6 +168,7 @@ final class NodeSnapshotCache {
         if let c = maxChildren, c >= 5 { defaultMaxChildren = min(500, c) }
         if let sb = includeSpringBoard { defaultIncludeSpringBoard = sb }
         cachedNodes.removeAll()
+        cachedVisibleNodes.removeAll()
         cachedTimestamp = 0
         lock.unlock()
     }
@@ -176,21 +179,28 @@ final class NodeSnapshotCache {
         return (defaultMaxDepth, defaultMaxNodes, defaultMaxChildren, defaultIncludeSpringBoard)
     }
 
-    /// 进入 withSnapshot 锁帧区间：锁定当前节点树与屏幕帧，区间内零重复跨进程抓树
+    /// 进入 withSnapshot 锁帧区间：按当前线程独立计数锁定节点树
     func lockSnapshot() {
+        let tid = ObjectIdentifier(Thread.current)
         lock.lock()
-        lockDepth += 1
+        threadLockDepths[tid, default: 0] += 1
         lock.unlock()
     }
 
     /// 退出 withSnapshot 锁帧区间
     func unlockSnapshot() {
+        let tid = ObjectIdentifier(Thread.current)
         lock.lock()
-        if lockDepth > 0 {
-            lockDepth -= 1
+        if let cur = threadLockDepths[tid] {
+            if cur <= 1 {
+                threadLockDepths.removeValue(forKey: tid)
+            } else {
+                threadLockDepths[tid] = cur - 1
+            }
         }
-        if lockDepth == 0 {
+        if threadLockDepths.isEmpty {
             cachedNodes.removeAll()
+            cachedVisibleNodes.removeAll()
             cachedTimestamp = 0
         }
         lock.unlock()
@@ -198,8 +208,9 @@ final class NodeSnapshotCache {
 
     func resetAllLocks() {
         lock.lock()
-        lockDepth = 0
+        threadLockDepths.removeAll()
         cachedNodes.removeAll()
+        cachedVisibleNodes.removeAll()
         cachedTimestamp = 0
         lock.unlock()
     }
@@ -207,34 +218,39 @@ final class NodeSnapshotCache {
     /// 任何点击、滑动、输入、按键、切 App 动作触发时立即失效缓存，杜绝脏读旧界面
     func invalidate(forceEvenIfLocked: Bool = false) {
         lock.lock()
-        if forceEvenIfLocked || lockDepth == 0 {
+        if forceEvenIfLocked || threadLockDepths.isEmpty {
             cachedNodes.removeAll()
+            cachedVisibleNodes.removeAll()
             cachedTimestamp = 0
         }
         lock.unlock()
     }
 
-    func readCachedIfValid(requiredDepth: Int, includeSpringBoard: Bool) -> [UINode]? {
+    func readCachedIfValid(requiredDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool = false) -> [UINode]? {
+        let tid = ObjectIdentifier(Thread.current)
         lock.lock()
         defer { lock.unlock() }
         guard !cachedNodes.isEmpty else { return nil }
         guard cachedDepth >= requiredDepth else { return nil }
         if includeSpringBoard && !cachedIncludeSB { return nil }
 
-        if lockDepth > 0 {
-            return cachedNodes
+        let currentThreadLocked = (threadLockDepths[tid] ?? 0) > 0
+        if currentThreadLocked {
+            return visibleOnly ? cachedVisibleNodes : cachedNodes
         }
         let age = ProcessInfo.processInfo.systemUptime - cachedTimestamp
         if age >= 0 && age <= microCacheTTL {
-            return cachedNodes
+            return visibleOnly ? cachedVisibleNodes : cachedNodes
         }
         return nil
     }
 
     func storeSnapshot(_ nodes: [UINode], depth: Int, includeSpringBoard: Bool) {
         guard !nodes.isEmpty else { return }
+        let vis = nodes.filter { $0.visible }
         lock.lock()
         cachedNodes = nodes
+        cachedVisibleNodes = vis
         cachedDepth = depth
         cachedIncludeSB = includeSpringBoard
         cachedTimestamp = ProcessInfo.processInfo.systemUptime
@@ -416,51 +432,54 @@ final class SelfRunnerDriver: AutomationDriver {
     func snapshotNodes(maxDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool) -> [UINode] {
         if let hit = NodeSnapshotCache.shared.readCachedIfValid(
             requiredDepth: maxDepth,
-            includeSpringBoard: includeSpringBoard
+            includeSpringBoard: includeSpringBoard,
+            visibleOnly: visibleOnly
         ) {
             return hit
         }
 
-        let opts = NodeSnapshotCache.shared.currentTreeOptions()
-        let res = SelfRunnerBridge.dumpForegroundNodes(
-            maxDepth: maxDepth,
-            maxNodes: opts.maxNodes,
-            maxChildren: opts.maxChildren,
-            includeSpringBoard: includeSpringBoard
-        )
-        guard let rawList = res["nodes"] as? [[String: Any]] else {
-            return []
-        }
-        var out: [UINode] = []
-        out.reserveCapacity(rawList.count)
-        for item in rawList {
-            let visible = (item["visible"] as? Bool) ?? true
-            let rect = NodeRect(
-                x: (item["x"] as? Double) ?? 0,
-                y: (item["y"] as? Double) ?? 0,
-                width: (item["width"] as? Double) ?? 0,
-                height: (item["height"] as? Double) ?? 0
+        return autoreleasepool {
+            let opts = NodeSnapshotCache.shared.currentTreeOptions()
+            let res = SelfRunnerBridge.dumpForegroundNodes(
+                maxDepth: maxDepth,
+                maxNodes: opts.maxNodes,
+                maxChildren: opts.maxChildren,
+                includeSpringBoard: includeSpringBoard
             )
-            let childUids = (item["childUids"] as? [String]) ?? []
-            out.append(UINode(
-                uid: (item["uid"] as? String) ?? "",
-                parentUid: (item["parentUid"] as? String) ?? "",
-                childUids: childUids,
-                type: (item["type"] as? String) ?? "Other",
-                identifier: (item["identifier"] as? String) ?? "",
-                label: (item["label"] as? String) ?? "",
-                title: (item["title"] as? String) ?? "",
-                value: (item["value"] as? String) ?? "",
-                bounds: rect,
-                depth: (item["depth"] as? Int) ?? 0,
-                visible: visible,
-                enabled: (item["enabled"] as? Bool) ?? true,
-                selected: (item["selected"] as? Bool) ?? false,
-                process: (item["process"] as? String) ?? ""
-            ))
+            guard let rawList = res["nodes"] as? [[String: Any]] else {
+                return []
+            }
+            var out: [UINode] = []
+            out.reserveCapacity(rawList.count)
+            for item in rawList {
+                let visible = (item["visible"] as? Bool) ?? true
+                let rect = NodeRect(
+                    x: (item["x"] as? Double) ?? 0,
+                    y: (item["y"] as? Double) ?? 0,
+                    width: (item["width"] as? Double) ?? 0,
+                    height: (item["height"] as? Double) ?? 0
+                )
+                let childUids = (item["childUids"] as? [String]) ?? []
+                out.append(UINode(
+                    uid: (item["uid"] as? String) ?? "",
+                    parentUid: (item["parentUid"] as? String) ?? "",
+                    childUids: childUids,
+                    type: (item["type"] as? String) ?? "Other",
+                    identifier: (item["identifier"] as? String) ?? "",
+                    label: (item["label"] as? String) ?? "",
+                    title: (item["title"] as? String) ?? "",
+                    value: (item["value"] as? String) ?? "",
+                    bounds: rect,
+                    depth: (item["depth"] as? Int) ?? 0,
+                    visible: visible,
+                    enabled: (item["enabled"] as? Bool) ?? true,
+                    selected: (item["selected"] as? Bool) ?? false,
+                    process: (item["process"] as? String) ?? ""
+                ))
+            }
+            NodeSnapshotCache.shared.storeSnapshot(out, depth: maxDepth, includeSpringBoard: includeSpringBoard)
+            return visibleOnly ? out.filter { $0.visible } : out
         }
-        NodeSnapshotCache.shared.storeSnapshot(out, depth: maxDepth, includeSpringBoard: includeSpringBoard)
-        return out
     }
 
     func tap(x: Double, y: Double, durationMs: Int) -> Bool {

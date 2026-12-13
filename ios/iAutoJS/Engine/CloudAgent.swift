@@ -18,16 +18,36 @@ final class CloudAgent: NSObject, ObservableObject {
     }
 
     @Published var serverURL: String {
-        didSet { UserDefaults.standard.set(serverURL, forKey: Self.kServerURLKey) }
+        didSet {
+            lock.lock()
+            _serverURLSnapshot = serverURL
+            lock.unlock()
+            UserDefaults.standard.set(serverURL, forKey: Self.kServerURLKey)
+        }
     }
     @Published var token: String {
-        didSet { UserDefaults.standard.set(token, forKey: Self.kTokenKey) }
+        didSet {
+            lock.lock()
+            _tokenSnapshot = token
+            lock.unlock()
+            UserDefaults.standard.set(token, forKey: Self.kTokenKey)
+        }
     }
     @Published var deviceAlias: String {
-        didSet { UserDefaults.standard.set(deviceAlias, forKey: Self.kAliasKey) }
+        didSet {
+            lock.lock()
+            _aliasSnapshot = deviceAlias
+            lock.unlock()
+            UserDefaults.standard.set(deviceAlias, forKey: Self.kAliasKey)
+        }
     }
     @Published var groupTags: String {
-        didSet { UserDefaults.standard.set(groupTags, forKey: Self.kTagsKey) }
+        didSet {
+            lock.lock()
+            _tagsSnapshot = groupTags
+            lock.unlock()
+            UserDefaults.standard.set(groupTags, forKey: Self.kTagsKey)
+        }
     }
     @Published var autoConnect: Bool {
         didSet { UserDefaults.standard.set(autoConnect, forKey: Self.kAutoConnectKey) }
@@ -43,11 +63,22 @@ final class CloudAgent: NSObject, ObservableObject {
     private let lock = NSLock()
     private let workQueue = DispatchQueue(label: "com.iautojs.cloudagent", qos: .utility)
 
+    private var _serverURLSnapshot: String = ""
+    private var _tokenSnapshot: String = ""
+    private var _aliasSnapshot: String = ""
+    private var _tagsSnapshot: String = "TikTok"
+    private var _activeTaskIdSnapshot: String = ""
+    private var _waitingHumanSnapshot: Bool = false
+    private var _humanReasonSnapshot: String = ""
+
     private var urlSession: URLSession?
     private var wsTask: URLSessionWebSocketTask?
     private var shouldStayConnected: Bool = false
     private var reconnectAttempt: Int = 0
     private var reconnectWorkItem: DispatchWorkItem?
+    private var lastPongUptime: TimeInterval = 0
+    private var isScreenFrameInFlight: Bool = false
+    private var isLogBatchInFlight: Bool = false
 
     private var heartbeatTimer: DispatchSourceTimer?
     private var logPushTimer: DispatchSourceTimer?
@@ -72,12 +103,20 @@ final class CloudAgent: NSObject, ObservableObject {
     private static let kKeychainAccount = "com.iautojs.device.unique_id"
 
     override init() {
+        let loadedServer = UserDefaults.standard.string(forKey: Self.kServerURLKey) ?? ""
+        let loadedToken = UserDefaults.standard.string(forKey: Self.kTokenKey) ?? ""
+        let loadedAlias = UserDefaults.standard.string(forKey: Self.kAliasKey) ?? ""
+        let loadedTags = UserDefaults.standard.string(forKey: Self.kTagsKey) ?? "TikTok"
         self.deviceId = Self.loadOrCreateKeychainDeviceID()
-        self.serverURL = UserDefaults.standard.string(forKey: Self.kServerURLKey) ?? ""
-        self.token = UserDefaults.standard.string(forKey: Self.kTokenKey) ?? ""
-        self.deviceAlias = UserDefaults.standard.string(forKey: Self.kAliasKey) ?? ""
-        self.groupTags = UserDefaults.standard.string(forKey: Self.kTagsKey) ?? "TikTok"
+        self.serverURL = loadedServer
+        self.token = loadedToken
+        self.deviceAlias = loadedAlias
+        self.groupTags = loadedTags
         self.autoConnect = UserDefaults.standard.bool(forKey: Self.kAutoConnectKey)
+        self._serverURLSnapshot = loadedServer
+        self._tokenSnapshot = loadedToken
+        self._aliasSnapshot = loadedAlias
+        self._tagsSnapshot = loadedTags
         super.init()
     }
 
@@ -130,8 +169,10 @@ final class CloudAgent: NSObject, ObservableObject {
     // MARK: - 连接生命周期管理
 
     func connect() {
-        let trimmedURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmedURL),
+        lock.lock()
+        let rawURL = _serverURLSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.unlock()
+        guard let url = URL(string: rawURL),
               let scheme = url.scheme?.lowercased(),
               scheme == "ws" || scheme == "wss" else {
             LogStore.shared.warn("云控地址格式无效，请填写 ws:// 或 wss:// 开头的服务器地址")
@@ -148,19 +189,24 @@ final class CloudAgent: NSObject, ObservableObject {
     }
 
     func disconnect() {
+        stopPeriodicTimers()
+        stopScreenStream()
+
         lock.lock()
         shouldStayConnected = false
         reconnectAttempt = 0
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        let oldTask = wsTask
+        let oldSession = urlSession
+        wsTask = nil
+        urlSession = nil
+        isScreenFrameInFlight = false
+        isLogBatchInFlight = false
         lock.unlock()
 
-        stopPeriodicTimers()
-        stopScreenStream()
-        wsTask?.cancel(with: .goingAway, reason: nil)
-        wsTask = nil
-        urlSession?.invalidateAndCancel()
-        urlSession = nil
+        oldTask?.cancel(with: .goingAway, reason: nil)
+        oldSession?.invalidateAndCancel()
 
         DispatchQueue.main.async {
             self.state = .disconnected
@@ -169,40 +215,66 @@ final class CloudAgent: NSObject, ObservableObject {
     }
 
     private func openSocket(url: URL) {
-        wsTask?.cancel()
-        urlSession?.invalidateAndCancel()
-
-        DispatchQueue.main.async {
-            self.state = self.reconnectAttempt > 0 ? .reconnecting(self.reconnectAttempt) : .connecting
-        }
-
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 20
         let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+
+        lock.lock()
+        let curTok = _tokenSnapshot
+        let curAttempt = reconnectAttempt
+        let oldTask = wsTask
+        let oldSession = urlSession
         var req = URLRequest(url: url)
         req.setValue(deviceId, forHTTPHeaderField: "X-Device-Id")
-        if !token.isEmpty {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if !curTok.isEmpty {
+            req.setValue("Bearer \(curTok)", forHTTPHeaderField: "Authorization")
         }
-
         let task = session.webSocketTask(with: req)
         self.urlSession = session
         self.wsTask = task
+        self.lastPongUptime = ProcessInfo.processInfo.systemUptime
+        self.isScreenFrameInFlight = false
+        self.isLogBatchInFlight = false
+        lock.unlock()
+
+        oldTask?.cancel()
+        oldSession?.invalidateAndCancel()
+
+        DispatchQueue.main.async {
+            self.state = curAttempt > 0 ? .reconnecting(curAttempt) : .connecting
+        }
+
         task.resume()
         receiveNextMessage(from: task)
     }
 
-    private func scheduleReconnectIfNeeded() {
-        stopPeriodicTimers()
-        stopScreenStream()
-
+    /// 原子解绑失败的 task 并确保单次断线只触发 1 次重连退避（消除 receive/didClose/didComplete 三重回调风暴与 URLSession 泄漏）
+    private func scheduleReconnectIfNeeded(failedTask: URLSessionWebSocketTask?) {
         lock.lock()
+        if let failed = failedTask {
+            guard self.wsTask === failed else {
+                lock.unlock()
+                return
+            }
+        }
+        let oldTask = self.wsTask
+        let oldSession = self.urlSession
+        self.wsTask = nil
+        self.urlSession = nil
+        self.isScreenFrameInFlight = false
+        self.isLogBatchInFlight = false
+
         guard shouldStayConnected else {
             lock.unlock()
+            oldTask?.cancel()
+            oldSession?.invalidateAndCancel()
+            stopPeriodicTimers()
+            stopScreenStream()
             DispatchQueue.main.async { self.state = .disconnected }
             return
         }
+
         reconnectAttempt += 1
         let attempt = reconnectAttempt
         let baseDelay = min(30.0, pow(2.0, Double(min(attempt, 5))))
@@ -212,13 +284,25 @@ final class CloudAgent: NSObject, ObservableObject {
         reconnectWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            let raw = self.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let url = URL(string: raw) {
+            self.lock.lock()
+            let stillWanted = self.shouldStayConnected
+            let raw = self._serverURLSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.lock.unlock()
+            guard stillWanted else { return }
+            if let url = URL(string: raw), let sc = url.scheme?.lowercased(), sc == "ws" || sc == "wss" {
                 self.openSocket(url: url)
+            } else {
+                LogStore.shared.warn("云控重连终止：服务器地址无效 (\(raw))")
+                self.disconnect()
             }
         }
         reconnectWorkItem = item
         lock.unlock()
+
+        oldTask?.cancel()
+        oldSession?.invalidateAndCancel()
+        stopPeriodicTimers()
+        stopScreenStream()
 
         DispatchQueue.main.async {
             self.state = .reconnecting(attempt)
@@ -228,11 +312,20 @@ final class CloudAgent: NSObject, ObservableObject {
 
     // MARK: - WebSocket 消息收发与标准协议信封 (v1)
 
+    private func currentSocketTask() -> URLSessionWebSocketTask? {
+        lock.lock()
+        defer { lock.unlock() }
+        return wsTask
+    }
+
     private func receiveNextMessage(from task: URLSessionWebSocketTask) {
         task.receive { [weak self] result in
-            guard let self = self, self.wsTask === task else { return }
+            guard let self = self, self.currentSocketTask() === task else { return }
             switch result {
             case .success(let msg):
+                self.lock.lock()
+                self.lastPongUptime = ProcessInfo.processInfo.systemUptime
+                self.lock.unlock()
                 switch msg {
                 case .string(let text):
                     self.handleIncomingJSONText(text)
@@ -245,13 +338,21 @@ final class CloudAgent: NSObject, ObservableObject {
                 }
                 self.receiveNextMessage(from: task)
             case .failure:
-                self.scheduleReconnectIfNeeded()
+                self.scheduleReconnectIfNeeded(failedTask: task)
             }
         }
     }
 
-    func sendEnvelope(type: String, id: String = UUID().uuidString, payload: [String: Any]) {
-        guard let task = wsTask else { return }
+    func sendEnvelope(
+        type: String,
+        id: String = UUID().uuidString,
+        payload: [String: Any],
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        guard let task = currentSocketTask() else {
+            completion?(false)
+            return
+        }
         let env: [String: Any] = [
             "v": 1,
             "id": id,
@@ -263,21 +364,33 @@ final class CloudAgent: NSObject, ObservableObject {
         guard JSONSerialization.isValidJSONObject(env),
               let data = try? JSONSerialization.data(withJSONObject: env, options: []),
               let text = String(data: data, encoding: .utf8) else {
+            completion?(false)
             return
         }
-        task.send(.string(text)) { _ in }
+        task.send(.string(text)) { [weak self] err in
+            if err != nil {
+                completion?(false)
+                self?.scheduleReconnectIfNeeded(failedTask: task)
+            } else {
+                completion?(true)
+            }
+        }
     }
 
     private func sendRegistrationAndStartTimers() {
         let metrics = DeviceMetricsCache.shared.snapshot
         let health = MemoryAndDeviceMonitor.shared.healthDictionary()
-        let tags = groupTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        lock.lock()
+        let rawTags = _tagsSnapshot
+        let aliasSnap = _aliasSnapshot
+        lock.unlock()
+        let tags = rawTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
 
         let payload: [String: Any] = [
             "deviceId": deviceId,
-            "alias": deviceAlias.isEmpty ? metrics.deviceName : deviceAlias,
+            "alias": aliasSnap.isEmpty ? metrics.deviceName : aliasSnap,
             "tags": tags,
-            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0",
+            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0",
             "model": metrics.model,
             "machine": metrics.hardwareMachine,
             "systemVersion": metrics.systemVersion,
@@ -296,19 +409,40 @@ final class CloudAgent: NSObject, ObservableObject {
     private func startPeriodicTimers() {
         stopPeriodicTimers()
 
-        // 1. 15s 心跳遥测 + WebSocket Ping
+        // 1. 15s 心跳遥测 + WebSocket Ping 真存活检测（超 38s 无 Pong 或 Ping 报错立即主动断线重连，彻底消灭切网半开假死！）
         let hb = DispatchSource.makeTimerSource(queue: workQueue)
         hb.schedule(deadline: .now() + 15.0, repeating: 15.0)
         hb.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            self.wsTask?.sendPing { _ in }
+            guard let self = self, let task = self.currentSocketTask() else { return }
+            let nowUp = ProcessInfo.processInfo.systemUptime
+            self.lock.lock()
+            let pongAge = nowUp - self.lastPongUptime
+            let waitingSnap = self._waitingHumanSnapshot
+            self.lock.unlock()
+
+            if pongAge > 38.0 {
+                LogStore.shared.warn("云控连接心跳超时 (\(Int(pongAge))s 无响应)，正在主动重连...")
+                self.scheduleReconnectIfNeeded(failedTask: task)
+                return
+            }
+
+            task.sendPing { [weak self] err in
+                guard let self = self else { return }
+                if err != nil {
+                    self.scheduleReconnectIfNeeded(failedTask: task)
+                } else {
+                    self.lock.lock()
+                    self.lastPongUptime = ProcessInfo.processInfo.systemUptime
+                    self.lock.unlock()
+                }
+            }
+
             let health = MemoryAndDeviceMonitor.shared.healthDictionary()
             self.sendEnvelope(type: "agent.heartbeat", payload: [
                 "jsRunning": self.appController?.jsRuntime.isRunning ?? false,
                 "activeScript": self.appController?.jsRuntime.activeScriptName ?? "",
                 "taskId": self.currentTaskIdSnapshot(),
-                "waitingHuman": self.isWaitingForHuman,
-                "statusBanner": self.appController?.keepAliveManager.statusBanner ?? "",
+                "waitingHuman": waitingSnap,
                 "driverActive": self.appController?.jsRuntime.driver.isActive ?? false,
                 "foregroundApp": SelfRunnerBridge.foregroundApplicationSummary(),
                 "health": health
@@ -317,22 +451,46 @@ final class CloudAgent: NSObject, ObservableObject {
         hb.resume()
         heartbeatTimer = hb
 
-        // 2. 2.5s 增量批量日志推流（无新日志时 0 流量）
+        // 2. 2.5s 增量批量日志推流（发送成功确认后才推进游标，网络闪断期间零丢日志）
         lastPushedLogSeq = LogStore.shared.snapshot(limit: 1).last?.seq ?? 0
         let lp = DispatchSource.makeTimerSource(queue: workQueue)
         lp.schedule(deadline: .now() + 2.5, repeating: 2.5)
         lp.setEventHandler { [weak self] in
             guard let self = self else { return }
-            let (batch, latest) = LogStore.shared.entriesAfter(seq: self.lastPushedLogSeq, limit: 60)
+            self.lock.lock()
+            if self.isLogBatchInFlight {
+                self.lock.unlock()
+                return
+            }
+            let baseSeq = self.lastPushedLogSeq
+            self.lock.unlock()
+
+            let (batch, latest) = LogStore.shared.entriesAfter(seq: baseSeq, limit: 60)
             guard !batch.isEmpty else { return }
-            self.lastPushedLogSeq = latest
+
+            self.lock.lock()
+            self.isLogBatchInFlight = true
+            self.lock.unlock()
+
             let serialized = batch.map {
                 ["seq": $0.seq, "ts": $0.timestamp, "level": $0.level, "msg": $0.message] as [String: Any]
             }
-            self.sendEnvelope(type: "log.batch", payload: [
-                "taskId": self.currentTaskIdSnapshot(),
-                "items": serialized
-            ])
+            self.sendEnvelope(
+                type: "log.batch",
+                payload: [
+                    "taskId": self.currentTaskIdSnapshot(),
+                    "items": serialized
+                ],
+                completion: { [weak self] ok in
+                    guard let self = self else { return }
+                    self.lock.lock()
+                    if ok && latest > self.lastPushedLogSeq {
+                        self.lastPushedLogSeq = latest
+                    }
+                    self.isLogBatchInFlight = false
+                    self.lock.unlock()
+                }
+            )
         }
         lp.resume()
         logPushTimer = lp
@@ -438,6 +596,7 @@ final class CloudAgent: NSObject, ObservableObject {
         let cfgOverride = (payload["config"] as? [String: Any]) ?? [:]
         lock.lock()
         currentTaskConfigOverride = cfgOverride
+        _activeTaskIdSnapshot = taskId
         lock.unlock()
         DispatchQueue.main.async { self.activeCloudTaskId = taskId }
 
@@ -456,6 +615,7 @@ final class CloudAgent: NSObject, ObservableObject {
                     let costMs = Int(Date().timeIntervalSince(startedAt) * 1000)
                     self.lock.lock()
                     self.currentTaskConfigOverride = [:]
+                    if self._activeTaskIdSnapshot == taskId { self._activeTaskIdSnapshot = "" }
                     self.lock.unlock()
                     DispatchQueue.main.async {
                         if self.activeCloudTaskId == taskId { self.activeCloudTaskId = "" }
@@ -477,7 +637,10 @@ final class CloudAgent: NSObject, ObservableObject {
             }
 
             if forceUpdate || !hasLocal {
-                let fallbackServer = serverOverride ?? self.serverURL
+                lock.lock()
+                let curSrv = self._serverURLSnapshot
+                lock.unlock()
+                let fallbackServer = serverOverride ?? curSrv
                 ctrl.packageStore.downloadAndInstallPackage(byCode: pkgCode, serverBaseOverride: fallbackServer) { ok, dlMsg in
                     if ok {
                         launchPkg()
@@ -499,7 +662,7 @@ final class CloudAgent: NSObject, ObservableObject {
         // 4. 解析要执行的单文件脚本源码（支持内联 code 或指定本机已保存的 scriptName）
         var resolvedCode = (payload["code"] as? String) ?? ""
         if resolvedCode.isEmpty, let scriptName = payload["scriptName"] as? String {
-            resolvedCode = ctrl.scriptStore.scripts.first(where: { $0.name == scriptName || $0.id == scriptName })?.code ?? ""
+            resolvedCode = ctrl.scriptStore.allScriptsSnapshot().first(where: { $0.name == scriptName || $0.id == scriptName })?.code ?? ""
         }
         guard !resolvedCode.isEmpty else {
             sendEnvelope(type: "task.ack", id: msgId, payload: ["ok": false, "taskId": taskId, "error": "未提供可执行脚本源码"])
@@ -516,6 +679,7 @@ final class CloudAgent: NSObject, ObservableObject {
             let costMs = Int(Date().timeIntervalSince(startedAt) * 1000)
             self.lock.lock()
             self.currentTaskConfigOverride = [:]
+            if self._activeTaskIdSnapshot == taskId { self._activeTaskIdSnapshot = "" }
             self.lock.unlock()
             DispatchQueue.main.async {
                 if self.activeCloudTaskId == taskId {
@@ -599,18 +763,33 @@ final class CloudAgent: NSObject, ObservableObject {
             guard let self = self else { return }
             self.lock.lock()
             let expired = ProcessInfo.processInfo.systemUptime > self.screenStreamExpireTime
-            let fmt = self.screenStreamFormat
-            let curMode = self.screenStreamMode
-            self.lock.unlock()
-
             if expired {
+                self.lock.unlock()
                 self.stopScreenStream()
                 return
             }
+            // 背压跳帧锁：若上一帧还在网络层发送队列中未发完，立即跳过本帧，彻底防止弱网 4G/跨国链路积压数百帧撑爆 2GB RAM！
+            if self.isScreenFrameInFlight {
+                self.lock.unlock()
+                return
+            }
+            let fmt = self.screenStreamFormat
+            let curMode = self.screenStreamMode
+            let task = self.wsTask
+            self.isScreenFrameInFlight = true
+            self.lock.unlock()
+
+            let releaseFlight = { [weak self] in
+                guard let self = self else { return }
+                self.lock.lock()
+                self.isScreenFrameInFlight = false
+                self.lock.unlock()
+            }
 
             autoreleasepool {
-                guard let task = self.wsTask,
+                guard let task = task,
                       let jpeg = try? SelfRunnerBridge.captureScreenshotJPEG(quality: quality) else {
+                    releaseFlight()
                     return
                 }
                 let mapper = CoordinateMapper.current()
@@ -618,12 +797,16 @@ final class CloudAgent: NSObject, ObservableObject {
                 let h16 = UInt16(clamping: Int(mapper.screenHeightPt.rounded()))
 
                 if fmt == "json" {
-                    self.sendEnvelope(type: "screen.frame", payload: [
-                        "mode": curMode,
-                        "widthPt": Int(w16),
-                        "heightPt": Int(h16),
-                        "jpegBase64": jpeg.base64EncodedString()
-                    ])
+                    self.sendEnvelope(
+                        type: "screen.frame",
+                        payload: [
+                            "mode": curMode,
+                            "widthPt": Int(w16),
+                            "heightPt": Int(h16),
+                            "jpegBase64": jpeg.base64EncodedString()
+                        ],
+                        completion: { _ in releaseFlight() }
+                    )
                 } else {
                     // 16 字节紧凑二进制帧头: "IAJS" (4B) + frameType=1 (1B) + mode(1=wall,2=ctrl) + widthPt BE (2B) + heightPt BE (2B) + 6B reserved
                     var packet = Data(capacity: 16 + jpeg.count)
@@ -636,7 +819,12 @@ final class CloudAgent: NSObject, ObservableObject {
                     packet.append(UInt8(h16 & 0xFF))
                     packet.append(contentsOf: [0, 0, 0, 0, 0, 0])
                     packet.append(jpeg)
-                    task.send(.data(packet)) { _ in }
+                    task.send(.data(packet)) { [weak self] err in
+                        releaseFlight()
+                        if err != nil {
+                            self?.scheduleReconnectIfNeeded(failedTask: task)
+                        }
+                    }
                 }
             }
         }
@@ -658,12 +846,14 @@ final class CloudAgent: NSObject, ObservableObject {
     }
 
     private func currentTaskIdSnapshot() -> String {
-        activeCloudTaskId
+        lock.lock()
+        defer { lock.unlock() }
+        return _activeTaskIdSnapshot
     }
 
     func reportCustomEvent(eventName: String, data: [String: Any]) {
         sendEnvelope(type: "agent.event", payload: [
-            "taskId": activeCloudTaskId,
+            "taskId": currentTaskIdSnapshot(),
             "event": eventName,
             "data": data
         ])
@@ -673,9 +863,15 @@ final class CloudAgent: NSObject, ObservableObject {
     func waitForHumanIntervention(reason: String, timeoutMs: Int, runtime: JSRuntime) -> Bool {
         let sem = DispatchSemaphore(value: 0)
         lock.lock()
-        humanResumeSemaphore = sem
+        // 若前一个子线程仍在等待，先唤醒取消旧等待再绑定新信号量
+        let prevSem = humanResumeSemaphore
         humanResumeResult = false
+        humanResumeSemaphore = sem
+        _waitingHumanSnapshot = true
+        _humanReasonSnapshot = reason
+        let curTask = _activeTaskIdSnapshot
         lock.unlock()
+        prevSem?.signal()
 
         DispatchQueue.main.async {
             self.isWaitingForHuman = true
@@ -686,7 +882,7 @@ final class CloudAgent: NSObject, ObservableObject {
 
         let shotB64 = (try? SelfRunnerBridge.captureScreenshotJPEG(quality: 0.45))?.base64EncodedString() ?? ""
         sendEnvelope(type: "human.required", payload: [
-            "taskId": activeCloudTaskId,
+            "taskId": curTask,
             "reason": reason,
             "timeoutMs": timeoutMs,
             "screenshotBase64": shotB64
@@ -706,7 +902,11 @@ final class CloudAgent: NSObject, ObservableObject {
         }
 
         lock.lock()
-        humanResumeSemaphore = nil
+        if humanResumeSemaphore === sem {
+            humanResumeSemaphore = nil
+            _waitingHumanSnapshot = false
+            _humanReasonSnapshot = ""
+        }
         lock.unlock()
 
         DispatchQueue.main.async {
@@ -729,6 +929,12 @@ final class CloudAgent: NSObject, ObservableObject {
     }
 
     func updateConfiguration(serverURL: String?, token: String?, alias: String?, tags: String?, autoConnect: Bool?) {
+        lock.lock()
+        if let u = serverURL { _serverURLSnapshot = u }
+        if let t = token { _tokenSnapshot = t }
+        if let a = alias { _aliasSnapshot = a }
+        if let g = tags { _tagsSnapshot = g }
+        lock.unlock()
         DispatchQueue.main.async {
             if let u = serverURL { self.serverURL = u }
             if let t = token { self.token = t }
@@ -739,39 +945,53 @@ final class CloudAgent: NSObject, ObservableObject {
     }
 
     func statusDictionary() -> [String: Any] {
+        lock.lock()
+        let srvSnap = _serverURLSnapshot
+        let aliasSnap = _aliasSnapshot
+        let tagsSnap = _tagsSnapshot
+        let taskSnap = _activeTaskIdSnapshot
+        let waitSnap = _waitingHumanSnapshot
+        let reasonSnap = _humanReasonSnapshot
+        let connectedSnap = (wsTask != nil)
+        let attemptSnap = reconnectAttempt
+        lock.unlock()
+
         let stateStr: String
-        switch state {
-        case .disconnected: stateStr = "disconnected"
-        case .connecting: stateStr = "connecting"
-        case .connected: stateStr = "connected"
-        case .reconnecting(let n): stateStr = "reconnecting(\(n))"
+        if connectedSnap && attemptSnap == 0 {
+            stateStr = "connected"
+        } else if attemptSnap > 0 {
+            stateStr = "reconnecting(\(attemptSnap))"
+        } else {
+            stateStr = "disconnected"
         }
         return [
             "deviceId": deviceId,
             "state": stateStr,
-            "connected": state == .connected,
-            "serverURL": serverURL,
-            "alias": deviceAlias,
-            "tags": groupTags,
+            "connected": connectedSnap && attemptSnap == 0,
+            "serverURL": srvSnap,
+            "alias": aliasSnap,
+            "tags": tagsSnap,
             "autoConnect": autoConnect,
-            "activeTaskId": activeCloudTaskId,
-            "waitingHuman": isWaitingForHuman,
-            "humanReason": humanWaitReason
+            "activeTaskId": taskSnap,
+            "waitingHuman": waitSnap,
+            "humanReason": reasonSnap
         ]
     }
 }
 
 extension CloudAgent: URLSessionWebSocketDelegate {
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
-        guard self.wsTask === webSocketTask else { return }
+        guard currentSocketTask() === webSocketTask else { return }
         lock.lock()
         reconnectAttempt = 0
+        lastPongUptime = ProcessInfo.processInfo.systemUptime
+        let srvSnap = _serverURLSnapshot
         lock.unlock()
 
         DispatchQueue.main.async {
             self.state = .connected
         }
-        LogStore.shared.info("已成功连接云控中控服务器: \(serverURL) (deviceId=\(deviceId))")
+        LogStore.shared.info("已成功连接云控中控服务器: \(srvSnap) (deviceId=\(deviceId))")
         workQueue.async { [weak self] in
             self?.sendRegistrationAndStartTimers()
         }
@@ -783,12 +1003,11 @@ extension CloudAgent: URLSessionWebSocketDelegate {
         didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
         reason: Data?
     ) {
-        guard self.wsTask === webSocketTask else { return }
-        scheduleReconnectIfNeeded()
+        scheduleReconnectIfNeeded(failedTask: webSocketTask)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let ws = self.wsTask, ws === task, error != nil else { return }
-        scheduleReconnectIfNeeded()
+        guard let ws = task as? URLSessionWebSocketTask, error != nil else { return }
+        scheduleReconnectIfNeeded(failedTask: ws)
     }
 }

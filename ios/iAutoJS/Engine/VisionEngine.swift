@@ -265,26 +265,33 @@ private final class AccelerateTemplateMatcher {
         let tplRoot = dataRoot.appendingPathComponent("templates", isDirectory: true)
         let scriptsRoot = docs.appendingPathComponent("scripts", isDirectory: true)
 
-        let clean = rawPath.replacingOccurrences(of: "\\", with: "/")
+        let clean = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !clean.isEmpty else { return nil }
+
         let hasExt = !(URL(fileURLWithPath: clean).pathExtension.isEmpty)
         let names = hasExt ? [clean] : [clean, "\(clean).png", "\(clean)@2x.png", "\(clean)@3x.png"]
 
         var roots: [URL] = []
         if let pkgImgDir = VisionEngine.activePackageImagesDirectory {
+            // 支持已安装加密包 (Documents/packages/<code>/images) 与 VS Code 局域网直发调试工程 (Library/Caches/iauto_dev_debug/images)
             roots.append(pkgImgDir)
             roots.append(pkgImgDir.deletingLastPathComponent())
         }
-        roots.append(contentsOf: [dataRoot, tplRoot, scriptsRoot, docs])
+        // 仅开放公共数据与模板目录，绝不将整个 Documents 根目录暴露，防止跨包探测已安装商业加密包的小图
+        roots.append(contentsOf: [dataRoot, tplRoot, scriptsRoot])
 
-        let docsStd = docs.standardizedFileURL.path
         for root in roots {
             let rootStd = root.standardizedFileURL.path
+            let rootPrefix = rootStd.hasSuffix("/") ? rootStd : (rootStd + "/")
             for candidate in names {
                 let target = root.appendingPathComponent(candidate).standardizedFileURL
-                if target.path.hasPrefix(docsStd) &&
-                   target.path.hasPrefix(rootStd) &&
-                   fm.fileExists(atPath: target.path) {
-                    return target
+                if target.path.hasPrefix(rootPrefix) && fm.fileExists(atPath: target.path) {
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: target.path, isDirectory: &isDir), !isDir.boolValue {
+                        return target
+                    }
                 }
             }
         }
@@ -547,18 +554,34 @@ private final class AccelerateTemplateMatcher {
 
         let sw1x = max(4, Int(roiPt.width.rounded()))
         let sh1x = max(4, Int(roiPt.height.rounded()))
-        guard let (screen1x, _) = Self.rasterizeLumaPlane(
-            cgImage: targetScreenCG,
-            targetW: sw1x,
-            targetH: sh1x,
-            needAlpha: false
-        ) else { return [] }
-
         let swHalf = max(2, sw1x / 2)
         let shHalf = max(2, sh1x / 2)
-        let screenHalf = (swHalf >= 8 && shHalf >= 8)
-            ? Self.rasterizeLumaPlane(cgImage: targetScreenCG, targetW: swHalf, targetH: shHalf, needAlpha: false)?.luma
-            : nil
+
+        let screen1x: [Float]
+        let screenHalf: [Float]?
+        if targetScreenCG === screenCG,
+           let cachedPlanes = VisionEngine.readOrBuildFullScreenPyramid(
+               for: screenCG,
+               sw1x: sw1x,
+               sh1x: sh1x,
+               swHalf: swHalf,
+               shHalf: shHalf,
+               rasterizer: { cg, w, h in Self.rasterizeLumaPlane(cgImage: cg, targetW: w, targetH: h, needAlpha: false)?.luma }
+           ) {
+            screen1x = cachedPlanes.luma1x
+            screenHalf = cachedPlanes.lumaHalf
+        } else {
+            guard let (l1x, _) = Self.rasterizeLumaPlane(
+                cgImage: targetScreenCG,
+                targetW: sw1x,
+                targetH: sh1x,
+                needAlpha: false
+            ) else { return [] }
+            screen1x = l1x
+            screenHalf = (swHalf >= 8 && shHalf >= 8)
+                ? Self.rasterizeLumaPlane(cgImage: targetScreenCG, targetW: swHalf, targetH: shHalf, needAlpha: false)?.luma
+                : nil
+        }
 
         // 基准倍率：显式参数 > 文件名 @2x/@3x > 当前屏幕 scale
         let baseTplScale = explicitTemplateScale ?? bundle.explicitBaseScale ?? mapper.scale
@@ -773,9 +796,51 @@ enum VisionEngine {
     private static var cachedScreenCG: CGImage?
     private static var cachedMapper: CoordinateMapper?
     private static var cachedScreenTime: TimeInterval = 0
-    private static var screenLockDepth: Int = 0
+    private static var cachedPyramidKey: String = ""
+    private static var cachedFullLuma1x: [Float]?
+    private static var cachedFullLumaHalf: [Float]?
+    private static var threadScreenLocks: [ObjectIdentifier: Int] = [:]
     private static let microScreenTTL: TimeInterval = 0.090
     private static var memoryHookRegistered: Bool = false
+
+    fileprivate static func readOrBuildFullScreenPyramid(
+        for screenCG: CGImage,
+        sw1x: Int,
+        sh1x: Int,
+        swHalf: Int,
+        shHalf: Int,
+        rasterizer: (CGImage, Int, Int) -> [Float]?
+    ) -> (luma1x: [Float], lumaHalf: [Float]?)? {
+        let key = "\(ObjectIdentifier(screenCG).hashValue)_\(sw1x)x\(sh1x)"
+        configLock.lock()
+        if cachedScreenCG === screenCG, cachedPyramidKey == key, let l1 = cachedFullLuma1x {
+            let lh = cachedFullLumaHalf
+            configLock.unlock()
+            return (l1, lh)
+        }
+        configLock.unlock()
+
+        guard let built1x = rasterizer(screenCG, sw1x, sh1x) else { return nil }
+        let builtHalf = (swHalf >= 8 && shHalf >= 8) ? rasterizer(screenCG, swHalf, shHalf) : nil
+
+        configLock.lock()
+        if cachedScreenCG === screenCG {
+            cachedPyramidKey = key
+            cachedFullLuma1x = built1x
+            cachedFullLumaHalf = builtHalf
+        }
+        configLock.unlock()
+        return (built1x, builtHalf)
+    }
+
+    private static func clearScreenFrameLocked() {
+        cachedScreenCG = nil
+        cachedMapper = nil
+        cachedScreenTime = 0
+        cachedPyramidKey = ""
+        cachedFullLuma1x = nil
+        cachedFullLumaHalf = nil
+    }
 
     private static func ensureMemoryHookRegistered() {
         configLock.lock()
@@ -824,48 +889,46 @@ enum VisionEngine {
 
     static func lockScreenSnapshot() {
         ensureMemoryHookRegistered()
+        let tid = ObjectIdentifier(Thread.current)
         configLock.lock()
-        screenLockDepth += 1
+        threadScreenLocks[tid, default: 0] += 1
         configLock.unlock()
     }
 
     static func unlockScreenSnapshot() {
+        let tid = ObjectIdentifier(Thread.current)
         configLock.lock()
-        if screenLockDepth > 0 {
-            screenLockDepth -= 1
+        if let cur = threadScreenLocks[tid] {
+            if cur <= 1 {
+                threadScreenLocks.removeValue(forKey: tid)
+            } else {
+                threadScreenLocks[tid] = cur - 1
+            }
         }
-        if screenLockDepth == 0 {
-            cachedScreenCG = nil
-            cachedMapper = nil
-            cachedScreenTime = 0
+        if threadScreenLocks.isEmpty {
+            clearScreenFrameLocked()
         }
         configLock.unlock()
     }
 
     static func resetAllScreenLocks() {
         configLock.lock()
-        screenLockDepth = 0
-        cachedScreenCG = nil
-        cachedMapper = nil
-        cachedScreenTime = 0
+        threadScreenLocks.removeAll()
+        clearScreenFrameLocked()
         configLock.unlock()
     }
 
     /// 任何点击/滑动/输入动作发生时立即丢弃截屏微缓存
     static func invalidateLiveCachesOnAction() {
         configLock.lock()
-        cachedScreenCG = nil
-        cachedMapper = nil
-        cachedScreenTime = 0
+        clearScreenFrameLocked()
         configLock.unlock()
     }
 
     static func clearCaches() {
         configLock.lock()
-        if screenLockDepth == 0 {
-            cachedScreenCG = nil
-            cachedMapper = nil
-            cachedScreenTime = 0
+        if threadScreenLocks.isEmpty {
+            clearScreenFrameLocked()
         }
         configLock.unlock()
         AccelerateTemplateMatcher.shared.clearCache()
@@ -898,9 +961,10 @@ enum VisionEngine {
     static func captureScreenCGImage(bypassCache: Bool = false) -> (CGImage, CoordinateMapper)? {
         ensureMemoryHookRegistered()
         if !bypassCache {
+            let tid = ObjectIdentifier(Thread.current)
             configLock.lock()
             if let cg = cachedScreenCG, let mp = cachedMapper {
-                let locked = (screenLockDepth > 0)
+                let locked = (threadScreenLocks[tid] ?? 0) > 0
                 let age = ProcessInfo.processInfo.systemUptime - cachedScreenTime
                 if locked || (age >= 0 && age <= microScreenTTL) {
                     configLock.unlock()
@@ -926,6 +990,9 @@ enum VisionEngine {
         cachedScreenCG = cg
         cachedMapper = adjustedMapper
         cachedScreenTime = ProcessInfo.processInfo.systemUptime
+        cachedPyramidKey = ""
+        cachedFullLuma1x = nil
+        cachedFullLumaHalf = nil
         configLock.unlock()
 
         return (cg, adjustedMapper)
@@ -1122,20 +1189,19 @@ enum VisionEngine {
             }
         }
 
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dataRoot = docs.appendingPathComponent("data", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
-
         let rel: String
+        let isAutoNumberedShot: Bool
         if let provided = relativePath?.trimmingCharacters(in: .whitespacesAndNewlines), !provided.isEmpty {
             rel = provided.replacingOccurrences(of: "\\", with: "/")
+            isAutoNumberedShot = false
         } else {
             let ts = Int(Date().timeIntervalSince1970 * 1000)
             rel = "screenshots/shot_\(ts).jpg"
+            isAutoNumberedShot = true
         }
 
-        let destURL = dataRoot.appendingPathComponent(rel).standardizedFileURL
-        guard destURL.path.hasPrefix(dataRoot.standardizedFileURL.path) else {
+        guard let destURL = JSFileSystemBridge.resolveSafeDataURL(rel),
+              destURL != JSFileSystemBridge.dataRootURL else {
             return ["ok": false, "error": "禁止越界写入 data 目录之外的路径"]
         }
         try? FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1153,14 +1219,24 @@ enum VisionEngine {
         }
         do {
             try imgData.write(to: destURL, options: .atomic)
-            // 若更新的是模板图片，清理旧模板缓存使其立即生效
             if rel.contains("template") || ext == "png" {
                 AccelerateTemplateMatcher.shared.clearCache()
+            }
+            // 自动轮转清理无参自动截图（保留最新 60 张，保护 16GB/32GB 苹果 7 7x24h 挂机不塞满存储）
+            if isAutoNumberedShot {
+                let shotsDir = destURL.deletingLastPathComponent()
+                if let files = try? FileManager.default.contentsOfDirectory(atPath: shotsDir.path) {
+                    let autoShots = files.filter { $0.hasPrefix("shot_") }.sorted()
+                    if autoShots.count > 60 {
+                        for oldName in autoShots.prefix(autoShots.count - 60) {
+                            try? FileManager.default.removeItem(at: shotsDir.appendingPathComponent(oldName))
+                        }
+                    }
+                }
             }
             return [
                 "ok": true,
                 "path": rel,
-                "fullPath": destURL.path,
                 "widthPt": (actualWidthPt * 10.0).rounded() / 10.0,
                 "heightPt": (actualHeightPt * 10.0).rounded() / 10.0,
                 "scale": mapper.scale,

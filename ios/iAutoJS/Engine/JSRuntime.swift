@@ -154,6 +154,7 @@ final class JSExecutionSession {
     private let lock = NSLock()
     private var _cancelled: Bool = false
     private var childSessions: [JSExecutionSession] = []
+    private var accumulatedSleepMs: Int = 0
 
     // 仅在所属 JSContext 执行线程内访问的弹窗守护规则
     private var watcherRules: [WatcherRule] = []
@@ -191,6 +192,12 @@ final class JSExecutionSession {
         }
     }
 
+    func unregisterChildSession(_ child: JSExecutionSession) {
+        lock.lock()
+        childSessions.removeAll { $0 === child }
+        lock.unlock()
+    }
+
     func cancelAllChildren() {
         lock.lock()
         let children = childSessions
@@ -215,16 +222,35 @@ final class JSExecutionSession {
     }
 
     func registerWatcherRule(_ rule: WatcherRule) {
+        for old in watcherRules where old.name == rule.name {
+            old.vm?.removeManagedReference(old.callback, withOwner: old.owner)
+        }
         watcherRules.removeAll { $0.name == rule.name }
         watcherRules.append(rule)
     }
 
     func unregisterWatcherRule(name: String) {
+        for old in watcherRules where old.name == name {
+            old.vm?.removeManagedReference(old.callback, withOwner: old.owner)
+        }
         watcherRules.removeAll { $0.name == name }
     }
 
     func clearWatcherRules() {
+        for old in watcherRules {
+            old.vm?.removeManagedReference(old.callback, withOwner: old.owner)
+        }
         watcherRules.removeAll()
+    }
+
+    /// 若当前会话已被用户请求停止，立即向当前 JSContext 注入取消异常以在 50ms 内原地刹停整个调用栈
+    @discardableResult
+    func throwCancelledIfNeeded() -> Bool {
+        guard isCancelled else { return false }
+        if let ctx = JSContext.current(), ctx.exception == nil {
+            ctx.exception = JSValue(newErrorFromMessage: "__IAUTOJS_CANCELLED__", in: ctx)
+        }
+        return true
     }
 
     @discardableResult
@@ -259,18 +285,28 @@ final class JSExecutionSession {
         return hitCount
     }
 
-    /// 按 50ms 分片的可中断休眠，并在等待期间自动触发当前会话的弹窗守护 Watcher
+    /// 按 50ms 分片的可中断休眠，并在等待期间自动触发弹窗守护 + 7x24h 长循环周期性自动释放池与轻量 GC
     func interruptibleSleep(ms: Int, allowWatchers: Bool = true) {
         let clamped = max(0, ms)
         var elapsed = 0
         while elapsed < clamped && !isCancelled {
             if allowWatchers && !isChildThread && elapsed > 0 && elapsed % 600 == 0 {
-                _ = evaluateWatchersIfNeeded(force: false)
+                autoreleasepool {
+                    _ = evaluateWatchersIfNeeded(force: false)
+                }
             }
             let chunk = min(50, clamped - elapsed)
             Thread.sleep(forTimeInterval: Double(chunk) / 1000.0)
             elapsed += chunk
         }
+        accumulatedSleepMs += elapsed
+        if accumulatedSleepMs >= 30_000 {
+            accumulatedSleepMs = 0
+            if let ctx = JSContext.current() {
+                JSGarbageCollect(ctx.jsGlobalContextRef)
+            }
+        }
+        _ = throwCancelledIfNeeded()
     }
 }
 
@@ -539,15 +575,17 @@ final class JSExecutionSession {
 
     private func matchRawList() -> [JSNodeObject] {
         guard let session = session else { return [] }
-        let mapper = CoordinateMapper.current()
-        let raw = session.driver.snapshotNodes(
-            maxDepth: query.maxDepthValue,
-            includeSpringBoard: query.includeSystemAlertsValue,
-            visibleOnly: query.visibleFilter ?? false
-        )
-        let treeCtx = NodeTreeSnapshotContext(nodes: raw)
-        return query.filter(raw, mapper: mapper).map {
-            JSNodeObject(node: $0, treeContext: treeCtx, session: session)
+        return autoreleasepool {
+            let mapper = CoordinateMapper.current()
+            let raw = session.driver.snapshotNodes(
+                maxDepth: query.maxDepthValue,
+                includeSpringBoard: query.includeSystemAlertsValue,
+                visibleOnly: query.visibleFilter ?? false
+            )
+            let treeCtx = NodeTreeSnapshotContext(nodes: raw)
+            return query.filter(raw, mapper: mapper).map {
+                JSNodeObject(node: $0, treeContext: treeCtx, session: session)
+            }
         }
     }
 
@@ -571,7 +609,7 @@ final class JSExecutionSession {
 
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
         repeat {
-            if session.isCancelled { return nil }
+            if session.throwCancelledIfNeeded() { return nil }
             let allMatched = findAll()
             if let hit = allMatched.first {
                 return hit
@@ -582,6 +620,7 @@ final class JSExecutionSession {
             session.interruptibleSleep(ms: intervalMs)
         } while !session.isCancelled && Date() < deadline
 
+        _ = session.throwCancelledIfNeeded()
         return nil
     }
 
@@ -595,7 +634,7 @@ final class JSExecutionSession {
         let timeoutMs = max(0, JSArgs.int(at: 0, default: 3000))
         let intervalMs = max(50, JSArgs.int(at: 1, default: 150))
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
-        while !session.isCancelled {
+        while !session.throwCancelledIfNeeded() {
             if !exists() { return true }
             if Date() >= deadline { return false }
             session.interruptibleSleep(ms: intervalMs)
@@ -772,19 +811,23 @@ final class JSExecutionSession {
         let opts = parseOCROptions(from: optVal)
         let deadline = Date().addingTimeInterval(Double(max(0, timeoutMs)) / 1000.0)
         repeat {
-            if session.isCancelled { return nil }
-            let list = VisionEngine.recognizeText(
-                regionPt: opts.region,
-                fastOverride: opts.fast,
-                colorFilterHex: opts.colorHex,
-                colorTolerance: opts.tolerance
-            )
-            if let hit = list.first(where: { $0.text.contains(substring) }) {
+            if session.throwCancelledIfNeeded() { return nil }
+            let hit: OCRResultItem? = autoreleasepool {
+                let list = VisionEngine.recognizeText(
+                    regionPt: opts.region,
+                    fastOverride: opts.fast,
+                    colorFilterHex: opts.colorHex,
+                    colorTolerance: opts.tolerance
+                )
+                return list.first(where: { $0.text.contains(substring) })
+            }
+            if let hit = hit {
                 return hit
             }
             if timeoutMs <= 0 || Date() >= deadline { break }
             session.interruptibleSleep(ms: 250)
         } while !session.isCancelled && Date() < deadline
+        _ = session.throwCancelledIfNeeded()
         return nil
     }
 
@@ -1013,6 +1056,8 @@ struct WatcherRule {
     let name: String
     let selector: JSNodeSelector
     let callback: JSManagedValue
+    weak var vm: JSVirtualMachine?
+    weak var owner: AnyObject?
 }
 
 @objc final class JSWatcherBridge: NSObject, JSWatcherExport {
@@ -1032,7 +1077,13 @@ struct WatcherRule {
             return
         }
         ctx.virtualMachine.addManagedReference(managed, withOwner: self)
-        session.registerWatcherRule(WatcherRule(name: name, selector: selObj, callback: managed))
+        session.registerWatcherRule(WatcherRule(
+            name: name,
+            selector: selObj,
+            callback: managed,
+            vm: ctx.virtualMachine,
+            owner: self
+        ))
     }
 
     func unregister(_ name: String) {
@@ -1334,7 +1385,7 @@ struct WatcherRule {
         let hasTimeout = timeoutMs > 0
         let deadline = Date().addingTimeInterval(Double(max(0, timeoutMs)) / 1000.0)
         while isAlive() {
-            if parentSession?.isCancelled == true {
+            if parentSession?.throwCancelledIfNeeded() == true {
                 return false
             }
             if hasTimeout && Date() >= deadline {
@@ -1393,14 +1444,17 @@ struct WatcherRule {
         parentSession.registerChildSession(childSession)
         let handle = JSThreadHandle(id: tid, childSession: childSession, parentSession: parentSession)
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak runtime] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak runtime, weak parentSession] in
             defer {
+                parentSession?.unregisterChildSession(childSession)
                 handle.markFinished()
             }
             guard let runtime = runtime, !childSession.isCancelled else { return }
             autoreleasepool {
                 guard let childCtx = JSContext() else { return }
+                runtime.registerChildContext(childCtx, id: tid)
                 defer {
+                    runtime.unregisterChildContext(id: tid)
                     childSession.clearWatcherRules()
                     JSGarbageCollect(childCtx.jsGlobalContextRef)
                 }
@@ -1477,11 +1531,29 @@ final class JSRuntime: ObservableObject {
     /// 触发手机弹窗 Toast: (message, showTopBanner, durationMs)
     var onToastRequest: ((String, Bool, Int) -> Void)?
 
+    private final class WeakJSContextBox {
+        weak var value: JSContext?
+        init(_ value: JSContext) { self.value = value }
+    }
+
     private let queue = DispatchQueue(label: "com.iautojs.jsruntime", qos: .userInitiated)
     private let stateLock = NSLock()
     private var runningFlag = false
     private var activeMainSession: JSExecutionSession?
     private weak var activeMainContext: JSContext?
+    private var activeChildContexts: [Int: WeakJSContextBox] = [:]
+
+    fileprivate func registerChildContext(_ ctx: JSContext, id: Int) {
+        stateLock.lock()
+        activeChildContexts[id] = WeakJSContextBox(ctx)
+        stateLock.unlock()
+    }
+
+    fileprivate func unregisterChildContext(id: Int) {
+        stateLock.lock()
+        activeChildContexts.removeValue(forKey: id)
+        stateLock.unlock()
+    }
 
     var isCancelled: Bool {
         stateLock.lock()
@@ -1497,6 +1569,21 @@ final class JSRuntime: ObservableObject {
             self.stateLock.lock()
             defer { self.stateLock.unlock() }
             return self.activeMainContext
+        }
+        MemoryAndDeviceMonitor.shared.activeJSContextsProvider = { [weak self] in
+            guard let self = self else { return [] }
+            self.stateLock.lock()
+            defer { self.stateLock.unlock() }
+            var list: [JSContext] = []
+            if let main = self.activeMainContext {
+                list.append(main)
+            }
+            for box in self.activeChildContexts.values {
+                if let c = box.value {
+                    list.append(c)
+                }
+            }
+            return list
         }
     }
 
@@ -1626,9 +1713,6 @@ final class JSRuntime: ObservableObject {
         let sleepBlock: @convention(block) (Int) -> Void = { [weak session] ms in
             guard let session = session else { return }
             session.interruptibleSleep(ms: ms)
-            if session.isCancelled, let ctx = JSContext.current() {
-                ctx.exception = JSValue(newErrorFromMessage: "__IAUTOJS_CANCELLED__", in: ctx)
-            }
         }
         context.setObject(sleepBlock, forKeyedSubscript: "sleep" as NSString)
 

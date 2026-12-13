@@ -229,13 +229,17 @@ final class MemoryAndDeviceMonitor: ObservableObject {
     @Published private(set) var thermalState: String = "nominal"
     @Published private(set) var isPowerSaveEnabled: Bool = false
 
-    /// 供 JSRuntime 注册当前活跃 JSContext 提供者（弱引用返回，用于内存紧迫时触发 JSC 垃圾回收）
+    /// 供 JSRuntime 注册当前所有活跃 JSContext 提供者（含主脚本与 threads.start 子线程，用于内存紧迫时同步触发 JSC GC）
+    var activeJSContextsProvider: (() -> [JSContext])?
     var activeJSContextProvider: (() -> JSContext?)?
+
+    private static let persistedBrightnessKey = "com.iautojs.powersave.savedBrightness"
 
     private let lock = NSLock()
     private var cachePurgeHandlers: [() -> Void] = []
     private var watchdogTimer: DispatchSourceTimer?
     private var savedBrightness: CGFloat?
+    private var isRelievingMemory: Bool = false
 
     private var cachedBatteryPercent: Int = -1
     private var cachedCharging: Bool = false
@@ -243,8 +247,23 @@ final class MemoryAndDeviceMonitor: ObservableObject {
     private var cachedPowerSave: Bool = false
 
     private init() {
+        restoreCrashedPowerSaveBrightnessIfNeeded()
         setupBatteryAndThermalObservers()
         startMemoryWatchdog()
+    }
+
+    /// 若上次开启省电降亮度 (2%) 挂机期间遇到手机断电或强杀，重开 App 时自动恢复原屏幕亮度
+    private func restoreCrashedPowerSaveBrightnessIfNeeded() {
+        guard UserDefaults.standard.object(forKey: Self.persistedBrightnessKey) != nil else { return }
+        let prev = CGFloat(UserDefaults.standard.double(forKey: Self.persistedBrightnessKey))
+        UserDefaults.standard.removeObject(forKey: Self.persistedBrightnessKey)
+        guard prev > 0.05 && prev <= 1.0 else { return }
+        DispatchQueue.main.async {
+            if UIScreen.main.brightness <= 0.04 {
+                UIScreen.main.brightness = prev
+                LogStore.shared.info("已自动恢复上次省电模式前的屏幕亮度 (\(Int(prev * 100))%)")
+            }
+        }
     }
 
     deinit {
@@ -312,24 +331,46 @@ final class MemoryAndDeviceMonitor: ObservableObject {
     // MARK: - 主动内存泄压自愈 (防 iPhone 7 2GB RAM Jetsam 后台强杀)
 
     func performMemoryRelief(jsContext: JSContext? = nil, reason: String) {
-        let beforeMB = Self.currentFootprintMB()
-
         lock.lock()
+        if isRelievingMemory {
+            lock.unlock()
+            return
+        }
+        isRelievingMemory = true
         let hooks = cachePurgeHandlers
         lock.unlock()
-
-        for hook in hooks {
-            hook()
-        }
-        SelfRunnerBridge.clearCachedAXElements()
-        LogStore.shared.trimTo(limit: 120)
-
-        if let ctx = jsContext ?? activeJSContextProvider?() {
-            // JSGarbageCollect 为公开 C API，内部自动持有 JSLockHolder，支持跨线程安全触发 GC
-            JSGarbageCollect(ctx.jsGlobalContextRef)
+        defer {
+            lock.lock()
+            isRelievingMemory = false
+            lock.unlock()
         }
 
-        SelfRunnerBridge.relieveMemoryPressure()
+        let beforeMB = Self.currentFootprintMB()
+        autoreleasepool {
+            for hook in hooks {
+                hook()
+            }
+            SelfRunnerBridge.clearCachedAXElements()
+            LogStore.shared.trimTo(limit: 120)
+
+            var contexts: [JSContext] = []
+            if let explicit = jsContext {
+                contexts.append(explicit)
+            }
+            if let list = activeJSContextsProvider?() {
+                for c in list where !contexts.contains(where: { $0 === c }) {
+                    contexts.append(c)
+                }
+            } else if let single = activeJSContextProvider?(), !contexts.contains(where: { $0 === single }) {
+                contexts.append(single)
+            }
+            for ctx in contexts {
+                // JSGarbageCollect 为公开 C API，内部自动持有 JSLockHolder，支持跨线程安全触发 GC
+                JSGarbageCollect(ctx.jsGlobalContextRef)
+            }
+
+            SelfRunnerBridge.relieveMemoryPressure()
+        }
 
         let afterMB = Self.currentFootprintMB()
         DispatchQueue.main.async {
@@ -353,7 +394,10 @@ final class MemoryAndDeviceMonitor: ObservableObject {
             UIApplication.shared.isIdleTimerDisabled = enabled
             if enabled {
                 if self.savedBrightness == nil {
-                    self.savedBrightness = UIScreen.main.brightness
+                    let cur = UIScreen.main.brightness
+                    let validPrev = cur > 0.04 ? cur : 0.5
+                    self.savedBrightness = validPrev
+                    UserDefaults.standard.set(Double(validPrev), forKey: Self.persistedBrightnessKey)
                 }
                 UIScreen.main.brightness = 0.02
                 LogStore.shared.info("已开启挂机省电防发热模式（屏幕亮度降至 2%，禁止自动息屏）")
@@ -362,6 +406,7 @@ final class MemoryAndDeviceMonitor: ObservableObject {
                     UIScreen.main.brightness = prev
                     self.savedBrightness = nil
                 }
+                UserDefaults.standard.removeObject(forKey: Self.persistedBrightnessKey)
                 LogStore.shared.info("已恢复正常屏幕亮度")
             }
         }

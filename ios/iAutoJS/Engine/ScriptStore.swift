@@ -28,6 +28,7 @@ final class ScriptStore: ObservableObject {
 
     private let fileURL: URL
     private let lock = NSLock()
+    private var backingScripts: [ScriptItem] = []
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -38,7 +39,14 @@ final class ScriptStore: ObservableObject {
     }
 
     var selectedScript: ScriptItem? {
-        scripts.first(where: { $0.id == selectedScriptId }) ?? scripts.first
+        let list = allScriptsSnapshot()
+        return list.first(where: { $0.id == selectedScriptId }) ?? list.first
+    }
+
+    func allScriptsSnapshot() -> [ScriptItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        return backingScripts
     }
 
     private static func nowString() -> String {
@@ -51,6 +59,9 @@ final class ScriptStore: ObservableObject {
         if let data = try? Data(contentsOf: fileURL),
            let decoded = try? JSONDecoder().decode([ScriptItem].self, from: data),
            !decoded.isEmpty {
+            lock.lock()
+            self.backingScripts = decoded
+            lock.unlock()
             self.scripts = decoded
             self.selectedScriptId = decoded[0].id
             return
@@ -156,6 +167,9 @@ final class ScriptStore: ObservableObject {
             )
         ]
 
+        lock.lock()
+        self.backingScripts = defaults
+        lock.unlock()
         self.scripts = defaults
         self.selectedScriptId = defaults[0].id
         persist(defaults)
@@ -164,7 +178,7 @@ final class ScriptStore: ObservableObject {
     @discardableResult
     func upsertScript(id: String? = nil, name: String, code: String) -> ScriptItem {
         lock.lock()
-        var list = scripts
+        var list = backingScripts
         let ts = Self.nowString()
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "untitled.js"
@@ -181,28 +195,35 @@ final class ScriptStore: ObservableObject {
             list[idxByName].updatedAt = ts
             item = list[idxByName]
         } else {
+            let randSuffix = UUID().uuidString.prefix(6).lowercased()
             item = ScriptItem(
-                id: "scr_\(Int(Date().timeIntervalSince1970 * 1000))",
+                id: "scr_\(Int(Date().timeIntervalSince1970 * 1000))_\(randSuffix)",
                 name: cleanName,
                 code: code,
                 updatedAt: ts
             )
             list.insert(item, at: 0)
         }
+        backingScripts = list
         persist(list)
         lock.unlock()
 
         let finalList = list
-        DispatchQueue.main.async {
+        if Thread.isMainThread {
             self.scripts = finalList
             self.selectedScriptId = item.id
+        } else {
+            DispatchQueue.main.async {
+                self.scripts = finalList
+                self.selectedScriptId = item.id
+            }
         }
         return item
     }
 
     func deleteScript(id: String) {
         lock.lock()
-        var list = scripts
+        var list = backingScripts
         list.removeAll { $0.id == id }
         if list.isEmpty {
             list.append(ScriptItem(
@@ -212,21 +233,30 @@ final class ScriptStore: ObservableObject {
                 updatedAt: Self.nowString()
             ))
         }
+        backingScripts = list
         persist(list)
         lock.unlock()
 
         let finalList = list
-        DispatchQueue.main.async {
+        let updateMain = {
             self.scripts = finalList
             if !finalList.contains(where: { $0.id == self.selectedScriptId }) {
                 self.selectedScriptId = finalList[0].id
             }
         }
+        if Thread.isMainThread {
+            updateMain()
+        } else {
+            DispatchQueue.main.async(execute: updateMain)
+        }
     }
 
     private func persist(_ list: [ScriptItem]) {
-        if let data = try? JSONEncoder().encode(list) {
-            try? data.write(to: fileURL, options: .atomic)
+        do {
+            let data = try JSONEncoder().encode(list)
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            LogStore.shared.error("保存本地脚本库失败: \(error.localizedDescription)")
         }
     }
 }

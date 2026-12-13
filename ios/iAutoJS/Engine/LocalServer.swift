@@ -9,17 +9,60 @@ import Foundation
 import Network
 
 final class LocalServer: ObservableObject {
+    private static let apiTokenDefaultsKey = "com.iautojs.http.apiToken"
+
     @Published private(set) var isListening: Bool = false
     @Published private(set) var port: UInt16 = 8900
+    @Published private(set) var apiToken: String
 
     private var listener: NWListener?
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private let ioQueue = DispatchQueue(label: "com.iautojs.httpserver.io", qos: .userInitiated)
     private let workerQueue = DispatchQueue(label: "com.iautojs.httpserver.worker", qos: .userInitiated, attributes: .concurrent)
+    /// 限制慢耗时阻塞路由 (/api/eval, /api/packages/download, /api/ocr) 最大并发数，防止耗尽 GCD 64 线程池导致 /api/js/stop 饥饿
+    private let slowRouteSemaphore = DispatchSemaphore(value: 4)
+    private let tokenLock = NSLock()
+    private var tokenSnapshot: String
     private unowned let controller: AppController
 
     init(controller: AppController, port: UInt16 = 8900) {
         self.controller = controller
         self.port = port
+        let saved = UserDefaults.standard.string(forKey: Self.apiTokenDefaultsKey) ?? ""
+        let initialToken = saved.count >= 12 ? saved : Self.generateRandomToken()
+        if saved != initialToken {
+            UserDefaults.standard.set(initialToken, forKey: Self.apiTokenDefaultsKey)
+        }
+        self.apiToken = initialToken
+        self.tokenSnapshot = initialToken
+    }
+
+    private static func generateRandomToken() -> String {
+        let chars = Array("abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+        var s = "ia_"
+        for _ in 0..<20 {
+            s.append(chars.randomElement() ?? "x")
+        }
+        return s
+    }
+
+    func regenerateAPIToken() -> String {
+        let next = Self.generateRandomToken()
+        tokenLock.lock()
+        tokenSnapshot = next
+        tokenLock.unlock()
+        UserDefaults.standard.set(next, forKey: Self.apiTokenDefaultsKey)
+        DispatchQueue.main.async {
+            self.apiToken = next
+        }
+        LogStore.shared.info("已刷新局域网 API 访问口令")
+        return next
+    }
+
+    var currentAPIToken: String {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return tokenSnapshot
     }
 
     func start() {
@@ -60,103 +103,296 @@ final class LocalServer: ObservableObject {
     }
 
     func stop() {
-        listener?.cancel()
-        listener = nil
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.listener?.cancel()
+            self.listener = nil
+            let conns = Array(self.activeConnections.values)
+            self.activeConnections.removeAll()
+            for c in conns {
+                c.cancel()
+            }
+        }
         DispatchQueue.main.async { self.isListening = false }
     }
 
-    private func handleConnection(_ connection: NWConnection) {
-        connection.start(queue: ioQueue)
-        // 30s 半开空闲连接自动清理保护，防止异常客户端占用 socket 句柄
-        let timeoutWork = DispatchWorkItem { [weak connection] in
-            connection?.cancel()
+    private final class ReceiveState {
+        var buffer = Data()
+        var parsedHeader: ParsedHTTPHeader?
+        var sent100Continue = false
+        var idleTimeoutWork: DispatchWorkItem?
+
+        init() {
+            buffer.reserveCapacity(8192)
         }
-        ioQueue.asyncAfter(deadline: .now() + 30.0, execute: timeoutWork)
-        receiveLoop(connection: connection, buffer: Data(), parsedHeader: nil, timeoutWork: timeoutWork)
     }
 
     private struct ParsedHTTPHeader {
         let text: String
+        let headers: [String: String]
         let bodyStartOffset: Int
         let contentLength: Int
+        let isChunked: Bool
+        let expectsContinue: Bool
     }
 
-    private func receiveLoop(
-        connection: NWConnection,
-        buffer: Data,
-        parsedHeader: ParsedHTTPHeader?,
-        timeoutWork: DispatchWorkItem
-    ) {
+    private static func isLoopbackConnection(_ connection: NWConnection) -> Bool {
+        let ep = connection.currentPath?.remoteEndpoint ?? connection.endpoint
+        if case let .hostPort(host, _) = ep {
+            let raw = "\(host)".lowercased()
+            return raw == "127.0.0.1" || raw == "::1" || raw.hasPrefix("::ffff:127.0.0.1") || raw == "localhost"
+        }
+        return false
+    }
+
+    private func untrackConnection(_ connection: NWConnection) {
+        let key = ObjectIdentifier(connection)
+        activeConnections.removeValue(forKey: key)
+    }
+
+    private func refreshIdleTimeout(for connection: NWConnection, state: ReceiveState, seconds: TimeInterval = 25.0) {
+        state.idleTimeoutWork?.cancel()
+        let work = DispatchWorkItem { [weak self, weak connection] in
+            guard let conn = connection else { return }
+            self?.untrackConnection(conn)
+            conn.cancel()
+        }
+        state.idleTimeoutWork = work
+        ioQueue.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    private func handleConnection(_ connection: NWConnection) {
+        let key = ObjectIdentifier(connection)
+        activeConnections[key] = connection
+        let state = ReceiveState()
+
+        connection.stateUpdateHandler = { [weak self, weak connection] connState in
+            guard let self = self, let conn = connection else { return }
+            switch connState {
+            case .failed, .cancelled:
+                state.idleTimeoutWork?.cancel()
+                self.untrackConnection(conn)
+            default:
+                break
+            }
+        }
+        connection.start(queue: ioQueue)
+        refreshIdleTimeout(for: connection, state: state, seconds: 25.0)
+        receiveLoop(connection: connection, state: state)
+    }
+
+    private func receiveLoop(connection: NWConnection, state: ReceiveState) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self = self else {
-                timeoutWork.cancel()
+                state.idleTimeoutWork?.cancel()
                 connection.cancel()
                 return
             }
             if error != nil {
-                timeoutWork.cancel()
+                state.idleTimeoutWork?.cancel()
+                self.untrackConnection(connection)
                 connection.cancel()
                 return
             }
 
-            var nextBuffer = buffer
-            if let data = data {
-                nextBuffer.append(data)
+            if let data = data, !data.isEmpty {
+                state.buffer.append(data)
+                // 每次有新分片到达即自动续期空闲超时，保证弱网上传多图大工程不会在第 30 秒被硬切断
+                self.refreshIdleTimeout(for: connection, state: state, seconds: 25.0)
             }
 
-            if nextBuffer.count > 8 * 1024 * 1024 {
-                timeoutWork.cancel()
-                self.sendResponse(connection: connection, status: "413 Payload Too Large", contentType: "text/plain; charset=utf-8", body: Data("请求体过大".utf8))
+            if state.buffer.count > 16 * 1024 * 1024 {
+                state.idleTimeoutWork?.cancel()
+                self.sendResponse(connection: connection, status: "413 Payload Too Large", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"请求体超过 16MB 上限\"}".utf8))
                 return
             }
 
-            var headerInfo = parsedHeader
-            if headerInfo == nil {
+            if state.parsedHeader == nil {
                 let sep = Data("\r\n\r\n".utf8)
-                if let headerRange = nextBuffer.range(of: sep) {
-                    let headerData = nextBuffer[..<headerRange.lowerBound]
+                if let headerRange = state.buffer.range(of: sep) {
+                    let headerData = state.buffer[..<headerRange.lowerBound]
                     let headerText = String(data: headerData, encoding: .utf8) ?? ""
-                    let cl = self.parseContentLength(headerText)
-                    headerInfo = ParsedHTTPHeader(
+                    let hdrMap = Self.parseHeadersMap(headerText)
+                    let cl = max(0, Int(hdrMap["content-length"] ?? "0") ?? 0)
+                    let isChunked = (hdrMap["transfer-encoding"]?.lowercased().contains("chunked") == true)
+                    let expectsCont = (hdrMap["expect"]?.lowercased().contains("100-continue") == true)
+                    let parsed = ParsedHTTPHeader(
                         text: headerText,
+                        headers: hdrMap,
                         bodyStartOffset: headerRange.upperBound,
-                        contentLength: cl
+                        contentLength: cl,
+                        isChunked: isChunked,
+                        expectsContinue: expectsCont
                     )
+                    state.parsedHeader = parsed
+                    if cl > 0 && cl <= 16 * 1024 * 1024 {
+                        state.buffer.reserveCapacity(headerRange.upperBound + cl)
+                    }
+                    if expectsCont && !state.sent100Continue {
+                        state.sent100Continue = true
+                        connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+                    }
                 }
             }
 
-            if let h = headerInfo {
-                let receivedBodyCount = nextBuffer.count - h.bodyStartOffset
-                if receivedBodyCount >= h.contentLength || isComplete {
-                    timeoutWork.cancel()
-                    let bodyEnd = min(nextBuffer.count, h.bodyStartOffset + h.contentLength)
-                    let bodySlice = Data(nextBuffer[h.bodyStartOffset..<bodyEnd])
-                    let headerText = h.text
-                    // 派发至并发工作池处理路由，确保 /api/js/stop 与 /api/status 永不被长耗时 eval/ocr 阻塞！
-                    self.workerQueue.async { [weak self] in
-                        self?.routeRequest(connection: connection, headerText: headerText, bodyData: bodySlice)
+            if let h = state.parsedHeader {
+                if h.isChunked {
+                    switch Self.tryDecodeChunkedBody(from: state.buffer, startOffset: h.bodyStartOffset) {
+                    case .complete(let decodedBody):
+                        state.idleTimeoutWork?.cancel()
+                        let isLoopback = Self.isLoopbackConnection(connection)
+                        self.workerQueue.async { [weak self] in
+                            self?.routeRequest(
+                                connection: connection,
+                                headerText: h.text,
+                                headers: h.headers,
+                                bodyData: decodedBody,
+                                isLoopback: isLoopback
+                            )
+                        }
+                        return
+                    case .invalid:
+                        state.idleTimeoutWork?.cancel()
+                        self.sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "无效的 chunked 分块请求体"])
+                        return
+                    case .incomplete:
+                        if isComplete {
+                            state.idleTimeoutWork?.cancel()
+                            self.sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "分块请求体传输未完成即中断"])
+                            return
+                        }
                     }
-                    return
+                } else {
+                    let receivedBodyCount = state.buffer.count - h.bodyStartOffset
+                    if receivedBodyCount >= h.contentLength {
+                        state.idleTimeoutWork?.cancel()
+                        let bodyEnd = h.bodyStartOffset + h.contentLength
+                        let bodySlice = Data(state.buffer[h.bodyStartOffset..<bodyEnd])
+                        let isLoopback = Self.isLoopbackConnection(connection)
+                        self.workerQueue.async { [weak self] in
+                            self?.routeRequest(
+                                connection: connection,
+                                headerText: h.text,
+                                headers: h.headers,
+                                bodyData: bodySlice,
+                                isLoopback: isLoopback
+                            )
+                        }
+                        return
+                    } else if isComplete {
+                        // 对端提前发送 FIN 但字节数不足 Content-Length：拒绝残缺半包，绝不送入 JSON 解析器
+                        state.idleTimeoutWork?.cancel()
+                        self.sendJSON(
+                            connection: connection,
+                            status: "400 Bad Request",
+                            object: ["ok": false, "error": "HTTP 请求体不完整 (\(receivedBodyCount)/\(h.contentLength) 字节)"]
+                        )
+                        return
+                    }
                 }
             }
 
             if isComplete {
-                timeoutWork.cancel()
+                state.idleTimeoutWork?.cancel()
+                self.untrackConnection(connection)
                 connection.cancel()
             } else {
-                self.receiveLoop(connection: connection, buffer: nextBuffer, parsedHeader: headerInfo, timeoutWork: timeoutWork)
+                self.receiveLoop(connection: connection, state: state)
             }
         }
     }
 
-    private func parseContentLength(_ headerText: String) -> Int {
-        for line in headerText.components(separatedBy: "\r\n") {
+    private enum ChunkDecodeStatus {
+        case incomplete
+        case complete(Data)
+        case invalid
+    }
+
+    private static func tryDecodeChunkedBody(from buffer: Data, startOffset: Int) -> ChunkDecodeStatus {
+        var cursor = startOffset
+        let end = buffer.count
+        let crlf = Data("\r\n".utf8)
+        var out = Data()
+
+        while cursor < end {
+            guard let lineRange = buffer.range(of: crlf, options: [], in: cursor..<end) else {
+                return .incomplete
+            }
+            let sizeLineData = buffer[cursor..<lineRange.lowerBound]
+            guard let sizeLine = String(data: sizeLineData, encoding: .ascii) else {
+                return .invalid
+            }
+            let hexPart = sizeLine.split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else {
+                return .invalid
+            }
+            cursor = lineRange.upperBound
+            if chunkSize == 0 {
+                // 需要结尾空行 CRLF
+                guard cursor + 2 <= end else { return .incomplete }
+                return .complete(out)
+            }
+            guard cursor + chunkSize + 2 <= end else {
+                return .incomplete
+            }
+            out.append(buffer[cursor..<(cursor + chunkSize)])
+            cursor += chunkSize
+            if buffer[cursor..<(cursor + 2)] != crlf {
+                return .invalid
+            }
+            cursor += 2
+        }
+        return .incomplete
+    }
+
+    private static func parseHeadersMap(_ headerText: String) -> [String: String] {
+        var map: [String: String] = [:]
+        for line in headerText.components(separatedBy: "\r\n").dropFirst() {
             let parts = line.split(separator: ":", maxSplits: 1)
-            if parts.count == 2 && parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" {
-                return max(0, Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0)
+            if parts.count == 2 {
+                let k = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = parts[1].trimmingCharacters(in: .whitespaces)
+                map[k] = v
             }
         }
-        return 0
+        return map
+    }
+
+    private static func extractCookieToken(_ cookieHeader: String?) -> String? {
+        guard let raw = cookieHeader, !raw.isEmpty else { return nil }
+        for seg in raw.split(separator: ";") {
+            let kv = seg.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 && kv[0].trimmingCharacters(in: .whitespaces) == "iauto_token" {
+                let val = kv[1].trimmingCharacters(in: .whitespaces)
+                return val.removingPercentEncoding ?? val
+            }
+        }
+        return nil
+    }
+
+    private static func isSameOriginOrNonBrowser(headers: [String: String]) -> Bool {
+        guard let origin = headers["origin"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !origin.isEmpty else {
+            // CLI / Python / Go 激活器 / 同源 GET 请求均不带跨站 Origin
+            return true
+        }
+        guard let originURL = URL(string: origin), let originHost = originURL.host?.lowercased() else {
+            return false
+        }
+        if let reqHostHeader = headers["host"]?.lowercased() {
+            let reqHostOnly = reqHostHeader.split(separator: ":").first.map(String.init) ?? reqHostHeader
+            let fullOriginHostPort: String
+            if let p = originURL.port {
+                fullOriginHostPort = "\(originHost):\(p)"
+            } else {
+                fullOriginHostPort = originHost
+            }
+            // 严格要求 Origin 与当前访问的 Host:Port 一致，阻止手机浏览器打开任意外部网页跨域请求 127.0.0.1:8900
+            if fullOriginHostPort == reqHostHeader || (originHost == reqHostOnly && originURL.port == 8900) {
+                return true
+            }
+        }
+        return false
     }
 
     private func parseQueryParams(_ rawPath: String) -> [String: String] {
@@ -174,7 +410,14 @@ final class LocalServer: ObservableObject {
         return map
     }
 
-    private func routeRequest(connection: NWConnection, headerText: String, bodyData: Data) {
+    private func routeRequest(
+        connection: NWConnection,
+        headerText: String,
+        headers: [String: String],
+        bodyData: Data,
+        isLoopback: Bool
+    ) {
+        autoreleasepool {
         let firstLine = headerText.components(separatedBy: "\r\n").first ?? ""
         let parts = firstLine.split(separator: " ")
         let method = parts.count > 0 ? String(parts[0]).uppercased() : "GET"
@@ -183,8 +426,34 @@ final class LocalServer: ObservableObject {
         let path = rawRoute.removingPercentEncoding ?? rawRoute
         let query = parseQueryParams(rawPath)
 
+        // 1. 跨站恶意网页 CSRF 防御（拦截任何外部域名网页通过浏览器访问 127.0.0.1:8900 或局域网 IP）
+        if !Self.isSameOriginOrNonBrowser(headers: headers) {
+            sendJSON(connection: connection, status: "403 Forbidden", object: ["ok": false, "error": "禁止跨站网页访问本地自动化接口"])
+            return
+        }
+
         if method == "OPTIONS" {
             sendResponse(connection: connection, status: "204 No Content", contentType: "text/plain", body: Data())
+            return
+        }
+
+        // 2. 局域网 Wi-Fi 访问令牌校验（USB 本机 127.0.0.1 免密直通并自动同步令牌给电脑；Web Studio 首页 "/" 允许加载外壳后提示输入或携带令牌）
+        let expectedToken = currentAPIToken
+        var providedToken = headers["x-iauto-token"] ?? query["token"] ?? Self.extractCookieToken(headers["cookie"]) ?? ""
+        if providedToken.isEmpty, let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
+            providedToken = String(auth.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+        }
+        let isAuthenticated = isLoopback || (!expectedToken.isEmpty && providedToken == expectedToken)
+
+        if !(method == "GET" && path == "/") && !isAuthenticated {
+            sendJSON(
+                connection: connection,
+                status: "401 Unauthorized",
+                object: [
+                    "ok": false,
+                    "error": "未授权的局域网请求：请先插一次 USB 自动同步访问令牌，或在手机『云控与日志』页查看 API 口令"
+                ]
+            )
             return
         }
 
@@ -192,9 +461,23 @@ final class LocalServer: ObservableObject {
 
         switch (method, path) {
         case ("GET", "/"):
-            sendResponse(connection: connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(Self.studioHTML.utf8))
+            var extraHeaders: [String] = []
+            if let qTok = query["token"], qTok == expectedToken {
+                extraHeaders.append("Set-Cookie: iauto_token=\(qTok); Path=/; HttpOnly; SameSite=Strict")
+            }
+            sendResponse(
+                connection: connection,
+                status: "200 OK",
+                contentType: "text/html; charset=utf-8",
+                body: Data(Self.studioHTML.utf8),
+                extraHeaders: extraHeaders
+            )
         case ("GET", "/api/status"):
-            sendJSON(connection: connection, object: controller.buildStatusDictionary())
+            var st = controller.buildStatusDictionary()
+            if isAuthenticated {
+                st["apiToken"] = expectedToken
+            }
+            sendJSON(connection: connection, object: st)
         case ("GET", "/api/health"):
             sendJSON(connection: connection, object: ["ok": true, "health": MemoryAndDeviceMonitor.shared.healthDictionary()])
         case ("POST", "/api/health/gc"):
@@ -351,7 +634,7 @@ final class LocalServer: ObservableObject {
 
         // 脚本仓库管理与热推运行
         case ("GET", "/api/scripts"):
-            let list = controller.scriptStore.scripts.map { $0.toDictionary() }
+            let list = controller.scriptStore.allScriptsSnapshot().map { $0.toDictionary() }
             sendJSON(connection: connection, object: ["ok": true, "scripts": list, "selectedId": controller.scriptStore.selectedScriptId])
         case ("POST", "/api/scripts/save"):
             let id = jsonBody?["id"] as? String
@@ -373,6 +656,11 @@ final class LocalServer: ObservableObject {
             controller.stopAllExecution()
             sendJSON(connection: connection, object: ["ok": true])
         case ("POST", "/api/eval"):
+            guard slowRouteSemaphore.wait(timeout: .now() + 2.0) == .success else {
+                sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "并发单步表达式过多，请稍后重试"])
+                return
+            }
+            defer { slowRouteSemaphore.signal() }
             let expr = (jsonBody?["code"] as? String) ?? String(data: bodyData, encoding: .utf8) ?? ""
             let res = controller.jsRuntime.evaluateQuickExpression(expr)
             sendJSON(connection: connection, object: res)
@@ -443,7 +731,7 @@ final class LocalServer: ObservableObject {
         case ("POST", "/api/album/save"):
             let src = (jsonBody?["source"] as? String) ?? ""
             let sysBridge = JSSystemBridge()
-            let ok = sysBridge.saveToAlbum(src)
+            let ok = sysBridge.saveToAlbumFromExternalAPI(src)
             sendJSON(connection: connection, object: ["ok": ok])
         case ("POST", "/api/album/clean"):
             let sysBridge = JSSystemBridge()
@@ -533,6 +821,11 @@ final class LocalServer: ObservableObject {
                 "packages": pkgs
             ])
         case ("POST", "/api/packages/download"):
+            guard slowRouteSemaphore.wait(timeout: .now() + 2.0) == .success else {
+                sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "已有下载任务正在执行"])
+                return
+            }
+            defer { slowRouteSemaphore.signal() }
             let code = (jsonBody?["code"] as? String) ?? query["code"] ?? ""
             let srv = jsonBody?["serverURL"] as? String
             let sem = DispatchSemaphore(value: 0)
@@ -588,6 +881,7 @@ final class LocalServer: ObservableObject {
         default:
             sendJSON(connection: connection, status: "404 Not Found", object: ["ok": false, "error": "未知路由: \(method) \(path)"])
         }
+        } // autoreleasepool
     }
 
     private func sendJSON(connection: NWConnection, status: String = "200 OK", object: Any) {
@@ -595,23 +889,43 @@ final class LocalServer: ObservableObject {
         sendResponse(connection: connection, status: status, contentType: "application/json; charset=utf-8", body: data)
     }
 
-    private func sendResponse(connection: NWConnection, status: String, contentType: String, body: Data) {
-        let header = [
+    private func sendResponse(
+        connection: NWConnection,
+        status: String,
+        contentType: String,
+        body: Data,
+        extraHeaders: [String] = []
+    ) {
+        var lines = [
             "HTTP/1.1 \(status)",
             "Content-Type: \(contentType)",
             "Content-Length: \(body.count)",
             "Cache-Control: no-store",
-            "Access-Control-Allow-Origin: *",
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers: Content-Type, Authorization",
-            "Connection: close",
-            "",
-            ""
-        ].joined(separator: "\r\n")
+            "X-Frame-Options: DENY"
+        ]
+        lines.append(contentsOf: extraHeaders)
+        lines.append("Connection: close")
+        lines.append("")
+        lines.append("")
+        let header = lines.joined(separator: "\r\n")
 
-        var packet = Data(header.utf8)
+        var packet = Data(capacity: header.utf8.count + body.count)
+        packet.append(contentsOf: header.utf8)
         packet.append(body)
-        connection.send(content: packet, completion: .contentProcessed { _ in
+
+        // 20s 写完成超时兜底，彻底防止对端 TCP Zero-Window 网络黑洞导致 NWConnection 句柄永久泄漏
+        let writeGuard = DispatchWorkItem { [weak self, weak connection] in
+            guard let conn = connection else { return }
+            self?.untrackConnection(conn)
+            conn.cancel()
+        }
+        ioQueue.asyncAfter(deadline: .now() + 20.0, execute: writeGuard)
+
+        connection.send(content: packet, completion: .contentProcessed { [weak self] _ in
+            writeGuard.cancel()
+            self?.ioQueue.async {
+                self?.untrackConnection(connection)
+            }
             connection.cancel()
         })
     }
@@ -1117,6 +1431,51 @@ final class LocalServer: ObservableObject {
   </div>
 
   <script>
+    // 局域网安全访问令牌自动管理（USB 127.0.0.1 免密直通；局域网 Wi-Fi 支持 ?token= 自动绑定或首次弹窗输入记忆）
+    const __rawFetch = window.fetch.bind(window);
+    let __iautoToken = localStorage.getItem('iauto_api_token') || '';
+    (function initStudioAuth() {
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        const urlTok = (sp.get('token') || '').trim();
+        if (urlTok) {
+          __iautoToken = urlTok;
+          localStorage.setItem('iauto_api_token', urlTok);
+          document.cookie = 'iauto_token=' + encodeURIComponent(urlTok) + '; path=/; SameSite=Strict';
+          sp.delete('token');
+          const cleanSearch = sp.toString();
+          history.replaceState(null, '', window.location.pathname + (cleanSearch ? '?' + cleanSearch : ''));
+        } else if (__iautoToken) {
+          document.cookie = 'iauto_token=' + encodeURIComponent(__iautoToken) + '; path=/; SameSite=Strict';
+        }
+      } catch (_) {}
+    })();
+
+    let __promptingToken = false;
+    window.fetch = async function(input, init) {
+      const opts = Object.assign({}, init || {});
+      const hdrs = new Headers(opts.headers || {});
+      if (__iautoToken && !hdrs.has('X-IAuto-Token')) {
+        hdrs.set('X-IAuto-Token', __iautoToken);
+      }
+      opts.headers = hdrs;
+      let resp = await __rawFetch(input, opts);
+      if (resp.status === 401 && !__promptingToken) {
+        __promptingToken = true;
+        const entered = (window.prompt('当前为局域网 Wi-Fi 连接，请输入手机端 iAutoJS『云控与日志』页显示的局域网 API 口令（插 USB 打开免输入）：', __iautoToken) || '').trim();
+        __promptingToken = false;
+        if (entered) {
+          __iautoToken = entered;
+          localStorage.setItem('iauto_api_token', entered);
+          document.cookie = 'iauto_token=' + encodeURIComponent(entered) + '; path=/; SameSite=Strict';
+          hdrs.set('X-IAuto-Token', entered);
+          opts.headers = hdrs;
+          resp = await __rawFetch(input, opts);
+        }
+      }
+      return resp;
+    };
+
     let deviceStatus = { widthPt: 0, heightPt: 0, scale: 3, loaded: false };
     let allNodes = [];
     let nodesByUid = {};
@@ -1294,7 +1653,8 @@ final class LocalServer: ObservableObject {
         const img = document.getElementById('screenImg');
         img.onload = () => { onScreenImgLoaded(); resolve(); };
         img.onerror = () => resolve();
-        img.src = '/api/screenshot?q=0.68&t=' + Date.now();
+        const tokParam = __iautoToken ? ('&token=' + encodeURIComponent(__iautoToken)) : '';
+        img.src = '/api/screenshot?q=0.68&t=' + Date.now() + tokParam;
       });
     }
 

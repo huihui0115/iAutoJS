@@ -9,6 +9,7 @@ import Combine
 import CoreGraphics
 import CoreLocation
 import CoreMedia
+import CoreText
 import CoreVideo
 import Foundation
 import SwiftUI
@@ -60,8 +61,10 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     var isScriptRunningProvider: (() -> Bool)?
 
     private let stateLock = NSLock()
+    private let audioQueue = DispatchQueue(label: "com.iautojs.keepalive.audio", qos: .utility)
     private var audioWanted: Bool = false
     private var locationWanted: Bool = false
+    private var bannerSnapshot: String = "待命"
     private var silentPlayer: AVAudioPlayer?
     private var audioWatchdogTimer: DispatchSourceTimer?
     private var locationManager: CLLocationManager?
@@ -72,6 +75,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     private var renderTimer: DispatchSourceTimer?
     private let renderQueue = DispatchQueue(label: "com.iautojs.pip.render", qos: .utility)
     private var lastRenderedSignature: String = ""
+    private var pixelBufferPool: CVPixelBufferPool?
 
     private static let sharedTimeFormatter: DateFormatter = {
         let fmt = DateFormatter()
@@ -116,12 +120,15 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         audioWanted = enabled
         stateLock.unlock()
 
-        if enabled {
-            startSilentAudio(rebuildPlayer: false)
-            startAudioWatchdogIfNeeded()
-        } else {
-            stopAudioWatchdog()
-            stopSilentAudio()
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            if enabled {
+                self.startSilentAudioOnAudioQueue(rebuildPlayer: false)
+                self.startAudioWatchdogOnAudioQueueIfNeeded()
+            } else {
+                self.stopAudioWatchdogOnAudioQueue()
+                self.stopSilentAudioOnAudioQueue()
+            }
         }
     }
 
@@ -143,7 +150,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         }
     }
 
-    private func startSilentAudio(rebuildPlayer: Bool) {
+    private func startSilentAudioOnAudioQueue(rebuildPlayer: Bool) {
         _ = configureAudioSession()
         if rebuildPlayer {
             silentPlayer?.stop()
@@ -177,7 +184,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         }
     }
 
-    private func stopSilentAudio() {
+    private func stopSilentAudioOnAudioQueue() {
         silentPlayer?.stop()
         silentPlayer = nil
         endTransientBackgroundShield()
@@ -185,17 +192,17 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         LogStore.shared.info("后台无声保活已关闭")
     }
 
-    /// 每 2.5 秒巡检音频播放状态：解决 TikTok 从直播间/拍摄页退出后不发送 Interruption.ended 导致后台挂起的顽疾
-    private func startAudioWatchdogIfNeeded() {
+    /// 每 2.5 秒在串行 audioQueue 巡检音频播放状态：彻底消除与主线程并发访问 AVAudioPlayer 的 EXC_BAD_ACCESS
+    private func startAudioWatchdogOnAudioQueueIfNeeded() {
         guard audioWatchdogTimer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let timer = DispatchSource.makeTimerSource(queue: audioQueue)
         timer.schedule(deadline: .now() + 2.5, repeating: 2.5)
         timer.setEventHandler { [weak self] in
             guard let self = self, self.isAudioWanted else { return }
             if self.silentPlayer?.isPlaying != true {
                 if self.configureAudioSession() {
                     if self.silentPlayer == nil {
-                        self.startSilentAudio(rebuildPlayer: true)
+                        self.startSilentAudioOnAudioQueue(rebuildPlayer: true)
                     } else {
                         self.silentPlayer?.play()
                     }
@@ -210,7 +217,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         audioWatchdogTimer = timer
     }
 
-    private func stopAudioWatchdog() {
+    private func stopAudioWatchdogOnAudioQueue() {
         audioWatchdogTimer?.cancel()
         audioWatchdogTimer = nil
     }
@@ -227,11 +234,14 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             // 前台 App 独占抢占音频通道（如电话或录音）瞬间，立即开启后台瞬态护盾续命
             beginTransientBackgroundShield(reason: "AudioInterrupted")
         case .ended:
-            _ = configureAudioSession()
-            silentPlayer?.play()
-            if silentPlayer?.isPlaying == true {
-                endTransientBackgroundShield()
-                DispatchQueue.main.async { self.isBackgroundAudioActive = true }
+            audioQueue.async { [weak self] in
+                guard let self = self, self.isAudioWanted else { return }
+                _ = self.configureAudioSession()
+                self.silentPlayer?.play()
+                if self.silentPlayer?.isPlaying == true {
+                    self.endTransientBackgroundShield()
+                    DispatchQueue.main.async { self.isBackgroundAudioActive = true }
+                }
             }
         @unknown default:
             break
@@ -241,14 +251,19 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     @objc private func handleMediaServicesReset(_ notification: Notification) {
         guard isAudioWanted else { return }
         LogStore.shared.warn("检测到系统 mediaserverd 重置，正在自动重建后台保活音频通道...")
-        startSilentAudio(rebuildPlayer: true)
+        audioQueue.async { [weak self] in
+            self?.startSilentAudioOnAudioQueue(rebuildPlayer: true)
+        }
     }
 
     @objc private func handleDidEnterBackground(_ notification: Notification) {
         guard isAudioWanted || (isScriptRunningProvider?() ?? false) else { return }
         beginTransientBackgroundShield(reason: "EnterBackgroundRelay")
-        if isAudioWanted && silentPlayer?.isPlaying != true {
-            startSilentAudio(rebuildPlayer: false)
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.isAudioWanted && self.silentPlayer?.isPlaying != true {
+                self.startSilentAudioOnAudioQueue(rebuildPlayer: false)
+            }
         }
     }
 
@@ -405,6 +420,9 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     // MARK: - 第四重：零空转画中画 PiP 实时日志悬浮窗（未开启 PiP 时 0% CPU / 0 字节显存分配）
 
     func updateStatusBanner(_ text: String) {
+        stateLock.lock()
+        bannerSnapshot = text
+        stateLock.unlock()
         DispatchQueue.main.async {
             self.statusBanner = text
             if self.isPiPActive {
@@ -488,13 +506,39 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         }
     }
 
+    private func obtainReusablePixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        if pixelBufferPool == nil {
+            let poolAttrs: [CFString: Any] = [kCVPixelBufferPoolMinimumBufferCountKey: 2]
+            let pbAttrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey: width,
+                kCVPixelBufferHeightKey: height,
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:]
+            ]
+            var poolOut: CVPixelBufferPool?
+            CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs as CFDictionary, pbAttrs as CFDictionary, &poolOut)
+            pixelBufferPool = poolOut
+        }
+        if let pool = pixelBufferPool {
+            var pb: CVPixelBuffer?
+            if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) == kCVReturnSuccess, let pb = pb {
+                return pb
+            }
+        }
+        return nil
+    }
+
     private func renderAndEnqueueOnQueue(force: Bool) {
         guard let layer = displayLayer else { return }
         let width = 560
         let height = 220
 
         let running = isScriptRunningProvider?() ?? false
-        let banner = statusBanner
+        stateLock.lock()
+        let banner = bannerSnapshot
+        stateLock.unlock()
         let recentLogs = LogStore.shared.snapshot(limit: 4)
         let timeStr = Self.sharedTimeFormatter.string(from: Date())
         let lastSeq = recentLogs.last?.seq ?? 0
@@ -507,6 +551,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
 
         autoreleasepool {
             guard let pixelBuffer = Self.drawDashboardPixelBuffer(
+                reusableBuffer: obtainReusablePixelBuffer(width: width, height: height),
                 width: width,
                 height: height,
                 isRunning: running,
@@ -527,7 +572,35 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         }
     }
 
+    /// 纯线程安全 CoreGraphics + CoreText 渲染（零 UIKit 非主线程 NSString.draw 调用，7x24h 开启 PiP 零崩溃 + 复用 CVPixelBufferPool）
+    private static func drawCoreTextLine(
+        _ text: String,
+        in ctx: CGContext,
+        x: CGFloat,
+        topY: CGFloat,
+        maxWidth: CGFloat,
+        canvasHeight: CGFloat,
+        font: CTFont,
+        color: CGColor
+    ) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color
+        ]
+        let attrStr = NSAttributedString(string: text, attributes: attrs)
+        let fullLine = CTLineCreateWithAttributedString(attrStr)
+        let truncToken = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attrs))
+        let line = CTLineCreateTruncatedLine(fullLine, Double(maxWidth), .end, truncToken) ?? fullLine
+
+        let ascent = CTFontGetAscent(font)
+        let baselineY = canvasHeight - topY - ascent
+        ctx.textMatrix = .identity
+        ctx.textPosition = CGPoint(x: x, y: baselineY)
+        CTLineDraw(line, ctx)
+    }
+
     private static func drawDashboardPixelBuffer(
+        reusableBuffer: CVPixelBuffer?,
         width: Int,
         height: Int,
         isRunning: Bool,
@@ -535,21 +608,27 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         timeStr: String,
         logs: [LogEntry]
     ) -> CVPixelBuffer? {
-        let attrs: [CFString: Any] = [
-            kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-            kCVPixelBufferIOSurfacePropertiesKey: [:]
-        ]
-        var pbOut: CVPixelBuffer?
-        let status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            width,
-            height,
-            kCVPixelFormatType_32BGRA,
-            attrs as CFDictionary,
-            &pbOut
-        )
-        guard status == kCVReturnSuccess, let pb = pbOut else { return nil }
+        let pb: CVPixelBuffer
+        if let reused = reusableBuffer {
+            pb = reused
+        } else {
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:]
+            ]
+            var pbOut: CVPixelBuffer?
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                width,
+                height,
+                kCVPixelFormatType_32BGRA,
+                attrs as CFDictionary,
+                &pbOut
+            )
+            guard status == kCVReturnSuccess, let created = pbOut else { return nil }
+            pb = created
+        }
 
         CVPixelBufferLockBaseAddress(pb, [])
         defer { CVPixelBufferUnlockBaseAddress(pb, []) }
@@ -569,69 +648,62 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             bitmapInfo: bitmapInfo
         ) else { return nil }
 
-        ctx.translateBy(x: 0, y: CGFloat(height))
-        ctx.scaleBy(x: 1.0, y: -1.0)
+        let ch = CGFloat(height)
+        let cw = CGFloat(width)
 
-        UIGraphicsPushContext(ctx)
-        defer { UIGraphicsPopContext() }
+        // 背景填充（注意 CoreGraphics 原点在左下角）
+        ctx.setFillColor(red: 0.05, green: 0.07, blue: 0.10, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: cw, height: ch))
 
-        let fullRect = CGRect(x: 0, y: 0, width: width, height: height)
-        UIColor(red: 0.05, green: 0.07, blue: 0.10, alpha: 1.0).setFill()
-        UIRectFill(fullRect)
+        // 顶部状态栏 (高 42)
+        if isRunning {
+            ctx.setFillColor(red: 0.08, green: 0.32, blue: 0.18, alpha: 1.0)
+        } else {
+            ctx.setFillColor(red: 0.11, green: 0.15, blue: 0.21, alpha: 1.0)
+        }
+        ctx.fill(CGRect(x: 0, y: ch - 42, width: cw, height: 42))
 
-        let headerRect = CGRect(x: 0, y: 0, width: width, height: 42)
-        (isRunning
-            ? UIColor(red: 0.08, green: 0.32, blue: 0.18, alpha: 1.0)
-            : UIColor(red: 0.11, green: 0.15, blue: 0.21, alpha: 1.0)).setFill()
-        UIRectFill(headerRect)
+        if isRunning {
+            ctx.setFillColor(red: 0.25, green: 0.85, blue: 0.42, alpha: 1.0)
+        } else {
+            ctx.setFillColor(red: 0.55, green: 0.60, blue: 0.68, alpha: 1.0)
+        }
+        ctx.fillEllipse(in: CGRect(x: 14, y: ch - 28, width: 14, height: 14))
 
-        let dotColor = isRunning
-            ? UIColor(red: 0.25, green: 0.85, blue: 0.42, alpha: 1.0)
-            : UIColor(red: 0.55, green: 0.60, blue: 0.68, alpha: 1.0)
-        dotColor.setFill()
-        UIBezierPath(ovalIn: CGRect(x: 14, y: 14, width: 14, height: 14)).fill()
+        let titleFont = CTFontCreateUIFontForLanguage(.emphasizedSystem, 16.5, nil) ?? CTFontCreateWithName("Helvetica-Bold" as CFString, 16.5, nil)
+        let monoFont = CTFontCreateWithName("Menlo-Regular" as CFString, 14.0, nil)
+        let whiteCG = CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 1.0])!
+        let subGrayCG = CGColor(colorSpace: colorSpace, components: [0.78, 0.78, 0.78, 1.0])!
 
         let titleText = isRunning ? "iAutoJS 运行中 · \(banner)" : "iAutoJS 待命 · \(banner)"
-        let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.boldSystemFont(ofSize: 17),
-            .foregroundColor: UIColor.white
-        ]
-        (titleText as NSString).draw(in: CGRect(x: 36, y: 10, width: width - 150, height: 24), withAttributes: titleAttrs)
+        drawCoreTextLine(titleText, in: ctx, x: 36, topY: 11, maxWidth: cw - 142, canvasHeight: ch, font: titleFont, color: whiteCG)
+        drawCoreTextLine(timeStr, in: ctx, x: cw - 92, topY: 13, maxWidth: 82, canvasHeight: ch, font: monoFont, color: subGrayCG)
 
-        let timeAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.monospacedSystemFont(ofSize: 14, weight: .medium),
-            .foregroundColor: UIColor(white: 0.78, alpha: 1.0)
-        ]
-        (timeStr as NSString).draw(in: CGRect(x: width - 96, y: 12, width: 84, height: 22), withAttributes: timeAttrs)
-
-        var yOffset: CGFloat = 52
+        var yOffset: CGFloat = 54
         if logs.isEmpty {
-            let emptyAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 15),
-                .foregroundColor: UIColor(white: 0.55, alpha: 1.0)
-            ]
-            ("等待脚本输出实时日志（点击暂停按钮可紧急停止脚本）" as NSString)
-                .draw(in: CGRect(x: 14, y: CGFloat(yOffset + 20), width: CGFloat(width - 28), height: 30), withAttributes: emptyAttrs)
+            let emptyCG = CGColor(colorSpace: colorSpace, components: [0.58, 0.60, 0.65, 1.0])!
+            drawCoreTextLine(
+                "等待脚本输出实时日志（点击暂停按钮可紧急停止脚本）",
+                in: ctx,
+                x: 14,
+                topY: yOffset + 22,
+                maxWidth: cw - 28,
+                canvasHeight: ch,
+                font: monoFont,
+                color: emptyCG
+            )
         } else {
             for entry in logs {
-                let color: UIColor
+                let comps: [CGFloat]
                 switch entry.level {
-                case "ERROR": color = UIColor(red: 0.98, green: 0.35, blue: 0.33, alpha: 1.0)
-                case "WARN": color = UIColor(red: 0.92, green: 0.70, blue: 0.22, alpha: 1.0)
-                case "JS": color = UIColor(red: 0.42, green: 0.75, blue: 1.0, alpha: 1.0)
-                default: color = UIColor(white: 0.88, alpha: 1.0)
+                case "ERROR": comps = [0.98, 0.35, 0.33, 1.0]
+                case "WARN": comps = [0.92, 0.70, 0.22, 1.0]
+                case "JS": comps = [0.42, 0.75, 1.0, 1.0]
+                default: comps = [0.88, 0.88, 0.88, 1.0]
                 }
+                let lineCG = CGColor(colorSpace: colorSpace, components: comps)!
                 let line = "[\(entry.timestamp.prefix(8))] \(entry.message)"
-                let lineAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.monospacedSystemFont(ofSize: 14.5, weight: .regular),
-                    .foregroundColor: color
-                ]
-                (line as NSString).draw(
-                    with: CGRect(x: 14, y: yOffset, width: CGFloat(width - 28), height: 36),
-                    options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                    attributes: lineAttrs,
-                    context: nil
-                )
+                drawCoreTextLine(line, in: ctx, x: 14, topY: yOffset, maxWidth: cw - 28, canvasHeight: ch, font: monoFont, color: lineCG)
                 yOffset += 38
             }
         }

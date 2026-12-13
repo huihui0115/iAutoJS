@@ -14,10 +14,12 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import mimetypes
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -31,6 +33,32 @@ from typing import Any, Dict, Optional
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PACKAGES_ROOT = PROJECT_ROOT / "server_packages"
+MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
+WS_READ_TIMEOUT_SEC = 75.0
+_ANSI_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _sanitize_log_str(val: Any, max_len: int = 360) -> str:
+    s = _ANSI_CTRL_RE.sub("", str(val if val is not None else ""))
+    return s[:max_len]
+
+
+def _verify_request_token(raw_path: str, headers: Dict[str, str], expected_token: str) -> bool:
+    if not expected_token:
+        return True
+    provided = headers.get("x-iauto-token", "").strip()
+    if not provided:
+        auth = headers.get("authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+    if not provided and "?" in raw_path:
+        qs = urllib.parse.parse_qs(raw_path.split("?", 1)[1])
+        tok_list = qs.get("token")
+        if tok_list:
+            provided = str(tok_list[0]).strip()
+    if not provided:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected_token.encode("utf-8"))
 
 
 class ConnectedAgent:
@@ -41,6 +69,11 @@ class ConnectedAgent:
         self.alias = ""
         self.info: Dict[str, Any] = {}
         self.last_seen = time.time()
+        self.send_lock = asyncio.Lock()
+
+    async def send_frame_locked(self, opcode: int, payload: bytes) -> None:
+        async with self.send_lock:
+            await ws_send_frame(self.writer, opcode=opcode, payload=payload)
 
     async def send_json(self, msg_type: str, payload: Dict[str, Any], msg_id: Optional[str] = None) -> None:
         env = {
@@ -51,24 +84,30 @@ class ConnectedAgent:
             "payload": payload,
         }
         raw = json.dumps(env, ensure_ascii=False).encode("utf-8")
-        await ws_send_frame(self.writer, opcode=0x1, payload=raw)
+        await self.send_frame_locked(opcode=0x1, payload=raw)
 
 
 AGENTS: Dict[str, ConnectedAgent] = {}
 
 
-async def ws_read_frame(reader: asyncio.StreamReader) -> Optional[tuple[int, bytes]]:
-    hdr = await reader.readexactly(2)
+async def ws_read_frame(
+    reader: asyncio.StreamReader,
+    max_frame_bytes: int = MAX_WS_FRAME_BYTES,
+    timeout_sec: float = WS_READ_TIMEOUT_SEC,
+) -> Optional[tuple[int, bytes]]:
+    hdr = await asyncio.wait_for(reader.readexactly(2), timeout=timeout_sec)
     b1, b2 = hdr[0], hdr[1]
     opcode = b1 & 0x0F
     masked = (b2 & 0x80) != 0
     length = b2 & 0x7F
     if length == 126:
-        length = struct.unpack("!H", await reader.readexactly(2))[0]
+        length = struct.unpack("!H", await asyncio.wait_for(reader.readexactly(2), timeout=10.0))[0]
     elif length == 127:
-        length = struct.unpack("!Q", await reader.readexactly(8))[0]
-    mask_key = await reader.readexactly(4) if masked else b""
-    data = bytearray(await reader.readexactly(length))
+        length = struct.unpack("!Q", await asyncio.wait_for(reader.readexactly(8), timeout=10.0))[0]
+    if length > max_frame_bytes:
+        raise ValueError(f"WebSocket 帧长度超出安全上限 ({length} > {max_frame_bytes})")
+    mask_key = await asyncio.wait_for(reader.readexactly(4), timeout=10.0) if masked else b""
+    data = bytearray(await asyncio.wait_for(reader.readexactly(length), timeout=30.0))
     if masked:
         for i in range(length):
             data[i] ^= mask_key[i & 3]
@@ -98,7 +137,7 @@ async def send_http_response(
         f"HTTP/1.1 {status}\r\n"
         f"Content-Type: {content_type}\r\n"
         f"Content-Length: {len(body)}\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
         "Connection: close\r\n\r\n"
     ).encode("utf-8")
     writer.write(hdr + body)
@@ -113,7 +152,7 @@ def list_hosted_packages(packages_dir: Path) -> list[Dict[str, Any]]:
         mf = sub / "manifest.json"
         if sub.is_dir() and mf.is_file():
             try:
-                items.append(json.loads(mf.read_text(encoding="utf-8")))
+                items.append(json.loads(mf.read_text(encoding="utf-8-sig")))
             except Exception:
                 pass
     return items
@@ -122,24 +161,35 @@ def list_hosted_packages(packages_dir: Path) -> list[Dict[str, Any]]:
 async def handle_plain_http(
     method: str,
     raw_path: str,
+    headers: Dict[str, str],
     writer: asyncio.StreamWriter,
     packages_dir: Path,
+    auth_token: str = "",
 ) -> None:
     parsed_path = urllib.parse.unquote(raw_path.split("?", 1)[0])
+    is_authed = _verify_request_token(raw_path, headers, auth_token)
 
     if method == "GET" and parsed_path in ("/", "/status"):
         pkgs = list_hosted_packages(packages_dir)
-        info = {
+        info: Dict[str, Any] = {
             "ok": True,
             "service": "iAutoJS Package & Cloud Server v0.5.0",
+            "authRequired": bool(auth_token),
             "onlineDevices": len(AGENTS),
-            "hostedPackages": [
+            "hostedPackageCount": len(pkgs),
+        }
+        if is_authed:
+            info["hostedPackages"] = [
                 {"code": p.get("code"), "name": p.get("name"), "version": p.get("version")}
                 for p in pkgs
-            ],
-        }
+            ]
         body = json.dumps(info, ensure_ascii=False, indent=2).encode("utf-8")
         await send_http_response(writer, "200 OK", "application/json; charset=utf-8", body)
+        return
+
+    if not is_authed:
+        err = json.dumps({"ok": False, "error": "Unauthorized: invalid or missing server token"}, ensure_ascii=False).encode("utf-8")
+        await send_http_response(writer, "401 Unauthorized", "application/json; charset=utf-8", err)
         return
 
     if method == "GET" and parsed_path in ("/packages", "/packages/"):
@@ -150,10 +200,19 @@ async def handle_plain_http(
 
     if method == "GET" and parsed_path.startswith("/packages/"):
         rel = parsed_path[len("/packages/") :].strip("/")
+        if not rel or "\x00" in rel:
+            err = json.dumps({"ok": False, "error": "非法路径请求"}, ensure_ascii=False).encode("utf-8")
+            await send_http_response(writer, "400 Bad Request", "application/json; charset=utf-8", err)
+            return
         root_resolved = packages_dir.resolve()
         candidate = (root_resolved / rel).resolve()
-        if not str(candidate).startswith(str(root_resolved)) or not candidate.is_file():
-            err = json.dumps({"ok": False, "error": f"未找到脚本包文件: {rel}"}, ensure_ascii=False).encode("utf-8")
+        try:
+            candidate.relative_to(root_resolved)
+            in_root = True
+        except ValueError:
+            in_root = False
+        if not in_root or not candidate.is_file():
+            err = json.dumps({"ok": False, "error": f"未找到脚本包文件: {_sanitize_log_str(rel, 80)}"}, ensure_ascii=False).encode("utf-8")
             await send_http_response(writer, "404 Not Found", "application/json; charset=utf-8", err)
             return
 
@@ -165,7 +224,7 @@ async def handle_plain_http(
             ctype = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
 
         raw_bytes = candidate.read_bytes()
-        print(f"📦 [脚本包下载] GET /packages/{rel} ({len(raw_bytes)} bytes)")
+        print(f"📦 [脚本包下载] GET /packages/{_sanitize_log_str(rel, 120)} ({len(raw_bytes)} bytes)")
         await send_http_response(writer, "200 OK", ctype, raw_bytes)
         return
 
@@ -176,11 +235,15 @@ async def handle_client(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     packages_dir: Path,
+    auth_token: str = "",
 ) -> None:
-    peer = str(writer.get_extra_info("peername"))
+    peer = _sanitize_log_str(writer.get_extra_info("peername"), 80)
     agent = ConnectedAgent(writer, peer)
     try:
-        req_block = await reader.readuntil(b"\r\n\r\n")
+        req_block = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=15.0)
+        if len(req_block) > 32768:
+            await send_http_response(writer, "431 Request Header Fields Too Large", "text/plain; charset=utf-8", b"Header Too Large")
+            return
         lines = req_block.decode("utf-8", errors="replace").split("\r\n")
         req_parts = (lines[0] if lines else "GET / HTTP/1.1").split(" ")
         method = req_parts[0].upper() if len(req_parts) >= 1 else "GET"
@@ -194,7 +257,12 @@ async def handle_client(
 
         ws_key = headers.get("sec-websocket-key")
         if not ws_key:
-            await handle_plain_http(method, raw_path, writer, packages_dir)
+            await handle_plain_http(method, raw_path, headers, writer, packages_dir, auth_token=auth_token)
+            return
+
+        if not _verify_request_token(raw_path, headers, auth_token):
+            err = json.dumps({"ok": False, "error": "Unauthorized WebSocket handshake"}, ensure_ascii=False).encode("utf-8")
+            await send_http_response(writer, "401 Unauthorized", "application/json; charset=utf-8", err)
             return
 
         accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
@@ -219,7 +287,7 @@ async def handle_client(
             if opcode == 0x8:
                 break
             if opcode == 0x9:
-                await ws_send_frame(writer, 0xA, data)
+                await agent.send_frame_locked(0xA, data[:125])
                 continue
             if opcode == 0x2:
                 if len(data) > 16 and data[:4] == b"IAJS":
@@ -229,36 +297,39 @@ async def handle_client(
                 continue
             if opcode == 0x1:
                 msg = json.loads(data.decode("utf-8"))
-                mtype = msg.get("type")
+                mtype = _sanitize_log_str(msg.get("type"), 64)
                 payload = msg.get("payload") or {}
                 if mtype == "agent.register":
-                    agent.device_id = str(payload.get("deviceId") or msg.get("deviceId") or peer)
-                    agent.alias = str(payload.get("alias") or agent.device_id)
+                    agent.device_id = _sanitize_log_str(payload.get("deviceId") or msg.get("deviceId") or peer, 80)
+                    agent.alias = _sanitize_log_str(payload.get("alias") or agent.device_id, 64)
                     agent.info = payload
                     AGENTS[agent.device_id] = agent
                     hp = payload.get("health") or {}
                     print(
                         f"\n✅ [设备上线] {agent.alias} ({agent.device_id}) | "
-                        f"{hp.get('modelName') or payload.get('machine')} iOS {payload.get('systemVersion')} | "
-                        f"内存={hp.get('footprintMB')}MB 电量={hp.get('battery')}% | IP={payload.get('wifiIP')}"
+                        f"{_sanitize_log_str(hp.get('modelName') or payload.get('machine'), 48)} iOS {_sanitize_log_str(payload.get('systemVersion'), 24)} | "
+                        f"内存={_sanitize_log_str(hp.get('footprintMB'), 16)}MB 电量={_sanitize_log_str(hp.get('battery'), 16)}% | IP={_sanitize_log_str(payload.get('wifiIP'), 48)}"
                     )
                 elif mtype == "agent.heartbeat":
                     hp = payload.get("health") or {}
                     print(
-                        f"💓 [心跳] {agent.alias}: 运行中={payload.get('jsRunning')} "
-                        f"内存={hp.get('footprintMB')}MB 温度={hp.get('thermalState')} 前台={payload.get('foregroundApp')}"
+                        f"💓 [心跳] {agent.alias}: 运行中={bool(payload.get('jsRunning'))} "
+                        f"内存={_sanitize_log_str(hp.get('footprintMB'), 16)}MB 温度={_sanitize_log_str(hp.get('thermalState'), 24)} 前台={_sanitize_log_str(payload.get('foregroundApp'), 64)}"
                     )
                 elif mtype == "log.batch":
-                    for item in payload.get("items") or []:
-                        print(f"📜 [{agent.alias}] [{item.get('ts')}] [{item.get('level')}] {item.get('msg')}")
+                    for item in (payload.get("items") or [])[:200]:
+                        print(
+                            f"📜 [{agent.alias}] [{_sanitize_log_str(item.get('ts'), 24)}] "
+                            f"[{_sanitize_log_str(item.get('level'), 12)}] {_sanitize_log_str(item.get('msg'), 500)}"
+                        )
                 elif mtype == "human.required":
-                    print(f"⚠️ [人工接管请求] {agent.alias}: 原因={payload.get('reason')} (输入 `resume` 放行)")
+                    print(f"⚠️ [人工接管请求] {agent.alias}: 原因={_sanitize_log_str(payload.get('reason'), 160)} (输入 `resume` 放行)")
                 else:
-                    print(f"📩 [{agent.alias or peer}] {mtype}: {json.dumps(payload, ensure_ascii=False)[:240]}")
-    except (asyncio.IncompleteReadError, ConnectionResetError):
+                    print(f"📩 [{agent.alias or peer}] {mtype}: {_sanitize_log_str(json.dumps(payload, ensure_ascii=False), 240)}")
+    except (asyncio.IncompleteReadError, asyncio.TimeoutError, asyncio.LimitOverrunError, ConnectionResetError):
         pass
     except Exception as exc:
-        print(f"[连接断开] {peer}: {exc}")
+        print(f"[连接断开] {peer}: {_sanitize_log_str(exc, 160)}")
     finally:
         if agent.device_id and AGENTS.get(agent.device_id) is agent:
             del AGENTS[agent.device_id]
@@ -326,9 +397,20 @@ def _normalize_ip_str(raw_ip: str) -> str:
         return clean
 
 
-def _is_allowed_relay_target(peer_ip_str: str, target_ip_str: str, target_port: int) -> bool:
-    """安全边界：仅允许反射回请求手机自身 IP 或局域网私网设备端口，严禁转发公网或服务器敏感端口"""
-    if target_port <= 0 or target_port > 65535:
+def _is_allowed_relay_target(
+    peer_ip_str: str,
+    target_ip_str: str,
+    target_port: int,
+    allow_lan_relay: bool = False,
+) -> bool:
+    """
+    安全边界：
+    1. 目标端口严格限定为 iOS 系统配对与 CoreDevice 隧道端口（lockdownd:62078 或 remotepairing/CDTunnel:49152~65535），
+       彻底封堵借 :9101 探测或连接手机 :8900 Web Studio 及内网 SSH/SMB/Redis/MySQL/HTTP 等业务端口！
+    2. 默认仅允许反射回发起请求的这台手机自身 IP (`norm_target == norm_peer`)；
+       仅当显式开启 `--allow-lan-relay`（跨子网 NAT 机房）时放行私网设备且仍严格限制上述苹果系统配对端口。
+    """
+    if not (target_port == 62078 or 49152 <= target_port <= 65535):
         return False
     norm_peer = _normalize_ip_str(peer_ip_str)
     norm_target = _normalize_ip_str(target_ip_str)
@@ -340,8 +422,7 @@ def _is_allowed_relay_target(peer_ip_str: str, target_ip_str: str, target_port: 
         return False
     if norm_target == norm_peer:
         return True
-    # 兼容多子网/路由器 NAT 下的局域网群控手机反射，但禁止访问公网及常见宿主机管理端口
-    if t_ip.is_private and target_port not in (22, 135, 139, 445, 3389, 9100, 9101):
+    if allow_lan_relay and t_ip.is_private:
         return True
     return False
 
@@ -367,6 +448,7 @@ async def handle_self_activate_relay_client(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     quiet: bool = False,
+    allow_lan_relay: bool = False,
 ) -> None:
     """
     iOS 17.4 ~ iOS 27+ 零插线重开自激活单端口 SOCKS5 反射器 (:9101)
@@ -412,9 +494,9 @@ async def handle_self_activate_relay_client(
 
         target_port = struct.unpack("!H", await asyncio.wait_for(reader.readexactly(2), timeout=4.0))[0]
 
-        if not _is_allowed_relay_target(peer_ip, target_ip, target_port):
+        if not _is_allowed_relay_target(peer_ip, target_ip, target_port, allow_lan_relay=allow_lan_relay):
             if not quiet:
-                print(f"⚠️ [反射拦截] 拒绝非本机自激活目标: {peer_ip} -> {target_ip}:{target_port}")
+                print(f"⚠️ [反射拦截] 拒绝非授权目标或端口: {_sanitize_log_str(peer_ip, 48)} -> {_sanitize_log_str(target_ip, 64)}:{target_port}")
             writer.write(b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00")
             await writer.drain()
             return
@@ -506,9 +588,9 @@ def ensure_relay_daemon_in_background(relay_port: int = 9101) -> bool:
     return is_local_port_listening(relay_port)
 
 
-async def relay_only_async(host: str, relay_port: int, quiet: bool = False) -> None:
+async def relay_only_async(host: str, relay_port: int, quiet: bool = False, allow_lan_relay: bool = False) -> None:
     relay_srv = await asyncio.start_server(
-        lambda r, w: handle_self_activate_relay_client(r, w, quiet=quiet),
+        lambda r, w: handle_self_activate_relay_client(r, w, quiet=quiet, allow_lan_relay=allow_lan_relay),
         host,
         relay_port,
     )
@@ -518,10 +600,18 @@ async def relay_only_async(host: str, relay_port: int, quiet: bool = False) -> N
         await relay_srv.serve_forever()
 
 
-async def main_async(host: str, port: int, relay_port: int, packages_dir: Path, no_repl: bool = False) -> None:
+async def main_async(
+    host: str,
+    port: int,
+    relay_port: int,
+    packages_dir: Path,
+    no_repl: bool = False,
+    auth_token: str = "",
+    allow_lan_relay: bool = False,
+) -> None:
     packages_dir.mkdir(parents=True, exist_ok=True)
     server = await asyncio.start_server(
-        lambda r, w: handle_client(r, w, packages_dir),
+        lambda r, w: handle_client(r, w, packages_dir, auth_token=auth_token),
         host,
         port,
     )
@@ -529,7 +619,7 @@ async def main_async(host: str, port: int, relay_port: int, packages_dir: Path, 
     relay_status = f"已在后台守护运行 (:{relay_port})"
     try:
         relay_srv = await asyncio.start_server(
-            lambda r, w: handle_self_activate_relay_client(r, w, quiet=False),
+            lambda r, w: handle_self_activate_relay_client(r, w, quiet=False, allow_lan_relay=allow_lan_relay),
             host,
             relay_port,
         )
@@ -538,11 +628,13 @@ async def main_async(host: str, port: int, relay_port: int, packages_dir: Path, 
         pass
 
     pkgs = list_hosted_packages(packages_dir)
+    auth_desc = "已启用 Token 鉴权保护" if auth_token else "开放模式 (公网部署建议加 --token <口令>)"
     print("==========================================================================")
     print(f" ☁️ iAutoJS v0.5.0 脚本包编号下载 & 云控 & 无线自激活反射服务器已启动！")
     print(f" 📦 手机输编号下载地址 : http://<服务器IP>:{port}  (托管目录: {packages_dir}, 现有 {len(pkgs)} 个包)")
     print(f" 🔗 手机群控 WebSocket : ws://<服务器IP>:{port}/ws/v1/agent")
-    print(f" ⚡ 杀后台无线自激活镜 : {relay_status} (同Wi-Fi重开App 1秒自动激活)")
+    print(f" 🔒 服务端访问鉴权模式 : {auth_desc}")
+    print(f" ⚡ 杀后台无线自激活镜 : {relay_status} (仅限苹果配对端口反射)")
     print("==========================================================================")
     if not no_repl:
         asyncio.create_task(interactive_console(packages_dir))
@@ -561,6 +653,8 @@ def main() -> int:
     ap.add_argument("--relay-port", type=int, default=9101, help="iOS 17.4~27 无线重开自激活单端口 SOCKS5 反射端口")
     ap.add_argument("--relay-only", action="store_true", help="仅运行轻量无线自激活反射服务 (:9101)")
     ap.add_argument("--ensure-relay-daemon", action="store_true", help="确保后台 :9101 自激活反射守护已启动并立即退出")
+    ap.add_argument("--allow-lan-relay", action="store_true", help="允许跨子网私网设备通过 :9101 反射苹果配对端口 (49152~65535/62078)")
+    ap.add_argument("--token", default=os.environ.get("IAUTO_CLOUD_TOKEN", "").strip(), help="可选：云控与脚本包下载访问 Token（也可设环境变量 IAUTO_CLOUD_TOKEN）")
     ap.add_argument("--quiet", action="store_true", help="静默运行不输出日志")
     ap.add_argument("--packages-dir", default=str(PACKAGES_ROOT), help="托管打包脚本文件夹的根目录")
     ap.add_argument("--no-repl", action="store_true", help="后台守护模式（不读取交互式 stdin）")
@@ -570,7 +664,7 @@ def main() -> int:
         return 0 if ok else 1
     try:
         if args.relay_only:
-            asyncio.run(relay_only_async(args.host, args.relay_port, quiet=args.quiet))
+            asyncio.run(relay_only_async(args.host, args.relay_port, quiet=args.quiet, allow_lan_relay=args.allow_lan_relay))
         else:
             asyncio.run(
                 main_async(
@@ -579,6 +673,8 @@ def main() -> int:
                     args.relay_port,
                     Path(args.packages_dir).resolve(),
                     no_repl=args.no_repl,
+                    auth_token=args.token.strip(),
+                    allow_lan_relay=args.allow_lan_relay,
                 )
             )
     except KeyboardInterrupt:

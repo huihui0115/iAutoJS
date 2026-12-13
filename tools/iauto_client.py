@@ -13,6 +13,7 @@ import base64
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -34,10 +35,10 @@ _DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}
 def load_connection_config() -> Dict[str, Any]:
     if CONFIG_FILE.exists():
         try:
-            return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            return json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
         except Exception:
             pass
-    return {"mode": "auto", "wifiHost": "", "port": 8900, "usbLocalPort": 18900}
+    return {"mode": "auto", "wifiHost": "", "port": 8900, "usbLocalPort": 18900, "apiToken": ""}
 
 
 def save_connection_config(cfg: Dict[str, Any]) -> None:
@@ -45,13 +46,31 @@ def save_connection_config(cfg: Dict[str, Any]) -> None:
     CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _http_status_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
+def _is_local_port_occupied(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def _pick_ephemeral_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _http_status_reachable(host: str, port: int, timeout: float = 1.0, api_token: str = "") -> bool:
     """真实探测 HTTP /api/status JSON 响应，避免拔掉数据线后残留僵尸 usbmux forward 端口假活"""
     if not host or port <= 0:
         return False
     url = f"http://{host}:{port}/api/status"
+    headers: Dict[str, str] = {}
+    tok = api_token or os.environ.get("IAUTO_API_TOKEN", "").strip()
+    if tok:
+        headers["X-IAuto-Token"] = tok
     try:
-        req = urllib.request.Request(url, method="GET")
+        req = urllib.request.Request(url, headers=headers, method="GET")
         with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return False
@@ -103,20 +122,33 @@ def _detect_usb_udid() -> Optional[str]:
 
 
 def _strip_js_comments(code: str) -> str:
-    # 移除多行注释与单行注释，保留字符串字面量不被误删
-    pattern = re.compile(
-        r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(/\*[\s\S]*?\*/|//[^\r\n]*)"""
-    )
-    return pattern.sub(lambda m: m.group(1) if m.group(1) else "", code)
+    try:
+        from iauto_project import strip_js_comments_safe
+        return strip_js_comments_safe(code)
+    except Exception:
+        pattern = re.compile(
+            r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(/\*[\s\S]*?\*/|//[^\r\n]*)"""
+        )
+        return pattern.sub(lambda m: m.group(1) if m.group(1) else "", code)
 
 
 class IAutoClient:
     """自动管理 USB 转发或 Wi-Fi 直连的真机客户端"""
 
-    def __init__(self, host_override: str = "", port_override: int = 0):
+    def __init__(self, host_override: str = "", port_override: int = 0, token_override: str = ""):
         self.cfg = load_connection_config()
         self.host_override = host_override or os.environ.get("IAUTO_HOST", "").strip()
-        self.port_override = port_override or int(os.environ.get("IAUTO_PORT", "0") or 0)
+        env_port = 0
+        try:
+            env_port = int(os.environ.get("IAUTO_PORT", "0") or 0)
+        except ValueError:
+            env_port = 0
+        self.port_override = port_override or env_port
+        self.api_token = (
+            token_override
+            or os.environ.get("IAUTO_API_TOKEN", "").strip()
+            or str(self.cfg.get("apiToken", "")).strip()
+        )
         self._fwd_proc: Optional[subprocess.Popen] = None
         self.base_url: str = ""
         self.channel: str = ""
@@ -135,9 +167,9 @@ class IAutoClient:
         # 1. 显式指定了 host
         if self.host_override and self.host_override.lower() != "usb":
             port = self.port_override or int(self.cfg.get("port", 8900))
-            if not _http_status_reachable(self.host_override, port, timeout=1.8):
+            if not _http_status_reachable(self.host_override, port, timeout=1.8, api_token=self.api_token):
                 raise RuntimeError(
-                    f"无法连接指定手机地址 http://{self.host_override}:{port}，请确认手机 iAutoJS 已打开且在同一局域网。"
+                    f"无法连接指定手机地址 http://{self.host_override}:{port}（请确认手机 iAutoJS 已打开、同局域网且 API 口令一致；插线一次可自动同步口令，或使用 `iauto connect <免密地址>`）。"
                 )
             self.base_url = f"http://{self.host_override}:{port}"
             self.channel = f"wifi({self.host_override}:{port})"
@@ -149,53 +181,62 @@ class IAutoClient:
         usb_port = int(self.cfg.get("usbLocalPort", 18900))
 
         # 2. 若 mode == wifi 且已配 wifiHost
-        if mode == "wifi" and saved_wifi and _http_status_reachable(saved_wifi, remote_port, timeout=1.5):
+        if mode == "wifi" and saved_wifi and _http_status_reachable(saved_wifi, remote_port, timeout=1.5, api_token=self.api_token):
             self.base_url = f"http://{saved_wifi}:{remote_port}"
             self.channel = f"wifi({saved_wifi}:{remote_port})"
             return self.base_url
 
         # 3. 复用已存在且真实响应 /api/status 的本地 USB 转发端口
-        if _http_status_reachable("127.0.0.1", usb_port, timeout=0.6):
+        if _http_status_reachable("127.0.0.1", usb_port, timeout=0.6, api_token=self.api_token):
             self.base_url = f"http://127.0.0.1:{usb_port}"
             self.channel = f"usb-existing(127.0.0.1:{usb_port})"
             self._remember_wifi_ip_quietly()
             return self.base_url
 
-        # 4. 检测 USB 设备并临时拉起 usbmux forward
+        # 4. 检测 USB 设备并临时拉起 usbmux forward（若默认 18900 被僵尸进程占死，自动切换空闲临时端口）
         udid = _detect_usb_udid()
         if udid:
+            target_local_port = _pick_ephemeral_local_port() if _is_local_port_occupied(usb_port) else usb_port
             self._fwd_proc = subprocess.Popen(
-                [sys.executable, "-m", "pymobiledevice3", "usbmux", "forward", "--udid", udid, str(usb_port), str(remote_port)],
+                [sys.executable, "-m", "pymobiledevice3", "usbmux", "forward", "--udid", udid, str(target_local_port), str(remote_port)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             for _ in range(14):
-                if _http_status_reachable("127.0.0.1", usb_port, timeout=0.6):
-                    self.base_url = f"http://127.0.0.1:{usb_port}"
-                    self.channel = f"usb({udid[:10]}... -> 127.0.0.1:{usb_port})"
+                if _http_status_reachable("127.0.0.1", target_local_port, timeout=0.6, api_token=self.api_token):
+                    self.base_url = f"http://127.0.0.1:{target_local_port}"
+                    self.channel = f"usb({udid[:10]}... -> 127.0.0.1:{target_local_port})"
                     self._remember_wifi_ip_quietly()
                     return self.base_url
                 time.sleep(0.25)
             self.close()
 
         # 5. USB 未插线时，自动回退尝试上次记录的手机局域网 Wi-Fi IP
-        if saved_wifi and _http_status_reachable(saved_wifi, remote_port, timeout=1.8):
+        if saved_wifi and _http_status_reachable(saved_wifi, remote_port, timeout=1.8, api_token=self.api_token):
             self.base_url = f"http://{saved_wifi}:{remote_port}"
             self.channel = f"wifi-fallback({saved_wifi}:{remote_port})"
             return self.base_url
 
         raise RuntimeError(
             "未检测到已连接手机！\n"
-            "• 有线方式：请插上 USB 数据线并打开手机上的 iAutoJS；\n"
-            "• 无线方式：请执行 `iauto connect <手机Wi-Fi_IP>` 绑定局域网地址。"
+            "• 有线方式：请插上 USB 数据线并打开手机上的 iAutoJS（插线将自动同步无线访问口令）；\n"
+            "• 无线方式：请执行 `iauto connect <手机端复制的免密地址或IP>` 绑定局域网地址。"
         )
 
     def _remember_wifi_ip_quietly(self) -> None:
         try:
             st = self.request_json("GET", "/api/status", timeout=3)
+            changed = False
             ip = str(st.get("wifiIP", "")).strip()
             if ip and ip != "127.0.0.1" and ip != self.cfg.get("wifiHost"):
                 self.cfg["wifiHost"] = ip
+                changed = True
+            tok = str(st.get("apiToken", "")).strip()
+            if tok and tok != self.cfg.get("apiToken"):
+                self.cfg["apiToken"] = tok
+                self.api_token = tok
+                changed = True
+            if changed:
                 save_connection_config(self.cfg)
         except Exception:
             pass
@@ -214,6 +255,8 @@ class IAutoClient:
         url = f"{self.base_url}{path}"
         data: Optional[bytes] = None
         headers: Dict[str, str] = {}
+        if self.api_token:
+            headers["X-IAuto-Token"] = self.api_token
         if body is not None:
             if isinstance(body, (bytes, bytearray)):
                 data = bytes(body)
@@ -337,7 +380,7 @@ class IAutoClient:
             if not file_path.exists() or file_path in visited_js:
                 return
             visited_js.add(file_path)
-            raw_text = file_path.read_text(encoding="utf-8")
+            raw_text = file_path.read_text(encoding="utf-8-sig")
             clean_text = _strip_js_comments(raw_text)
 
             for img_ref in img_pattern.findall(clean_text):
@@ -354,7 +397,7 @@ class IAutoClient:
                         rel_to_base = cand.relative_to(PROJECT_ROOT).as_posix()
                     else:
                         rel_to_base = cand.name
-                    mod_code = cand.read_text(encoding="utf-8")
+                    mod_code = cand.read_text(encoding="utf-8-sig")
                     self.request_json(
                         "POST",
                         "/api/fs/write",

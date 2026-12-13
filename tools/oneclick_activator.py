@@ -71,6 +71,41 @@ _DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}
 RELAY_DEFAULT_PORT = 9101
 
 
+def _sync_pc_connection_config(wifi_ip: str, api_token: str) -> None:
+    """将 USB 握手拿到的手机 Wi-Fi IP 与局域网 API 口令同步至电脑 .iauto/connection.json，确保拔线后无线调试免输口令直连"""
+    try:
+        from iauto_client import load_connection_config, save_connection_config
+        cfg = load_connection_config()
+        changed = False
+        if wifi_ip and wifi_ip != "127.0.0.1" and cfg.get("wifiHost") != wifi_ip:
+            cfg["wifiHost"] = wifi_ip
+            changed = True
+        if api_token and cfg.get("apiToken") != api_token:
+            cfg["apiToken"] = api_token
+            changed = True
+        if changed:
+            save_connection_config(cfg)
+    except Exception:
+        pass
+
+
+def _pick_free_usb_port_if_busy(preferred_port: int) -> int:
+    try:
+        with socket.create_connection(("127.0.0.1", preferred_port), timeout=0.25):
+            # 端口已被占用，检查是否已经是发往 iAutoJS 的有效转发
+            try:
+                st = http_json(preferred_port, "GET", "/api/status", timeout=0.6)
+                if isinstance(st, dict) and "pid" in st:
+                    return preferred_port
+            except Exception:
+                pass
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+    except OSError:
+        return preferred_port
+
+
 def http_json(port: int, method: str, path: str, body: Optional[dict] = None, timeout: int = 20) -> Any:
     url = f"http://127.0.0.1:{port}{path}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -304,6 +339,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
         pmd3_run("developer", "dvt", "launch", "--udid", udid, bundle_id, timeout=30)
     time.sleep(1.8)
 
+    local_port = _pick_free_usb_port_if_busy(local_port)
     fwd = subprocess.Popen(
         [sys.executable, "-m", "pymobiledevice3", "usbmux", "forward", "--udid", udid, str(local_port), "8900"],
         stdout=subprocess.DEVNULL,
@@ -321,9 +357,11 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
             raise RuntimeError("无法连通手机端 iAutoJS 本地服务 (:8900)，请解锁手机并将 iAutoJS 切到前台重试。")
 
         pid = int(status["pid"])
-        wifi_ip = status.get("wifiIP", "127.0.0.1")
+        wifi_ip = str(status.get("wifiIP", "127.0.0.1")).strip()
+        api_token = str(status.get("apiToken", "")).strip()
         app_ver = status.get("appVersion", "0.5.0")
         print(f"      ✓ 已握手 iAutoJS v{app_ver} | PID={pid} | 手机 Wi-Fi IP={wifi_ip}")
+        _sync_pc_connection_config(wifi_ip, api_token)
         sync_pairing_record_to_phone(udid, local_port, wifi_ip, pair_record, rp_plist_bytes)
 
         if status.get("driverActive"):
@@ -384,7 +422,8 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
         print("\n========================================================")
         print(" 🎉 激活圆满成功！现在你可以直接【拔掉 USB 数据线】脱机运行脚本！")
         if wifi_ip and wifi_ip != "127.0.0.1":
-            print(f" 💻 局域网可视化 Web Studio : http://{wifi_ip}:8900")
+            tok_suffix = f"/?token={api_token}" if api_token else ""
+            print(f" 💻 局域网可视化 Web Studio : http://{wifi_ip}:8900{tok_suffix}")
         print(f" 🔌 USB 免局域网 Web Studio : http://127.0.0.1:{local_port}")
         print("========================================================")
 

@@ -64,11 +64,15 @@ import UIKit
 
     /// 支持将网络 URL (http/https 视频或图片)、Documents/data 沙盒相对路径、或 data:image Base64 存入系统相册，并记录 assetId 供后续 cleanAlbum 精准清理
     func saveToAlbum(_ source: String) -> Bool {
-        saveMediaToAlbumInternal(source: source, forceKind: nil, timeoutSec: 60)
+        saveMediaToAlbumInternal(source: source, forceKind: nil, timeoutSec: 60, allowActivePackageImages: true)
+    }
+
+    func saveToAlbumFromExternalAPI(_ source: String) -> Bool {
+        saveMediaToAlbumInternal(source: source, forceKind: nil, timeoutSec: 60, allowActivePackageImages: false)
     }
 
     func saveImageToAlbum(_ source: String) -> Bool {
-        saveMediaToAlbumInternal(source: source, forceKind: "image", timeoutSec: 45)
+        saveMediaToAlbumInternal(source: source, forceKind: "image", timeoutSec: 45, allowActivePackageImages: true)
     }
 
     /// JS 调用: sys.saveVideoToAlbum(source, timeoutSec?)
@@ -78,10 +82,15 @@ import UIKit
         let timeoutSec = (args.count >= 2 && !args[1].isUndefined && !args[1].isNull)
             ? max(10, Int(args[1].toInt32()))
             : 90
-        return saveMediaToAlbumInternal(source: src, forceKind: "video", timeoutSec: timeoutSec)
+        return saveMediaToAlbumInternal(source: src, forceKind: "video", timeoutSec: timeoutSec, allowActivePackageImages: true)
     }
 
-    private func saveMediaToAlbumInternal(source: String, forceKind: String?, timeoutSec: Int) -> Bool {
+    private func saveMediaToAlbumInternal(
+        source: String,
+        forceKind: String?,
+        timeoutSec: Int,
+        allowActivePackageImages: Bool
+    ) -> Bool {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
@@ -151,14 +160,21 @@ import UIKit
                 return false
             }
         } else {
-            // 同时查找当前脚本包 images/ 目录与沙盒 Documents/data/ 目录
+            // 严格限制目录边界（仅在 JS 脚本运行时允许读取当前包内的媒体，防止外部 HTTP API 越权导出已安装加密包私有模板图）
             var resolvedLocal: URL?
-            if let pkgImgDir = VisionEngine.activePackageImagesDirectory {
+            if allowActivePackageImages, let pkgImgDir = VisionEngine.activePackageImagesDirectory {
+                let pkgRoot = pkgImgDir.deletingLastPathComponent().standardizedFileURL.path
+                let pkgPrefix = pkgRoot.hasSuffix("/") ? pkgRoot : (pkgRoot + "/")
+                let imgRoot = pkgImgDir.standardizedFileURL.path
+                let imgPrefix = imgRoot.hasSuffix("/") ? imgRoot : (imgRoot + "/")
+
                 let cand1 = pkgImgDir.appendingPathComponent(trimmed).standardizedFileURL
                 let cand2 = pkgImgDir.deletingLastPathComponent().appendingPathComponent(trimmed).standardizedFileURL
-                if FileManager.default.fileExists(atPath: cand1.path) {
+                if cand1.path.hasPrefix(imgPrefix) && FileManager.default.fileExists(atPath: cand1.path) {
                     resolvedLocal = cand1
-                } else if FileManager.default.fileExists(atPath: cand2.path) {
+                } else if cand2.path.hasPrefix(pkgPrefix) &&
+                          !cand2.lastPathComponent.hasSuffix(".iaenc") &&
+                          FileManager.default.fileExists(atPath: cand2.path) {
                     resolvedLocal = cand2
                 }
             }
@@ -335,9 +351,10 @@ import UIKit
         return 0
     }
 
-    /// 向媒体文件尾部安全追加 8 字节随机盐以改变文件 MD5（矩阵搬运防重复检测），返回新 MD5 十六进制串
+    /// 向媒体文件尾部安全追加 8 字节随机盐并以 64KB 流式分块计算新 MD5（零内存峰值，500MB 大视频也不会触发苹果 7 2GB RAM Jetsam 强杀）
     func modifyFileMD5(_ path: String) -> String {
         guard let url = JSFileSystemBridge.resolveSafeDataURL(path),
+              url != JSFileSystemBridge.dataRootURL,
               FileManager.default.fileExists(atPath: url.path) else {
             LogStore.shared.warn("modifyFileMD5 未找到文件: \(path)")
             return ""
@@ -345,13 +362,12 @@ import UIKit
         do {
             var randomSalt = [UInt8](repeating: 0, count: 8)
             for i in 0..<8 { randomSalt[i] = UInt8.random(in: 0...255) }
-            let handle = try FileHandle(forWritingTo: url)
-            handle.seekToEndOfFile()
-            handle.write(Data(randomSalt))
-            try handle.close()
+            let writeHandle = try FileHandle(forWritingTo: url)
+            writeHandle.seekToEndOfFile()
+            writeHandle.write(Data(randomSalt))
+            try writeHandle.close()
 
-            let data = try Data(contentsOf: url)
-            return JSCryptoBridge.md5Hex(of: data)
+            return try JSCryptoBridge.streamingMD5Hex(of: url)
         } catch {
             LogStore.shared.error("modifyFileMD5 失败: \(error.localizedDescription)")
             return ""
@@ -471,10 +487,13 @@ import UIKit
     func append() -> Bool
     func remove(_ path: String) -> Bool
     func list() -> [String]
+    func popLine(_ path: String) -> String?
+    func addUnique() -> Bool
     func readScript(_ name: String) -> String?
 }
 
 @objc final class JSFileSystemBridge: NSObject, JSFileSystemExport {
+    private static let fileOpLock = NSRecursiveLock()
     private weak var scriptStore: ScriptStore?
 
     init(scriptStore: ScriptStore? = nil) {
@@ -511,7 +530,8 @@ import UIKit
         if stack.isEmpty { return root }
         let normalizedRel = stack.joined(separator: "/")
         let target = root.appendingPathComponent(normalizedRel).standardizedFileURL
-        guard target.path.hasPrefix(root.path) else { return nil }
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : (root.path + "/")
+        guard target.path.hasPrefix(rootPrefix) else { return nil }
         return target
     }
 
@@ -521,13 +541,17 @@ import UIKit
     }
 
     func read(_ path: String) -> String? {
-        guard let url = Self.resolveSafeDataURL(path) else { return nil }
+        guard let url = Self.resolveSafeDataURL(path), url != Self.dataRootURL else { return nil }
+        Self.fileOpLock.lock()
+        defer { Self.fileOpLock.unlock() }
         return try? String(contentsOf: url, encoding: .utf8)
     }
 
     func readBase64(_ path: String) -> String? {
-        guard let url = Self.resolveSafeDataURL(path),
-              let data = try? Data(contentsOf: url) else { return nil }
+        guard let url = Self.resolveSafeDataURL(path), url != Self.dataRootURL else { return nil }
+        Self.fileOpLock.lock()
+        defer { Self.fileOpLock.unlock() }
+        guard let data = try? Data(contentsOf: url) else { return nil }
         return data.base64EncodedString()
     }
 
@@ -539,6 +563,8 @@ import UIKit
               let url = Self.resolveSafeDataURL(path),
               url != Self.dataRootURL else { return false }
         let content = args[1].isUndefined || args[1].isNull ? "" : (args[1].toString() ?? "")
+        Self.fileOpLock.lock()
+        defer { Self.fileOpLock.unlock() }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try content.write(to: url, atomically: true, encoding: .utf8)
@@ -567,6 +593,8 @@ import UIKit
             cleanB64 = base64String
         }
         guard let data = Data(base64Encoded: cleanB64, options: .ignoreUnknownCharacters) else { return false }
+        fileOpLock.lock()
+        defer { fileOpLock.unlock() }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
@@ -588,6 +616,8 @@ import UIKit
               let url = Self.resolveSafeDataURL(path),
               url != Self.dataRootURL else { return false }
         let content = args[1].isUndefined || args[1].isNull ? "" : (args[1].toString() ?? "")
+        Self.fileOpLock.lock()
+        defer { Self.fileOpLock.unlock() }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: url.path) {
@@ -609,9 +639,63 @@ import UIKit
 
     func remove(_ path: String) -> Bool {
         guard let url = Self.resolveSafeDataURL(path), url != Self.dataRootURL else { return false }
+        Self.fileOpLock.lock()
+        defer { Self.fileOpLock.unlock() }
         do {
             if FileManager.default.fileExists(atPath: url.path) {
                 try FileManager.default.removeItem(at: url)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 原生线程安全原子出队首行（供多线程 threads.start 并发抢账号队列 100% 零重复、零丢行）
+    func popLine(_ path: String) -> String? {
+        guard let url = Self.resolveSafeDataURL(path), url != Self.dataRootURL else { return nil }
+        Self.fileOpLock.lock()
+        defer { Self.fileOpLock.unlock() }
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var lines = raw.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+        let first = lines.removeFirst()
+        let outText = lines.isEmpty ? "" : (lines.joined(separator: "\n") + "\n")
+        try? outText.write(to: url, atomically: true, encoding: .utf8)
+        return first
+    }
+
+    /// 原生线程安全原子去重追加（JS 调用: __fsNative.addUnique(path, item)）
+    func addUnique() -> Bool {
+        let args = (JSContext.currentArguments() as? [JSValue]) ?? []
+        guard args.count >= 2,
+              let path = args[0].toString(),
+              let rawItem = args[1].toString() else { return false }
+        let target = rawItem.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty,
+              let url = Self.resolveSafeDataURL(path),
+              url != Self.dataRootURL else { return false }
+
+        Self.fileOpLock.lock()
+        defer { Self.fileOpLock.unlock() }
+        if let raw = try? String(contentsOf: url, encoding: .utf8) {
+            let existing = raw.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if existing.contains(target) {
+                return false
+            }
+        }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let lineData = Data((target + "\n").utf8)
+            if FileManager.default.fileExists(atPath: url.path) {
+                let handle = try FileHandle(forWritingTo: url)
+                defer { try? handle.close() }
+                handle.seekToEndOfFile()
+                handle.write(lineData)
+            } else {
+                try lineData.write(to: url, options: .atomic)
             }
             return true
         } catch {
@@ -647,10 +731,11 @@ import UIKit
             if let txt = read(cand) { return txt }
         }
 
-        // 2. 匹配手机内置离线脚本库 ScriptStore
+        // 2. 线程安全匹配手机内置离线脚本库 ScriptStore
         if let store = scriptStore {
+            let snapshot = store.allScriptsSnapshot()
             for cand in candidates + baseCandidates {
-                if let hit = store.scripts.first(where: { $0.name == cand || $0.id == cand }) {
+                if let hit = snapshot.first(where: { $0.name == cand || $0.id == cand }) {
                     return hit.code
                 }
             }
@@ -675,6 +760,35 @@ import UIKit
         data.withUnsafeBytes { ptr in
             _ = CC_MD5(ptr.baseAddress, CC_LONG(data.count), &digest)
         }
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 64KB 恒定内存流式计算任意大文件 MD5
+    static func streamingMD5Hex(of fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var ctx = CC_MD5_CTX()
+        CC_MD5_Init(&ctx)
+        while true {
+            let stop: Bool = autoreleasepool {
+                let chunk: Data
+                if #available(iOS 13.4, *) {
+                    chunk = (try? handle.read(upToCount: 65536)) ?? Data()
+                } else {
+                    chunk = handle.readData(ofLength: 65536)
+                }
+                if chunk.isEmpty { return true }
+                chunk.withUnsafeBytes { ptr in
+                    if let base = ptr.baseAddress {
+                        CC_MD5_Update(&ctx, base, CC_LONG(chunk.count))
+                    }
+                }
+                return false
+            }
+            if stop { break }
+        }
+        var digest = [UInt8](repeating: 0, count: Int(CC_MD5_DIGEST_LENGTH))
+        CC_MD5_Final(&digest, &ctx)
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 

@@ -211,6 +211,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
 + (NSDictionary<NSString *, id> *)detectVPNStatus {
     NSMutableArray<NSString *> *ipv4TunnelIfaces = [NSMutableArray array];
+    BOOL loopbackTunnelActive = NO;
     struct ifaddrs *interfaces = NULL;
     if (getifaddrs(&interfaces) == 0) {
         struct ifaddrs *cursor = interfaces;
@@ -225,7 +226,16 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                         [ifName hasPrefix:@"ipsec"] ||
                         [ifName hasPrefix:@"tun"] ||
                         [ifName hasPrefix:@"tap"]) {
-                        if (![ipv4TunnelIfaces containsObject:ifName]) {
+                        char ipBuf[INET_ADDRSTRLEN] = {0};
+                        struct sockaddr_in *sin4 = (struct sockaddr_in *)cursor->ifa_addr;
+                        NSString *ip4 = @"";
+                        if (inet_ntop(AF_INET, &(sin4->sin_addr), ipBuf, sizeof(ipBuf)) != NULL) {
+                            ip4 = [NSString stringWithUTF8String:ipBuf];
+                        }
+                        // 排除 10.7.0.x 本机自激活回环虚拟网卡，避免将 StosVPN / 内置回环误判为外部代理 VPN
+                        if ([ip4 hasPrefix:@"10.7.0."]) {
+                            loopbackTunnelActive = YES;
+                        } else if (![ipv4TunnelIfaces containsObject:ifName]) {
                             [ipv4TunnelIfaces addObject:ifName];
                         }
                     }
@@ -252,10 +262,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         }
     }
 
-    // 真实代理 VPN (如 Shadowrocket / Stash / Quantumult X / 系统 VPN) 激活时必定分配 AF_INET 隧道地址或同时处于 __SCOPED__ 路由表
-    BOOL isActive = (ipv4TunnelIfaces.count > 0) || (scopedTunnelIfaces.count > 0 && ipv4TunnelIfaces.count > 0);
-    if (!isActive && scopedTunnelIfaces.count > 0) {
-        // 兼容纯 IPv6 隧道 VPN：检查 __SCOPED__ 中排除系统固定空网卡后的隧道
+    // 真实代理 VPN (如 Shadowrocket / Stash / Quantumult X / 系统 VPN) 激活时必定分配非 10.7.0.x 的 AF_INET 隧道地址或处于 __SCOPED__
+    BOOL isActive = (ipv4TunnelIfaces.count > 0);
+    if (!isActive && scopedTunnelIfaces.count > 0 && !loopbackTunnelActive) {
         for (NSString *k in scopedTunnelIfaces) {
             if ([k hasPrefix:@"ppp"] || [k hasPrefix:@"ipsec"] || [k hasPrefix:@"tun"] || [k hasPrefix:@"tap"]) {
                 isActive = YES;
@@ -264,10 +273,21 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         }
     }
 
+    NSMutableArray<NSString *> *mergedInterfaces = [NSMutableArray arrayWithArray:ipv4TunnelIfaces];
+    if (isActive) {
+        for (NSString *sc in scopedTunnelIfaces) {
+            if (![mergedInterfaces containsObject:sc]) {
+                [mergedInterfaces addObject:sc];
+            }
+        }
+    }
+
     return @{
         @"active": @(isActive),
+        @"interfaces": mergedInterfaces,
         @"ipv4Tunnels": ipv4TunnelIfaces,
-        @"scopedTunnels": scopedTunnelIfaces
+        @"scopedTunnels": scopedTunnelIfaces,
+        @"loopbackActive": @(loopbackTunnelActive)
     };
 }
 
@@ -1290,6 +1310,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 + (NSDictionary<NSString *, id> *)synthesizeTapAtX:(double)x
                                                  y:(double)y
                                         durationMs:(NSInteger)durationMs {
+    @autoreleasepool {
     @try {
         Class pathCls = NSClassFromString(@"XCPointerEventPath");
         Class recCls = NSClassFromString(@"XCSynthesizedEventRecord");
@@ -1346,6 +1367,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             @"message": [NSString stringWithFormat:@"捕获异常 %@: %@", exception.name, exception.reason ?: @""]
         };
     }
+    } // @autoreleasepool
 }
 
 + (NSDictionary<NSString *, id> *)synthesizeSwipeFromX:(double)x1
@@ -1353,6 +1375,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                                                    toX:(double)x2
                                                     y2:(double)y2
                                             durationMs:(NSInteger)durationMs {
+    @autoreleasepool {
     @try {
         Class pathCls = NSClassFromString(@"XCPointerEventPath");
         Class recCls = NSClassFromString(@"XCSynthesizedEventRecord");
@@ -1423,6 +1446,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             @"message": [NSString stringWithFormat:@"捕获异常 %@: %@", exception.name, exception.reason ?: @""]
         };
     }
+    } // @autoreleasepool
 }
 
 + (NSDictionary<NSString *, id> *)synthesizeSwipePathWithPoints:(NSArray<NSArray<NSNumber *> *> *)points
@@ -1430,6 +1454,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     if (points.count < 2) {
         return @{ @"ok": @NO, @"message": @"轨迹点数量至少需要 2 个" };
     }
+    @autoreleasepool {
     @try {
         Class pathCls = NSClassFromString(@"XCPointerEventPath");
         Class recCls = NSClassFromString(@"XCSynthesizedEventRecord");
@@ -1506,9 +1531,11 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
     }
+    } // @autoreleasepool
 }
 
 + (NSDictionary<NSString *, id> *)performSemanticClickWithNodeUID:(NSString *)nodeUID {
+    @autoreleasepool {
     @try {
         [self ensureAXCacheInitialized];
         id axElem = nil;
@@ -1586,12 +1613,14 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
     }
+    } // @autoreleasepool
 }
 
 + (NSDictionary<NSString *, id> *)synthesizeInputText:(NSString *)text {
     if (text.length == 0) {
         return @{ @"ok": @YES, @"length": @0 };
     }
+    @autoreleasepool {
     @try {
         Class pathCls = NSClassFromString(@"XCPointerEventPath");
         Class recCls = NSClassFromString(@"XCSynthesizedEventRecord");
@@ -1633,6 +1662,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
     }
+    } // @autoreleasepool
 }
 
 + (nullable UIImage *)captureScreenshotImage {
@@ -1672,23 +1702,28 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
 + (nullable NSData *)captureScreenshotJPEGWithQuality:(double)quality
                                                 error:(NSError * _Nullable * _Nullable)error {
-    UIImage *img = [self captureScreenshotImage];
-    if (img == nil) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"iAutoJS"
+    __block NSData *jpegOut = nil;
+    __block NSError *errOut = nil;
+    @autoreleasepool {
+        UIImage *img = [self captureScreenshotImage];
+        if (img == nil) {
+            errOut = [NSError errorWithDomain:@"iAutoJS"
                                          code:1
                                      userInfo:@{NSLocalizedDescriptionKey: @"无法获取屏幕画面（请确认驱动已激活）"}];
+        } else {
+            CGFloat q = (CGFloat)MAX(0.1, MIN(1.0, quality));
+            jpegOut = UIImageJPEGRepresentation(img, q);
+            if (jpegOut == nil) {
+                errOut = [NSError errorWithDomain:@"iAutoJS"
+                                             code:2
+                                         userInfo:@{NSLocalizedDescriptionKey: @"JPEG 编码失败"}];
+            }
         }
-        return nil;
     }
-    CGFloat q = (CGFloat)MAX(0.1, MIN(1.0, quality));
-    NSData *jpeg = UIImageJPEGRepresentation(img, q);
-    if (jpeg == nil && error != NULL) {
-        *error = [NSError errorWithDomain:@"iAutoJS"
-                                     code:2
-                                 userInfo:@{NSLocalizedDescriptionKey: @"JPEG 编码失败"}];
+    if (jpegOut == nil && error != NULL && errOut != nil) {
+        *error = errOut;
     }
-    return jpeg;
+    return jpegOut;
 }
 
 + (NSDictionary<NSString *, id> *)launchApplicationWithBundleID:(NSString *)bundleID {
@@ -1902,6 +1937,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 }
 
 + (NSDictionary<NSString *, id> *)foregroundApplicationInfo {
+    @autoreleasepool {
     [self ensureAXCacheInitialized];
     NSString *selfBid = [[NSBundle mainBundle] bundleIdentifier] ?: @"com.iautojs.runner";
     @try {
@@ -1997,6 +2033,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     [sAXElementCacheLock unlock];
     NSString *resolved = fallback.length > 0 ? fallback : selfBid;
     return @{ @"bundleId": resolved, @"name": resolved, @"pid": @([self currentProcessID]) };
+    } // @autoreleasepool
 }
 
 + (NSString *)foregroundApplicationSummary {

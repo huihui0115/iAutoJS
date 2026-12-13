@@ -31,12 +31,25 @@ from iauto_project import (
 def cmd_connect(args: argparse.Namespace) -> int:
     cfg = load_connection_config()
     target = args.target.strip()
+    explicit_tok = getattr(args, "token", "").strip()
+    if explicit_tok:
+        cfg["apiToken"] = explicit_tok
+
     if target.lower() in ("usb", "auto"):
         cfg["mode"] = target.lower()
         save_connection_config(cfg)
         print(f"已切换连接模式为: {cfg['mode']}")
     else:
-        if ":" in target:
+        if target.startswith("http://") or target.startswith("https://"):
+            parsed = urllib.parse.urlparse(target)
+            if parsed.hostname:
+                cfg["wifiHost"] = parsed.hostname
+            if parsed.port:
+                cfg["port"] = int(parsed.port)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if qs.get("token"):
+                cfg["apiToken"] = str(qs["token"][0]).strip()
+        elif ":" in target:
             host, port_s = target.rsplit(":", 1)
             cfg["wifiHost"] = host
             cfg["port"] = int(port_s)
@@ -106,7 +119,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not script_path.exists():
         print(f"未找到脚本文件: {script_path}", file=sys.stderr)
         return 1
-    code = script_path.read_text(encoding="utf-8")
+    code = script_path.read_text(encoding="utf-8-sig")
 
     with IAutoClient(host_override=args.host) as client:
         synced = client.sync_local_dependencies(script_path)
@@ -170,7 +183,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     if not script_path.exists():
         print(f"未找到脚本文件: {script_path}", file=sys.stderr)
         return 1
-    code = script_path.read_text(encoding="utf-8")
+    code = script_path.read_text(encoding="utf-8-sig")
     name = args.name or script_path.name
     with IAutoClient(host_override=args.host) as client:
         synced = client.sync_local_dependencies(script_path)
@@ -325,8 +338,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="", help="可选：临时指定手机 Wi-Fi IP 或 'usb'")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp_conn = sub.add_parser("connect", help="绑定无线 Wi-Fi IP (如 192.168.9.107) 或切回 usb/auto 模式")
-    sp_conn.add_argument("target", help="手机 IP[:端口] 或 usb / auto")
+    sp_conn = sub.add_parser("connect", help="绑定无线 Wi-Fi IP / 免密地址 或切回 usb/auto 模式")
+    sp_conn.add_argument("target", help="手机 IP[:端口] / http://IP:8900/?token=xxx / usb / auto")
+    sp_conn.add_argument("--token", default="", help="可选：手机端『云控与日志』显示的局域网访问口令")
     sp_conn.set_defaults(func=cmd_connect)
 
     sp_st = sub.add_parser("status", help="查看真机状态、内存健康、云控连接与驱动激活信息")

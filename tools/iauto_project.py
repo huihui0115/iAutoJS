@@ -9,19 +9,44 @@ iAutoJS v0.5.0 多文件脚本工程脚手架、局域网直发载荷组装与 I
 import base64
 import datetime
 import hashlib
+import hmac
 import json
+import os
 import re
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from cryptography.hazmat.primitives import padding as sym_padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TYPES_DTS_PATH = PROJECT_ROOT / "types" / "iauto.d.ts"
 DEFAULT_SERVER_PACKAGES_DIR = PROJECT_ROOT / "server_packages"
 
-BUNDLE_MAGIC = b"IAPKG1"
-MASTER_SEED = "IAUTOJS_PKG_V1_KEY_2026"
+BUNDLE_MAGIC_V2 = b"IAPKG2"
+PBKDF2_ROUNDS = 12_000
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+_REGEX_PRECEDING_KEYWORDS = {
+    "return", "throw", "case", "delete", "void", "typeof",
+    "instanceof", "in", "of", "new", "yield", "await", "else", "do",
+}
+_REGEX_PRECEDING_PUNCT = set("([{:;,=?!&|^~+-*%<>")
+
+
+def _derive_root_secret_bytes() -> bytes:
+    mask = [
+        0x5A, 0xA5, 0x3C, 0xC3, 0x7E, 0x81, 0x19, 0xE6,
+        0x4B, 0xB4, 0x2D, 0xD2, 0x6F, 0x90, 0x08, 0xF7,
+    ]
+    obf = [
+        0x13, 0xE4, 0x69, 0x97, 0x31, 0xDE, 0x53, 0xB5,
+        0x14, 0xE4, 0x66, 0x95, 0x30, 0xC6, 0x3A, 0xA8,
+        0x1B, 0xE0, 0x7D, 0x87, 0x21, 0xB3, 0x29, 0xD4,
+        0x7D, 0xEB, 0x60, 0x93, 0x2C, 0xCF, 0x43, 0xC6,
+    ]
+    return bytes(obf[i] ^ mask[i & 15] for i in range(len(obf)))
 
 
 def sanitize_package_code(raw_code: str) -> str:
@@ -32,55 +57,181 @@ def sanitize_package_code(raw_code: str) -> str:
 
 
 def strip_js_comments_safe(code: str) -> str:
-    """安全剥离 JS 注释（完整保留字符串与正则/模板字面量内容），减小打包体积并提高逆向门槛"""
-    pattern = re.compile(
-        r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(/\*[\s\S]*?\*/|//[^\r\n]*)"""
-    )
-    stripped = pattern.sub(lambda m: m.group(1) if m.group(1) else "", code)
+    """
+    词法状态机级 JS 注释安全剥离器：
+    100% 保护双引号/单引号字符串、模板字面量 `...` 以及含 // 或 /* 的正则表达式字面量（如 /^https?:\\/\\//）！
+    """
+    n = len(code)
+    out: List[str] = []
+    i = 0
+    prev_word = ""
+    prev_non_space = ""
+
+    def can_start_regex() -> bool:
+        if not prev_non_space:
+            return True
+        if prev_non_space in _REGEX_PRECEDING_PUNCT:
+            return True
+        if prev_word in _REGEX_PRECEDING_KEYWORDS:
+            return True
+        return False
+
+    while i < n:
+        ch = code[i]
+        nxt = code[i + 1] if (i + 1) < n else ""
+
+        # 1. 单行注释 //
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and code[i] not in ("\n", "\r"):
+                i += 1
+            continue
+
+        # 2. 多行注释 /* ... */
+        if ch == "/" and nxt == "*":
+            i += 2
+            has_newline = False
+            while i < n:
+                if code[i] == "\n":
+                    has_newline = True
+                if code[i] == "*" and (i + 1) < n and code[i + 1] == "/":
+                    i += 2
+                    break
+                i += 1
+            out.append("\n" if has_newline else " ")
+            continue
+
+        # 3. 单引号 / 双引号 / 模板字符串
+        if ch in ('"', "'", "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = code[i]
+                out.append(c)
+                if c == "\\" and (i + 1) < n:
+                    out.append(code[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            prev_non_space = quote
+            prev_word = ""
+            continue
+
+        # 4. 正则表达式字面量 /.../flags（含 [...] 字符类保护，绝不把 /^https?:\/\// 误判为注释！）
+        if ch == "/" and can_start_regex():
+            out.append(ch)
+            i += 1
+            in_charset = False
+            while i < n:
+                c = code[i]
+                out.append(c)
+                if c == "\\" and (i + 1) < n:
+                    out.append(code[i + 1])
+                    i += 2
+                    continue
+                if c == "[":
+                    in_charset = True
+                elif c == "]" and in_charset:
+                    in_charset = False
+                elif c == "/" and not in_charset:
+                    i += 1
+                    while i < n and (code[i].isalpha()):
+                        out.append(code[i])
+                        i += 1
+                    break
+                elif c in ("\n", "\r"):
+                    i += 1
+                    break
+                i += 1
+            prev_non_space = "/"
+            prev_word = ""
+            continue
+
+        # 5. 普通标识符 / 数字 / 运算符
+        if ch.isalpha() or ch == "_" or ch == "$":
+            start = i
+            while i < n and (code[i].isalnum() or code[i] in ("_", "$")):
+                i += 1
+            word = code[start:i]
+            out.append(word)
+            prev_word = word
+            prev_non_space = word[-1]
+            continue
+
+        out.append(ch)
+        if not ch.isspace():
+            prev_non_space = ch
+            prev_word = ""
+        i += 1
+
+    stripped = "".join(out)
     lines = [ln.rstrip() for ln in stripped.splitlines()]
     compact = "\n".join(ln for ln in lines if ln.strip())
-    return compact + "\n"
+    return (compact + "\n") if compact else ""
 
 
-def xor_stream_transform(payload: bytes, code: str) -> bytes:
-    """与 iOS 端 PackageStore.swift 100% 字节级对称的 SHA256-CTR 流变换"""
-    total = len(payload)
-    if total == 0:
-        return b""
-    out = bytearray(total)
-    offset = 0
-    block_idx = 0
-    while offset < total:
-        seed = f"{MASTER_SEED}:{code}:{block_idx}".encode("utf-8")
-        key_block = hashlib.sha256(seed).digest()
-        chunk = min(32, total - offset)
-        for i in range(chunk):
-            out[offset + i] = payload[offset + i] ^ key_block[i]
-        offset += chunk
-        block_idx += 1
-    return bytes(out)
+def _derive_keys_v2(code: str, salt: bytes) -> Tuple[bytes, bytes]:
+    pwd = _derive_root_secret_bytes() + f":{code}".encode("utf-8")
+    dk = hashlib.pbkdf2_hmac("sha256", pwd, salt, PBKDF2_ROUNDS, dklen=64)
+    return dk[:32], dk[32:]
+
+
+def _compute_hmac_v2(mac_key: bytes, code: str, salt: bytes, iv: bytes, cipher: bytes) -> bytes:
+    h = hmac.new(mac_key, digestmod=hashlib.sha256)
+    h.update(BUNDLE_MAGIC_V2)
+    h.update(code.encode("utf-8"))
+    h.update(salt)
+    h.update(iv)
+    h.update(cipher)
+    return h.digest()
 
 
 def encrypt_bundle_iaenc(main_entry: str, modules: Dict[str, str], code: str) -> bytes:
+    """生成 IAPKG2 认证加密包：PBKDF2-SHA256(12000轮) + 16B随机Salt + AES-256-CBC(16B随机IV) + Encrypt-then-HMAC-SHA256"""
     safe_code = sanitize_package_code(code)
     body_obj = {
-        "format": 1,
+        "format": 2,
         "main": main_entry,
         "modules": modules,
     }
     plain_bytes = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return BUNDLE_MAGIC + xor_stream_transform(plain_bytes, safe_code)
+    salt = os.urandom(16)
+    iv = os.urandom(16)
+    enc_key, mac_key = _derive_keys_v2(safe_code, salt)
+
+    padder = sym_padding.PKCS7(128).padder()
+    padded = padder.update(plain_bytes) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(enc_key), modes.CBC(iv)).encryptor()
+    cipher_bytes = encryptor.update(padded) + encryptor.finalize()
+    tag = _compute_hmac_v2(mac_key, safe_code, salt, iv, cipher_bytes)
+    return BUNDLE_MAGIC_V2 + salt + iv + tag + cipher_bytes
 
 
-def decrypt_bundle_iaenc(data: bytes, code: str) -> Tuple[str, Dict[str, str]]:
+def _verify_bundle_iaenc_internal(data: bytes, code: str) -> Tuple[str, Dict[str, str]]:
     safe_code = sanitize_package_code(code)
-    if len(data) <= len(BUNDLE_MAGIC) or data[: len(BUNDLE_MAGIC)] != BUNDLE_MAGIC:
-        raise ValueError("无效的 bundle.iaenc 文件头")
-    plain_bytes = xor_stream_transform(data[len(BUNDLE_MAGIC) :], safe_code)
+    if len(data) <= 70 or data[:6] != BUNDLE_MAGIC_V2:
+        raise ValueError("无效的 IAPKG2 文件头")
+    salt = data[6:22]
+    iv = data[22:38]
+    tag = data[38:70]
+    cipher_bytes = data[70:]
+    if len(cipher_bytes) % 16 != 0:
+        raise ValueError("密文块长度非法")
+    enc_key, mac_key = _derive_keys_v2(safe_code, salt)
+    expected_tag = _compute_hmac_v2(mac_key, safe_code, salt, iv, cipher_bytes)
+    if not hmac.compare_digest(tag, expected_tag):
+        raise ValueError("bundle.iaenc HMAC 完整性校验失败（文件已被篡改或编号不匹配）")
+    decryptor = Cipher(algorithms.AES(enc_key), modes.CBC(iv)).decryptor()
+    padded = decryptor.update(cipher_bytes) + decryptor.finalize()
+    unpadder = sym_padding.PKCS7(128).unpadder()
+    plain_bytes = unpadder.update(padded) + unpadder.finalize()
     obj = json.loads(plain_bytes.decode("utf-8"))
     modules = obj.get("modules")
     if not isinstance(modules, dict) or not modules:
-        raise ValueError("bundle.iaenc 解密失败或包编号不匹配")
+        raise ValueError("bundle.iaenc 模块为空")
     return str(obj.get("main") or "src/main.js"), modules
 
 
@@ -299,7 +450,7 @@ exports.runWarmupTask = function (cfg) {
         jsconfig_path.write_text(json.dumps(jscfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         created_files.append("jsconfig.json")
 
-    proj_data = json.loads(proj_json_path.read_text(encoding="utf-8"))
+    proj_data = json.loads(proj_json_path.read_text(encoding="utf-8-sig"))
     return {
         "folder": str(folder),
         "project": proj_data,
@@ -313,17 +464,17 @@ def _collect_project_assets(folder_path: Path) -> Tuple[Dict[str, Any], Dict[str
     if not proj_file.is_file():
         raise FileNotFoundError(f"未找到工程配置文件: {proj_file}（请先载入或初始化工程文件夹）")
 
-    proj = json.loads(proj_file.read_text(encoding="utf-8"))
+    proj = json.loads(proj_file.read_text(encoding="utf-8-sig"))
     code = sanitize_package_code(proj.get("code", "1001"))
     proj["code"] = code
     main_rel = str(proj.get("main") or "src/main.js").replace("\\", "/").lstrip("./")
     proj["main"] = main_rel
 
-    # 读取 ui/ui.json 或根目录 ui.json
+    # 读取 ui/ui.json 或根目录 ui.json（兼容 Windows 记事本 UTF-8 BOM）
     ui_obj: Dict[str, Any] = {"title": proj.get("name", f"脚本 #{code}"), "items": []}
     for ui_cand in (folder / "ui" / "ui.json", folder / "ui.json"):
         if ui_cand.is_file():
-            ui_obj = json.loads(ui_cand.read_text(encoding="utf-8"))
+            ui_obj = json.loads(ui_cand.read_text(encoding="utf-8-sig"))
             break
 
     # 收集工程内所有 .js 模块（排除 build / dist / node_modules / .git）
@@ -334,7 +485,7 @@ def _collect_project_assets(folder_path: Path) -> Tuple[Dict[str, Any], Dict[str
         if any(p in excluded_roots for p in rel_parts):
             continue
         rel_posix = js_file.relative_to(folder).as_posix()
-        modules[rel_posix] = js_file.read_text(encoding="utf-8")
+        modules[rel_posix] = js_file.read_text(encoding="utf-8-sig")
 
     if not modules:
         raise ValueError(f"工程文件夹 {folder} 中没有任何 .js 代码文件")
@@ -389,7 +540,7 @@ def build_debug_payload(folder_path: Path) -> Dict[str, Any]:
     dbg_cfg_file = folder / "debug_config.json"
     if dbg_cfg_file.is_file():
         try:
-            ui_cfg.update(json.loads(dbg_cfg_file.read_text(encoding="utf-8")))
+            ui_cfg.update(json.loads(dbg_cfg_file.read_text(encoding="utf-8-sig")))
         except Exception:
             pass
 
@@ -426,8 +577,8 @@ def pack_project_folder(
     compact_modules = {k: strip_js_comments_safe(v) for k, v in raw_modules.items()}
     encrypted_bytes = encrypt_bundle_iaenc(main_entry=main_entry, modules=compact_modules, code=code)
 
-    # 原地自校验解密，确保 100% 无损一致
-    dec_main, dec_mods = decrypt_bundle_iaenc(encrypted_bytes, code=code)
+    # 原地自校验 IAPKG2 认证加密与防篡改验签，确保 100% 无损一致
+    dec_main, dec_mods = _verify_bundle_iaenc_internal(encrypted_bytes, code=code)
     if dec_main != main_entry or set(dec_mods.keys()) != set(compact_modules.keys()):
         raise RuntimeError("bundle.iaenc 打包自校验未通过")
 
@@ -449,7 +600,7 @@ def pack_project_folder(
 
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     manifest = {
-        "formatVersion": 1,
+        "formatVersion": 2,
         "code": code,
         "name": str(proj.get("name") or f"脚本 #{code}"),
         "version": str(proj.get("version") or "1.0.0"),
@@ -497,10 +648,10 @@ def build_install_payload_from_dir(folder_or_packed_dir: Path) -> Dict[str, Any]
     else:
         raise FileNotFoundError(f"目录 {target} 既不是有效脚本工程（缺 project.json）也不是已打包脚本文件夹（缺 bundle.iaenc）")
 
-    manifest = json.loads((packed_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads((packed_dir / "manifest.json").read_text(encoding="utf-8-sig"))
     code = sanitize_package_code(manifest["code"])
     bundle_b64 = base64.b64encode((packed_dir / "bundle.iaenc").read_bytes()).decode("ascii")
-    ui_text = (packed_dir / "ui.json").read_text(encoding="utf-8") if (packed_dir / "ui.json").is_file() else "{}"
+    ui_text = (packed_dir / "ui.json").read_text(encoding="utf-8-sig") if (packed_dir / "ui.json").is_file() else "{}"
 
     images_b64: Dict[str, str] = {}
     img_root = packed_dir / "images"

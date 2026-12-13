@@ -7,6 +7,7 @@
 import Combine
 import CommonCrypto
 import Foundation
+import Security
 
 /// 已安装脚本包清单 (manifest.json)
 struct InstalledPackageManifest: Identifiable, Codable, Equatable {
@@ -96,8 +97,29 @@ final class PackageStore: ObservableObject {
     private static let serverURLKey = "com.iautojs.pkg.serverBaseURL"
     private static let lastCodeKey = "com.iautojs.pkg.lastInputCode"
     private static let selectedPkgKey = "com.iautojs.pkg.selectedCode"
-    private static let bundleMagic = Data("IAPKG1".utf8)
-    private static let masterSeed = "IAUTOJS_PKG_V1_KEY_2026"
+    private static let bundleMagicV2 = Data("IAPKG2".utf8)
+    private static let legacyMagicV1 = Data("IAPKG1".utf8)
+    private static let legacySeedV1 = "IAUTOJS_PKG_V1_KEY_2026"
+    private static let pbkdf2Rounds: UInt32 = 12_000
+
+    /// 运行时动态混淆还原 V2 根密钥材料（不在二进制 __cstring 段暴露任何可读字符串常量）
+    private static func deriveRootSecretBytes() -> [UInt8] {
+        let mask: [UInt8] = [
+            0x5A, 0xA5, 0x3C, 0xC3, 0x7E, 0x81, 0x19, 0xE6,
+            0x4B, 0xB4, 0x2D, 0xD2, 0x6F, 0x90, 0x08, 0xF7
+        ]
+        let obf: [UInt8] = [
+            0x13, 0xE4, 0x69, 0x97, 0x31, 0xDE, 0x53, 0xB5,
+            0x14, 0xE4, 0x66, 0x95, 0x30, 0xC6, 0x3A, 0xA8,
+            0x1B, 0xE0, 0x7D, 0x87, 0x21, 0xB3, 0x29, 0xD4,
+            0x7D, 0xEB, 0x60, 0x93, 0x2C, 0xCF, 0x43, 0xC6
+        ]
+        var out = [UInt8](repeating: 0, count: obf.count)
+        for i in 0..<obf.count {
+            out[i] = obf[i] ^ mask[i & 15]
+        }
+        return out
+    }
 
     @Published var packageServerBaseURL: String {
         didSet {
@@ -122,6 +144,8 @@ final class PackageStore: ObservableObject {
     @Published private(set) var downloadStatusMessage: String = ""
 
     private let ioLock = NSLock()
+    private let downloadStateLock = NSLock()
+    private var downloadBusyFlag: Bool = false
 
     static var packagesRootURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -154,8 +178,9 @@ final class PackageStore: ObservableObject {
     static func packageDirectoryURL(forCode code: String) -> URL? {
         guard let safe = sanitizePackageCode(code) else { return nil }
         let root = packagesRootURL.standardizedFileURL
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : (root.path + "/")
         let dir = root.appendingPathComponent(safe, isDirectory: true).standardizedFileURL
-        guard dir.path.hasPrefix(root.path) else { return nil }
+        guard dir.path.hasPrefix(rootPrefix) else { return nil }
         return dir
     }
 
@@ -173,14 +198,98 @@ final class PackageStore: ObservableObject {
         }
         guard !stack.isEmpty else { return nil }
         let root = pkgDir.standardizedFileURL
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : (root.path + "/")
         let target = root.appendingPathComponent(stack.joined(separator: "/")).standardizedFileURL
-        guard target.path.hasPrefix(root.path) else { return nil }
+        guard target.path.hasPrefix(rootPrefix) else { return nil }
         return target
     }
 
-    // MARK: - IAPKG1 (SHA256-CTR XOR) 二进制加密与内存解密（与 Python 打包器 100% 字节级对称）
+    // MARK: - IAPKG2 (PBKDF2-SHA256 + 随机盐 AES-256-CBC + Encrypt-then-HMAC-SHA256 防篡改认证加密，平滑兼容旧版 IAPKG1)
 
-    private static func xorStreamTransform(_ payload: Data, code: String) -> Data {
+    private static func deriveKeysV2(code: String, salt: Data) -> (encKey: Data, macKey: Data)? {
+        var pwdBytes = deriveRootSecretBytes()
+        pwdBytes.append(contentsOf: ":\(code)".utf8)
+        var derived = [UInt8](repeating: 0, count: 64)
+        let status = pwdBytes.withUnsafeBytes { pwdPtr -> Int32 in
+            salt.withUnsafeBytes { saltPtr -> Int32 in
+                guard let pBase = pwdPtr.bindMemory(to: Int8.self).baseAddress,
+                      let sBase = saltPtr.bindMemory(to: UInt8.self).baseAddress else {
+                    return -1
+                }
+                return CCKeyDerivationPBKDF(
+                    CCPBKDFAlgorithm(kCCPBKDF2),
+                    pBase,
+                    pwdBytes.count,
+                    sBase,
+                    salt.count,
+                    CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                    pbkdf2Rounds,
+                    &derived,
+                    derived.count
+                )
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        return (Data(derived[0..<32]), Data(derived[32..<64]))
+    }
+
+    private static func computeHmacV2(macKey: Data, code: String, salt: Data, iv: Data, cipher: Data) -> Data {
+        var ctx = CCHmacContext()
+        macKey.withUnsafeBytes { kPtr in
+            CCHmacInit(&ctx, CCHmacAlgorithm(kCCHmacAlgSHA256), kPtr.baseAddress, macKey.count)
+        }
+        for part in [bundleMagicV2, Data(code.utf8), salt, iv, cipher] {
+            part.withUnsafeBytes { ptr in
+                if let base = ptr.baseAddress, part.count > 0 {
+                    CCHmacUpdate(&ctx, base, part.count)
+                }
+            }
+        }
+        var out = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        CCHmacFinal(&ctx, &out)
+        return Data(out)
+    }
+
+    private static func constantTimeEquals(_ a: Data, _ b: Data) -> Bool {
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= (a[i] ^ b[i])
+        }
+        return diff == 0
+    }
+
+    private static func aes256CBC(operation: CCOperation, key: Data, iv: Data, input: Data) -> Data? {
+        let outCap = input.count + kCCBlockSizeAES128
+        var outBuf = Data(count: outCap)
+        var outLen: size_t = 0
+        let status = outBuf.withUnsafeMutableBytes { outPtr -> CCCryptorStatus in
+            key.withUnsafeBytes { keyPtr -> CCCryptorStatus in
+                iv.withUnsafeBytes { ivPtr -> CCCryptorStatus in
+                    input.withUnsafeBytes { inPtr -> CCCryptorStatus in
+                        CCCrypt(
+                            operation,
+                            CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding),
+                            keyPtr.baseAddress,
+                            kCCKeySizeAES256,
+                            ivPtr.baseAddress,
+                            inPtr.baseAddress,
+                            input.count,
+                            outPtr.baseAddress,
+                            outCap,
+                            &outLen
+                        )
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        outBuf.count = outLen
+        return outBuf
+    }
+
+    private static func legacyXorTransformV1(_ payload: Data, code: String) -> Data {
         var out = Data(count: payload.count)
         let total = payload.count
         guard total > 0 else { return out }
@@ -194,7 +303,7 @@ final class PackageStore: ObservableObject {
                 var keyBlock = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
 
                 while offset < total {
-                    let seedData = Data("\(masterSeed):\(code):\(blockIdx)".utf8)
+                    let seedData = Data("\(legacySeedV1):\(code):\(blockIdx)".utf8)
                     seedData.withUnsafeBytes { sPtr in
                         _ = CC_SHA256(sPtr.baseAddress, CC_LONG(seedData.count), &keyBlock)
                     }
@@ -212,26 +321,60 @@ final class PackageStore: ObservableObject {
 
     static func encryptBundleIAENC(main: String, modules: [String: String], code: String) -> Data? {
         let obj: [String: Any] = [
-            "format": 1,
+            "format": 2,
             "main": main,
             "modules": modules
         ]
         guard let plainJSON = try? JSONSerialization.data(withJSONObject: obj, options: []) else {
             return nil
         }
-        var result = Data()
-        result.append(bundleMagic)
-        result.append(xorStreamTransform(plainJSON, code: code))
+        var saltBytes = [UInt8](repeating: 0, count: 16)
+        var ivBytes = [UInt8](repeating: 0, count: 16)
+        guard SecRandomCopyBytes(kSecRandomDefault, 16, &saltBytes) == errSecSuccess,
+              SecRandomCopyBytes(kSecRandomDefault, 16, &ivBytes) == errSecSuccess else {
+            return nil
+        }
+        let salt = Data(saltBytes)
+        let iv = Data(ivBytes)
+        guard let keys = deriveKeysV2(code: code, salt: salt),
+              let cipher = aes256CBC(operation: CCOperation(kCCEncrypt), key: keys.encKey, iv: iv, input: plainJSON) else {
+            return nil
+        }
+        let tag = computeHmacV2(macKey: keys.macKey, code: code, salt: salt, iv: iv, cipher: cipher)
+
+        var result = Data(capacity: 6 + 16 + 16 + 32 + cipher.count)
+        result.append(bundleMagicV2)
+        result.append(salt)
+        result.append(iv)
+        result.append(tag)
+        result.append(cipher)
         return result
     }
 
     static func decryptBundleIAENC(data: Data, code: String) -> (main: String, modules: [String: String])? {
-        guard data.count > bundleMagic.count,
-              data.prefix(bundleMagic.count) == bundleMagic else {
+        let plain: Data
+        if data.count > (6 + 16 + 16 + 32) && data.prefix(6) == bundleMagicV2 {
+            let salt = data.subdata(in: 6..<22)
+            let iv = data.subdata(in: 22..<38)
+            let tag = data.subdata(in: 38..<70)
+            let cipher = data.subdata(in: 70..<data.count)
+            guard cipher.count % 16 == 0,
+                  let keys = deriveKeysV2(code: code, salt: salt) else {
+                return nil
+            }
+            let expectedTag = computeHmacV2(macKey: keys.macKey, code: code, salt: salt, iv: iv, cipher: cipher)
+            guard constantTimeEquals(tag, expectedTag),
+                  let dec = aes256CBC(operation: CCOperation(kCCDecrypt), key: keys.encKey, iv: iv, input: cipher) else {
+                return nil
+            }
+            plain = dec
+        } else if data.count > legacyMagicV1.count && data.prefix(legacyMagicV1.count) == legacyMagicV1 {
+            let cipher = Data(data.dropFirst(legacyMagicV1.count))
+            plain = legacyXorTransformV1(cipher, code: code)
+        } else {
             return nil
         }
-        let cipher = Data(data.dropFirst(bundleMagic.count))
-        let plain = xorStreamTransform(cipher, code: code)
+
         guard let obj = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any],
               let modules = obj["modules"] as? [String: String],
               !modules.isEmpty else {
@@ -376,6 +519,15 @@ final class PackageStore: ObservableObject {
             return
         }
 
+        downloadStateLock.lock()
+        if downloadBusyFlag {
+            downloadStateLock.unlock()
+            completion?(false, "已有脚本包正在下载中，请稍候")
+            return
+        }
+        downloadBusyFlag = true
+        downloadStateLock.unlock()
+
         DispatchQueue.main.async {
             self.lastInputCode = safeCode
             if let override = serverBaseOverride, !override.isEmpty {
@@ -388,6 +540,9 @@ final class PackageStore: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let finish: (Bool, String) -> Void = { ok, msg in
+                self.downloadStateLock.lock()
+                self.downloadBusyFlag = false
+                self.downloadStateLock.unlock()
                 DispatchQueue.main.async {
                     self.isDownloading = false
                     self.downloadStatusMessage = (ok ? "✅ " : "⚠️ ") + msg
