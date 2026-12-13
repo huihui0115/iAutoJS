@@ -20,8 +20,9 @@ from typing import Any, Optional, Tuple, cast
 from packaging.version import Version
 from pymobiledevice3.dtx import NSUUID
 from pymobiledevice3.lockdown import create_using_usbmux
-from pymobiledevice3.usbmux import create_mux
+from pymobiledevice3.usbmux import list_devices
 from pymobiledevice3.remote import userspace_tunnel
+from pymobiledevice3.services.installation_proxy import InstallationProxyService
 from pymobiledevice3.services.dvt.testmanaged.dtx_services import (
     XCTestManager_DaemonConnectionInterface,
 )
@@ -38,6 +39,8 @@ import socket
 
 def _build_env_with_local_proxy() -> dict:
     env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["NO_COLOR"] = "1"
     if not env.get("HTTPS_PROXY"):
         for port in (7897, 7890, 10809):
             try:
@@ -71,43 +74,48 @@ def http_json(port: int, method: str, path: str, body: Optional[dict] = None, ti
         return json.loads(resp.read().decode("utf-8"))
 
 
-def detect_device_and_bundle(udid: str, bundle_id: str) -> Tuple[str, str, dict]:
-    res = pmd3_run("usbmux", "list", timeout=15)
-    if res.returncode != 0:
-        raise RuntimeError(f"无法读取 USB 设备列表: {res.stderr.strip()}")
-    devs = json.loads(res.stdout or "[]")
+async def detect_device_and_bundle(udid: str, bundle_id: str) -> Tuple[str, str, dict, Optional[dict]]:
+    devs = await list_devices()
     if not devs:
         raise RuntimeError("未检测到已插线的 iPhone/iPad！请检查数据线并确认手机已解锁且点击了『信任此电脑』。")
 
     chosen = None
     if udid:
         for d in devs:
-            if d.get("UniqueDeviceID") == udid or d.get("Identifier") == udid:
+            if d.serial == udid:
                 chosen = d
                 break
         if not chosen:
             raise RuntimeError(f"未找到指定 UDID: {udid}")
     else:
-        usb = [d for d in devs if str(d.get("ConnectionType", "")).upper() == "USB"]
+        usb = [d for d in devs if d.is_usb]
         chosen = usb[0] if usb else devs[0]
 
-    udid = chosen.get("UniqueDeviceID") or chosen.get("Identifier") or ""
+    udid = chosen.serial
 
-    info_res = pmd3_run("lockdown", "info", "--udid", udid, timeout=15)
-    dev_info = json.loads(info_res.stdout) if info_res.returncode == 0 and info_res.stdout.strip().startswith("{") else chosen
+    async with await create_using_usbmux(serial=udid) as ld:
+        dev_info = {
+            "DeviceName": ld.display_name or "iPhone",
+            "ProductVersion": str(ld.product_version or "17.0"),
+            "ProductType": getattr(ld, "product_type", ""),
+        }
+        pair_record = ld.pair_record if isinstance(ld.pair_record, dict) else None
 
-    if not bundle_id:
-        apps_res = pmd3_run("apps", "list", "--udid", udid, "--type", "User", timeout=20)
-        if apps_res.returncode == 0 and apps_res.stdout.strip().startswith("{"):
-            apps = json.loads(apps_res.stdout)
+        if not bundle_id:
+            apps = await InstallationProxyService(lockdown=ld).get_apps(
+                application_type="User",
+                calculate_sizes=False,
+            )
             for bid, meta in apps.items():
-                if "iautojs" in bid.lower() or "iautojs" in str(meta.get("CFBundleDisplayName", "")).lower():
+                disp = str(meta.get("CFBundleDisplayName") or meta.get("CFBundleName") or "")
+                if "iautojs" in bid.lower() or "iautojs" in disp.lower():
                     bundle_id = bid
                     break
+
     if not bundle_id:
         raise RuntimeError("未在手机上检测到已安装的 iAutoJS，请先使用 Sideloadly 或证书签名工具安装 IPA！")
 
-    return udid, bundle_id, dev_info
+    return udid, bundle_id, dev_info, pair_record
 
 
 def ensure_ddi_mounted(udid: str) -> None:
@@ -127,22 +135,19 @@ def ensure_ddi_mounted(udid: str) -> None:
     print("      ✓ DDI 自动挂载成功！")
 
 
-def sync_pairing_record_to_phone(udid: str, local_port: int) -> None:
+def sync_pairing_record_to_phone(udid: str, local_port: int, pair_record: Optional[dict] = None) -> None:
     """将电脑 usbmux 中保存的该手机 Lockdown 配对凭证自动推送写入手机沙盒，使手机杀后台重进时能免电脑全自动自激活！"""
     try:
         import plistlib
-        mux = create_mux()
-        pair_record = mux.get_pair_record(udid) if hasattr(mux, "get_pair_record") else None
-        mux.close()
-        if not pair_record:
-            # 备用路径：直接读取 Windows Apple Lockdown 目录 C:\ProgramData\Apple\Lockdown\<UDID>.plist
+        raw_plist: Optional[bytes] = None
+        if pair_record:
+            raw_plist = plistlib.dumps(pair_record)
+        else:
             win_lockdown = Path(os.environ.get("ALLUSERSPROFILE", r"C:\ProgramData")) / "Apple" / "Lockdown" / f"{udid}.plist"
             if win_lockdown.is_file():
                 raw_plist = win_lockdown.read_bytes()
-            else:
-                return
-        else:
-            raw_plist = plistlib.dumps(pair_record)
+        if not raw_plist:
+            return
 
         req = urllib.request.Request(
             f"http://127.0.0.1:{local_port}/api/pair/import?kind=lockdown",
@@ -163,7 +168,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
     print("   ⚡ iAutoJS v0.5.0 一键脱机激活引擎 (iOS 15 - 27)")
     print("========================================================")
     print("[1/6] 正在扫描 USB 连接的 iOS 真机...")
-    udid, bundle_id, dev_info = detect_device_and_bundle(udid, bundle_id)
+    udid, bundle_id, dev_info, pair_record = await detect_device_and_bundle(udid, bundle_id)
     dev_name = dev_info.get("DeviceName", "iPhone")
     prod_ver = str(dev_info.get("ProductVersion", "27.0"))
     major = Version(prod_ver.split()[0]).major
@@ -199,7 +204,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
         wifi_ip = status.get("wifiIP", "127.0.0.1")
         app_ver = status.get("appVersion", "0.5.0")
         print(f"      ✓ 已握手 iAutoJS v{app_ver} | PID={pid} | 手机 Wi-Fi IP={wifi_ip}")
-        sync_pairing_record_to_phone(udid, local_port)
+        sync_pairing_record_to_phone(udid, local_port, pair_record)
 
         if status.get("driverActive"):
             print("      ⚡ 检测到当前进程已完成激活，正在执行脱机原生节点树校验...")

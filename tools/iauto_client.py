@@ -60,23 +60,36 @@ def _http_status_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
 
 def _detect_usb_udid() -> Optional[str]:
     try:
-        res = subprocess.run(
-            [sys.executable, "-m", "pymobiledevice3", "usbmux", "list"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=6,
-        )
-        if res.returncode != 0:
-            return None
-        devs = json.loads(res.stdout or "[]")
+        import asyncio
+        from pymobiledevice3.usbmux import list_devices
+        devs = asyncio.run(list_devices())
         if not devs:
             return None
-        usb = [d for d in devs if str(d.get("ConnectionType", "")).upper() == "USB"]
-        return (usb[0] if usb else devs[0]).get("UniqueDeviceID")
+        usb = [d for d in devs if d.is_usb]
+        return (usb[0] if usb else devs[0]).serial
     except Exception:
-        return None
+        try:
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["NO_COLOR"] = "1"
+            res = subprocess.run(
+                [sys.executable, "-m", "pymobiledevice3", "usbmux", "list"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=6,
+                env=env,
+            )
+            if res.returncode != 0:
+                return None
+            devs_json = json.loads(res.stdout or "[]")
+            if not devs_json:
+                return None
+            usb_j = [d for d in devs_json if str(d.get("ConnectionType", "")).upper() == "USB"]
+            return (usb_j[0] if usb_j else devs_json[0]).get("UniqueDeviceID")
+        except Exception:
+            return None
 
 
 def _strip_js_comments(code: str) -> str:
