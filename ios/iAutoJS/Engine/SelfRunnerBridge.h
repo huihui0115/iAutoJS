@@ -1,6 +1,6 @@
 //
 //  SelfRunnerBridge.h
-//  iAutoJS Stage 1 跨版本 (iOS 15 - 27) 运行时探测与 Self-Runner 桥接
+//  iAutoJS 跨版本 (iOS 15 - 27) Self-Runner 桥接：DDI 扫描、XCTest 加载、原生节点树与触控合成
 //
 
 #import <Foundation/Foundation.h>
@@ -15,17 +15,45 @@ NS_ASSUME_NONNULL_BEGIN
 /// 获取当前局域网 Wi-Fi (en0) IPv4 地址，未连接时返回 "127.0.0.1"
 + (NSString *)localWiFiIPAddress;
 
-/// 读取并解析包内 embedded.mobileprovision 描述文件权限（自检 get-task-allow / VPN 权限等）
+/// 读取并解析包内 embedded.mobileprovision 描述文件权限
 + (NSDictionary<NSString *, id> *)inspectEmbeddedProvisioning;
 
-/// 扫描 iOS 15-16 (/Developer) 与 iOS 17-27 (/System/Developer 等) 候选开发者框架路径
+/// 扫描 iOS 15-16 (/Developer) 与 iOS 17-27 (/System/Developer) 框架及 usr/lib 路径
 + (NSArray<NSDictionary<NSString *, id> *> *)scanDeveloperDiskPaths;
 
-/// 尝试在进程内设置 XCTestSessionIdentifier 并 dlopen XCTest 相关框架，同时反射探测关键私有类
-+ (NSDictionary<NSString *, id> *)probeSelfRunnerLoadWithSessionUUID:(nullable NSString *)sessionUUID;
+/// 进程内设置 XCTestSessionIdentifier / XCTestManagerVariant 并按依赖顺序 dlopen XCTest 系列库
++ (NSDictionary<NSString *, id> *)probeSelfRunnerLoadWithSessionUUID:(nullable NSString *)sessionUUID
+    NS_SWIFT_NAME(probeSelfRunnerLoad(sessionUUID:));
 
-/// 尝试触发 XCTRunnerDaemonSession.sharedSession 握手探测（建议先完成 dlopen 与外部激活授权）
+/// 探测 XCTRunnerDaemonSession.sharedSession 状态及关键私有类方法表
 + (NSDictionary<NSString *, id> *)probeDaemonSessionHandshake;
+
+/// 显式请求开启系统自动化模式 (enableAutomationModeWithError:)，必要时会弹出密码确认框
++ (NSDictionary<NSString *, id> *)enableAutomationMode;
+
+/// 通过 XCAXClient_iOS 直接拉取当前前台应用原生无障碍节点树（跳过空闲等待）
++ (NSDictionary<NSString *, id> *)dumpForegroundNodesWithMaxDepth:(NSInteger)maxDepth
+                                                       maxNodes:(NSInteger)maxNodes
+                                             includeSpringBoard:(BOOL)includeSpringBoard
+    NS_SWIFT_NAME(dumpForegroundNodes(maxDepth:maxNodes:includeSpringBoard:));
+
+/// 通过 XCPointerEventPath + XCSynthesizedEventRecord 在进程内合成物理点击
++ (NSDictionary<NSString *, id> *)synthesizeTapAtX:(double)x
+                                                 y:(double)y
+                                        durationMs:(NSInteger)durationMs
+    NS_SWIFT_NAME(synthesizeTap(x:y:durationMs:));
+
+/// 通过 XCPointerEventPath + XCSynthesizedEventRecord 在进程内合成线性/缓动滑动
++ (NSDictionary<NSString *, id> *)synthesizeSwipeFromX:(double)x1
+                                                    y1:(double)y1
+                                                   toX:(double)x2
+                                                    y2:(double)y2
+                                            durationMs:(NSInteger)durationMs
+    NS_SWIFT_NAME(synthesizeSwipe(x1:y1:x2:y2:durationMs:));
+
+/// 反射列出指定私有类的全部实例方法与类方法（用于跨 iOS 大版本精准对齐私有 API）
++ (NSDictionary<NSString *, id> *)inspectMethodsOfClassNamed:(NSString *)className
+    NS_SWIFT_NAME(inspectMethods(className:));
 
 @end
 

@@ -39,15 +39,21 @@ struct ContentView: View {
                     infoRow("Web 调试台", localServer.isListening ? "http://\(controller.wifiIP):\(localServer.port)" : "未启动")
                 }
 
-                Section(header: Text("Stage 1 权限与引擎探针")) {
-                    Button("1. 扫描 DDI 开发者镜像路径") {
+                Section(header: Text("Stage 1 权限与引擎探针 (v0.1.1)")) {
+                    Button("1. 扫描 DDI 与 usr/lib 路径") {
                         controller.runDDIScan()
                     }
-                    Button("2. 测试 Self-Runner dlopen(XCTest)") {
+                    Button("2. 加载 XCTest & XCUIAutomation") {
                         controller.runXCTestLoadProbe()
                     }
                     Button("3. 探测 XCTRunnerDaemonSession 握手") {
                         controller.runDaemonSessionProbe()
+                    }
+                    Button("4. 请求开启自动化模式 (enableAutomation)") {
+                        controller.runEnableAutomationMode()
+                    }
+                    Button("5. 抓取当前前台原生节点树") {
+                        controller.runDumpForegroundNodes()
                     }
                     if jsRuntime.isRunning {
                         Button("停止当前 JS 脚本") {
@@ -55,7 +61,7 @@ struct ContentView: View {
                         }
                         .foregroundColor(.red)
                     } else {
-                        Button("4. 运行 JavaScriptCore 自检脚本") {
+                        Button("6. 运行 JavaScriptCore 节点自检") {
                             controller.runBuiltinJSSelfTest()
                         }
                     }

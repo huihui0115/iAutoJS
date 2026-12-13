@@ -150,10 +150,30 @@ final class LocalServer: ObservableObject {
             let res = controller.runDDIScan()
             sendJSON(connection: connection, object: ["ok": true, "items": res])
         case ("POST", "/api/probe/xctest"):
-            let res = controller.runXCTestLoadProbe()
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
+            let uuid = obj?["sessionUUID"] as? String
+            let res = controller.runXCTestLoadProbe(sessionUUID: uuid)
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/probe/session"):
             let res = controller.runDaemonSessionProbe()
+            sendJSON(connection: connection, object: res)
+        case ("POST", "/api/probe/enable-automation"):
+            let res = controller.runEnableAutomationMode()
+            sendJSON(connection: connection, object: res)
+        case ("POST", "/api/probe/methods"):
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
+            let clsName = (obj?["className"] as? String) ?? "XCAXClient_iOS"
+            let res = SelfRunnerBridge.inspectMethods(className: clsName)
+            sendJSON(connection: connection, object: res)
+        case ("GET", "/api/nodes"):
+            let res = controller.runDumpForegroundNodes(maxDepth: 24, maxNodes: 300, includeSpringBoard: true)
+            sendJSON(connection: connection, object: res)
+        case ("POST", "/api/action/tap"):
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
+            let x = (obj?["x"] as? Double) ?? 220.0
+            let y = (obj?["y"] as? Double) ?? 480.0
+            let ms = (obj?["durationMs"] as? Int) ?? 40
+            let res = controller.runSynthesizeTap(x: x, y: y, durationMs: ms)
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/js/run"):
             let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]

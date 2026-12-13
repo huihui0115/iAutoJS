@@ -1,10 +1,11 @@
 //
 //  SelfRunnerBridge.m
-//  iAutoJS Stage 1 跨版本 (iOS 15 - 27) 运行时探测与 Self-Runner 桥接
+//  iAutoJS 跨版本 (iOS 15 - 27) Self-Runner 桥接：DDI 扫描、XCTest 加载、原生节点树与触控合成
 //
 
 #import "SelfRunnerBridge.h"
 
+#import <CoreGraphics/CoreGraphics.h>
 #import <arpa/inet.h>
 #import <dlfcn.h>
 #import <ifaddrs.h>
@@ -41,7 +42,6 @@
                             address = ip;
                             break;
                         }
-                        // 若走 USB/以太网网卡 (en1/en2...) 则作为备选
                         if ([name hasPrefix:@"en"] && [address isEqualToString:@"127.0.0.1"]) {
                             address = ip;
                         }
@@ -66,25 +66,16 @@
 
     NSData *rawData = [NSData dataWithContentsOfFile:path];
     if (rawData.length == 0) {
-        return @{
-            @"found": @YES,
-            @"parsed": @NO,
-            @"message": @"描述文件存在但无法读取内容"
-        };
+        return @{ @"found": @YES, @"parsed": @NO, @"message": @"描述文件存在但无法读取内容" };
     }
 
-    // 在 CMS DER 数据中定位 <plist ... </plist> XML 区间
     NSData *startTag = [@"<plist" dataUsingEncoding:NSUTF8StringEncoding];
     NSData *endTag = [@"</plist>" dataUsingEncoding:NSUTF8StringEncoding];
     NSRange startRange = [rawData rangeOfData:startTag options:0 range:NSMakeRange(0, rawData.length)];
     NSRange endRange = [rawData rangeOfData:endTag options:NSDataSearchBackwards range:NSMakeRange(0, rawData.length)];
 
     if (startRange.location == NSNotFound || endRange.location == NSNotFound || endRange.location <= startRange.location) {
-        return @{
-            @"found": @YES,
-            @"parsed": @NO,
-            @"message": @"未在描述文件中定位到 XML plist 区间"
-        };
+        return @{ @"found": @YES, @"parsed": @NO, @"message": @"未定位到 XML plist 区间" };
     }
 
     NSUInteger length = (endRange.location + endRange.length) - startRange.location;
@@ -96,11 +87,7 @@
                                                         format:NULL
                                                          error:&error];
     if (![obj isKindOfClass:[NSDictionary class]]) {
-        return @{
-            @"found": @YES,
-            @"parsed": @NO,
-            @"message": error.localizedDescription ?: @"plist 解析失败"
-        };
+        return @{ @"found": @YES, @"parsed": @NO, @"message": error.localizedDescription ?: @"plist 解析失败" };
     }
 
     NSDictionary *plist = (NSDictionary *)obj;
@@ -111,11 +98,6 @@
     fmt.dateFormat = @"yyyy-MM-dd HH:mm:ss";
     NSString *expStr = expDate ? [fmt stringFromDate:expDate] : @"未知";
 
-    BOOL getTaskAllow = [ent[@"get-task-allow"] boolValue];
-    BOOL hasNetExt = (ent[@"com.apple.developer.networking.networkextension"] != nil);
-    BOOL hasAppGroups = (ent[@"com.apple.security.application-groups"] != nil);
-    BOOL isEnterprise = [plist[@"ProvisionsAllDevices"] boolValue];
-
     return @{
         @"found": @YES,
         @"parsed": @YES,
@@ -123,30 +105,36 @@
         @"teamName": plist[@"TeamName"] ?: @"",
         @"applicationIdentifier": ent[@"application-identifier"] ?: @"",
         @"expirationDate": expStr,
-        @"getTaskAllow": @(getTaskAllow),
-        @"hasNetworkExtension": @(hasNetExt),
-        @"hasAppGroups": @(hasAppGroups),
-        @"isEnterprise": @(isEnterprise),
+        @"getTaskAllow": @([ent[@"get-task-allow"] boolValue]),
+        @"hasNetworkExtension": @(ent[@"com.apple.developer.networking.networkextension"] != nil),
+        @"hasAppGroups": @(ent[@"com.apple.security.application-groups"] != nil),
+        @"isEnterprise": @([plist[@"ProvisionsAllDevices"] boolValue]),
         @"entitlementKeys": ent.allKeys ?: @[]
     };
 }
 
-+ (NSArray<NSString *> *)candidateFrameworkPaths {
+/// 按依赖拓扑顺序返回需要预加载的开发者动态库与框架路径（兼容 iOS 15 - 27）
++ (NSArray<NSString *> *)orderedCandidateLibraries {
     return @[
-        // iOS 17 - 27 Personalized DDI / Cryptex 常见路径
+        // 1. iOS 17 - 27 底层支撑 dylib（必须在 XCTestCore 之前加载，解决 @rpath/lib_TestingInterop.dylib）
+        @"/System/Developer/usr/lib/lib_TestingInterop.dylib",
+        @"/System/Developer/usr/lib/libXCTestBundleInject.dylib",
+        @"/System/Developer/usr/lib/libXCTestSwiftSupport.dylib",
         @"/System/Developer/Library/PrivateFrameworks/DTXConnectionServices.framework/DTXConnectionServices",
         @"/System/Developer/Library/PrivateFrameworks/XCTAutomationSupport.framework/XCTAutomationSupport",
-        @"/System/Developer/Library/PrivateFrameworks/XCTestCore.framework/XCTestCore",
         @"/System/Developer/Library/PrivateFrameworks/XCTestSupport.framework/XCTestSupport",
+        @"/System/Developer/Library/Frameworks/Testing.framework/Testing",
+        @"/System/Developer/Library/PrivateFrameworks/XCTestCore.framework/XCTestCore",
         @"/System/Developer/Library/Frameworks/XCTest.framework/XCTest",
         @"/System/Developer/Library/Frameworks/XCUIAutomation.framework/XCUIAutomation",
-        // iOS 15 - 16 传统 DeveloperDiskImage 路径
+        // 2. iOS 15 - 16 传统 DeveloperDiskImage 路径
+        @"/Developer/usr/lib/libXCTestSwiftSupport.dylib",
         @"/Developer/Library/PrivateFrameworks/DTXConnectionServices.framework/DTXConnectionServices",
         @"/Developer/Library/PrivateFrameworks/XCTAutomationSupport.framework/XCTAutomationSupport",
+        @"/Developer/Library/PrivateFrameworks/XCTestSupport.framework/XCTestSupport",
         @"/Developer/Library/PrivateFrameworks/XCTestCore.framework/XCTestCore",
         @"/Developer/Library/Frameworks/XCTest.framework/XCTest",
-        // App 包内 Frameworks 备选路径（若后续随包打包）
-        [[[NSBundle mainBundle] privateFrameworksPath] stringByAppendingPathComponent:@"XCTest.framework/XCTest"] ?: @""
+        @"/Developer/Library/Frameworks/XCUIAutomation.framework/XCUIAutomation"
     ];
 }
 
@@ -154,33 +142,40 @@
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableArray<NSDictionary<NSString *, id> *> *results = [NSMutableArray array];
 
-    // 先检查几个根目录
     NSArray<NSString *> *roots = @[
         @"/System/Developer",
-        @"/System/Developer/Library",
+        @"/System/Developer/usr/lib",
+        @"/System/Developer/Library/Frameworks",
+        @"/System/Developer/Library/PrivateFrameworks",
         @"/Developer",
+        @"/Developer/usr/lib",
         @"/Developer/Library"
     ];
     for (NSString *root in roots) {
         BOOL isDir = NO;
         BOOL exists = [fm fileExistsAtPath:root isDirectory:&isDir];
         BOOL readable = [fm isReadableFileAtPath:root];
-        [results addObject:@{
+        NSMutableDictionary *entry = [@{
             @"kind": @"dir",
             @"path": root,
             @"exists": @(exists),
             @"isDir": @(isDir),
             @"readable": @(readable)
-        }];
+        } mutableCopy];
+        if (exists && isDir && readable && [root hasSuffix:@"usr/lib"]) {
+            NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:root error:nil];
+            if (children.count > 0) {
+                entry[@"children"] = [children subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)30, children.count))];
+            }
+        }
+        [results addObject:entry];
     }
 
-    // 再检查具体框架二进制路径
-    for (NSString *path in [self candidateFrameworkPaths]) {
-        if (path.length == 0) { continue; }
+    for (NSString *path in [self orderedCandidateLibraries]) {
         BOOL exists = [fm fileExistsAtPath:path];
         BOOL readable = [fm isReadableFileAtPath:path];
         [results addObject:@{
-            @"kind": @"framework",
+            @"kind": @"library",
             @"path": path,
             @"exists": @(exists),
             @"readable": @(readable)
@@ -189,49 +184,73 @@
     return results;
 }
 
-+ (NSDictionary<NSString *, id> *)probeSelfRunnerLoadWithSessionUUID:(nullable NSString *)sessionUUID {
-    NSString *uuid = (sessionUUID.length > 0) ? sessionUUID : [[NSUUID UUID] UUIDString];
++ (NSArray<NSString *> *)discoverLoadedXCTestClassNames {
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    NSMutableArray<NSString *> *matched = [NSMutableArray array];
+    if (classes != NULL) {
+        for (unsigned int i = 0; i < count; i++) {
+            const char *name = class_getName(classes[i]);
+            if (name == NULL) { continue; }
+            if (strncmp(name, "XCAX", 4) == 0 ||
+                strncmp(name, "XCTRunner", 9) == 0 ||
+                strncmp(name, "XCSynthesized", 13) == 0 ||
+                strncmp(name, "XCPointerEvent", 14) == 0 ||
+                strncmp(name, "XCUIElementSnapshot", 19) == 0 ||
+                strncmp(name, "XCAccessibility", 15) == 0) {
+                [matched addObject:[NSString stringWithUTF8String:name]];
+            }
+        }
+        free(classes);
+    }
+    [matched sortUsingSelector:@selector(compare:)];
+    if (matched.count > 80) {
+        return [matched subarrayWithRange:NSMakeRange(0, 80)];
+    }
+    return matched;
+}
 
-    // 在本进程内部主动写入 XCTestSessionIdentifier，避免外部启动时被 AMFI 剥离环境变量
++ (NSDictionary<NSString *, id> *)probeSelfRunnerLoadWithSessionUUID:(nullable NSString *)sessionUUID {
+    NSString *uuid = (sessionUUID.length > 0) ? [sessionUUID uppercaseString] : [[[NSUUID UUID] UUIDString] uppercaseString];
+
+    // 写入与 testmanagerd 握手所需的关键环境变量（兼容 iOS 15 - 27）
     setenv("XCTestSessionIdentifier", uuid.UTF8String, 1);
+    setenv("XCTestManagerVariant", "DDI", 1);
     const char *readBack = getenv("XCTestSessionIdentifier");
 
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableArray<NSDictionary<NSString *, id> *> *loadLogs = [NSMutableArray array];
     NSInteger loadedCount = 0;
 
-    for (NSString *path in [self candidateFrameworkPaths]) {
-        if (path.length == 0) { continue; }
+    for (NSString *path in [self orderedCandidateLibraries]) {
         BOOL exists = [fm fileExistsAtPath:path];
-        // 即使 fileExistsAtPath 因 dyld shared cache 返回 NO，对核心 XCTest 路径仍尝试一次 dlopen
-        BOOL shouldTry = exists || [path hasPrefix:@"/System/Developer/Library/Frameworks/XCTest"] || [path hasPrefix:@"/System/Developer/Library/PrivateFrameworks/XCTAutomationSupport"];
-        if (!shouldTry) { continue; }
+        if (!exists) { continue; }
 
-        dlerror(); // 清空旧错误
+        dlerror();
         void *handle = dlopen(path.UTF8String, RTLD_NOW | RTLD_GLOBAL);
         const char *err = dlerror();
         if (handle != NULL) {
             loadedCount += 1;
             [loadLogs addObject:@{
                 @"path": path,
-                @"exists": @(exists),
+                @"exists": @YES,
                 @"loaded": @YES,
                 @"error": @""
             }];
         } else {
             [loadLogs addObject:@{
                 @"path": path,
-                @"exists": @(exists),
+                @"exists": @YES,
                 @"loaded": @NO,
                 @"error": err ? [NSString stringWithUTF8String:err] : @"未知 dlopen 错误"
             }];
         }
     }
 
-    // 反射探测跨版本关键私有类（不强依赖私有头文件）
     NSArray<NSString *> *targetClasses = @[
         @"XCTRunnerDaemonSession",
         @"XCAXClient_iOS",
+        @"XCAccessibilityElement",
         @"XCSynthesizedEventRecord",
         @"XCPointerEventPath",
         @"XCUIElementSnapshot",
@@ -241,8 +260,7 @@
     ];
     NSMutableDictionary<NSString *, NSNumber *> *classStatus = [NSMutableDictionary dictionary];
     for (NSString *clsName in targetClasses) {
-        Class cls = NSClassFromString(clsName);
-        classStatus[clsName] = @(cls != Nil);
+        classStatus[clsName] = @(NSClassFromString(clsName) != Nil);
     }
 
     return @{
@@ -251,73 +269,493 @@
         @"envVerified": @(readBack != NULL && strcmp(readBack, uuid.UTF8String) == 0),
         @"loadedCount": @(loadedCount),
         @"loadLogs": loadLogs,
-        @"classes": classStatus
+        @"classes": classStatus,
+        @"discoveredXCTClasses": [self discoverLoadedXCTestClassNames]
+    };
+}
+
++ (nullable id)sharedDaemonSession {
+    Class sessionCls = NSClassFromString(@"XCTRunnerDaemonSession");
+    if (sessionCls == Nil) { return nil; }
+    SEL sharedSel = NSSelectorFromString(@"sharedSession");
+    if (![sessionCls respondsToSelector:sharedSel]) { return nil; }
+    return ((id (*)(id, SEL))objc_msgSend)(sessionCls, sharedSel);
+}
+
++ (nullable id)sharedAXClient {
+    Class axCls = NSClassFromString(@"XCAXClient_iOS");
+    if (axCls == Nil) { return nil; }
+    SEL sharedSel = NSSelectorFromString(@"sharedClient");
+    if ([axCls respondsToSelector:sharedSel]) {
+        return ((id (*)(id, SEL))objc_msgSend)(axCls, sharedSel);
+    }
+    return nil;
+}
+
++ (NSDictionary<NSString *, id> *)inspectMethodsOfClassNamed:(NSString *)className {
+    Class cls = NSClassFromString(className);
+    if (cls == Nil) {
+        return @{ @"ok": @NO, @"className": className, @"message": @"类尚未加载" };
+    }
+
+    NSMutableArray<NSString *> *instanceMethods = [NSMutableArray array];
+    unsigned int iCount = 0;
+    Method *iList = class_copyMethodList(cls, &iCount);
+    if (iList != NULL) {
+        for (unsigned int i = 0; i < iCount; i++) {
+            [instanceMethods addObject:NSStringFromSelector(method_getName(iList[i]))];
+        }
+        free(iList);
+    }
+    [instanceMethods sortUsingSelector:@selector(compare:)];
+
+    NSMutableArray<NSString *> *classMethods = [NSMutableArray array];
+    unsigned int cCount = 0;
+    Method *cList = class_copyMethodList(object_getClass(cls), &cCount);
+    if (cList != NULL) {
+        for (unsigned int i = 0; i < cCount; i++) {
+            [classMethods addObject:NSStringFromSelector(method_getName(cList[i]))];
+        }
+        free(cList);
+    }
+    [classMethods sortUsingSelector:@selector(compare:)];
+
+    return @{
+        @"ok": @YES,
+        @"className": className,
+        @"classMethods": classMethods,
+        @"instanceMethods": instanceMethods
     };
 }
 
 + (NSDictionary<NSString *, id> *)probeDaemonSessionHandshake {
-    Class sessionCls = NSClassFromString(@"XCTRunnerDaemonSession");
-    if (sessionCls == Nil) {
-        return @{
-            @"ok": @NO,
-            @"message": @"XCTRunnerDaemonSession 类未加载，请先执行「测试 dlopen XCTest」。"
-        };
-    }
-
-    SEL sharedSel = NSSelectorFromString(@"sharedSession");
-    if (![sessionCls respondsToSelector:sharedSel]) {
-        return @{
-            @"ok": @NO,
-            @"message": @"XCTRunnerDaemonSession 不响应 sharedSession（可能在新系统改名）"
-        };
-    }
-
     @try {
-        id session = ((id (*)(id, SEL))objc_msgSend)(sessionCls, sharedSel);
+        id session = [self sharedDaemonSession];
         if (session == nil) {
             return @{
                 @"ok": @NO,
-                @"message": @"sharedSession 返回 nil（通常说明尚未挂载 DDI 或尚未由激活器授权当前 PID）"
+                @"message": @"未获取到 XCTRunnerDaemonSession.sharedSession（请先执行 dlopen，并确保已激活 PID 授权）"
             };
         }
 
-        // 检查常用 selector 兼容情况
         NSArray<NSString *> *selectors = @[
             @"daemonProxy",
             @"enableAutomationModeWithError:",
             @"hasStarted",
             @"supportsEventSynthesis",
-            @"useLegacyEventCoordinateTransformationPath"
+            @"useLegacyEventCoordinateTransformationPath",
+            @"requestAutomationSessionForTestTargetWithPID:reply:"
         ];
         NSMutableDictionary<NSString *, NSNumber *> *selStatus = [NSMutableDictionary dictionary];
         for (NSString *name in selectors) {
             selStatus[name] = @([session respondsToSelector:NSSelectorFromString(name)]);
         }
 
-        // 检查 XCAXClient_iOS 的单例与关键节点方法
-        Class axCls = NSClassFromString(@"XCAXClient_iOS");
+        id daemonProxy = nil;
+        SEL proxySel = NSSelectorFromString(@"daemonProxy");
+        if ([session respondsToSelector:proxySel]) {
+            daemonProxy = ((id (*)(id, SEL))objc_msgSend)(session, proxySel);
+        }
+
+        id axClient = [self sharedAXClient];
         NSMutableDictionary<NSString *, NSNumber *> *axSelStatus = [NSMutableDictionary dictionary];
-        if (axCls != Nil) {
+        if (axClient != nil) {
             NSArray<NSString *> *axSelectors = @[
                 @"activeApplications",
                 @"systemApplication",
                 @"defaultAttributes",
+                @"defaultParameters",
                 @"snapshotForElement:attributes:parameters:error:",
                 @"requestElementAtPoint:reply:"
             ];
             for (NSString *name in axSelectors) {
-                axSelStatus[name] = @([axCls instancesRespondToSelector:NSSelectorFromString(name)]);
+                axSelStatus[name] = @([axClient respondsToSelector:NSSelectorFromString(name)]);
             }
         }
 
         return @{
             @"ok": @YES,
-            @"message": @"已成功获取 XCTRunnerDaemonSession 实例！",
+            @"message": @"已获取 XCTRunnerDaemonSession 实例！",
             @"sessionClass": NSStringFromClass([session class]) ?: @"",
             @"sessionDescription": [session description] ?: @"",
+            @"hasDaemonProxy": @(daemonProxy != nil),
+            @"daemonProxyDescription": daemonProxy ? ([daemonProxy description] ?: @"") : @"",
             @"sessionSelectors": selStatus,
-            @"axClientLoaded": @(axCls != Nil),
+            @"axClientAvailable": @(axClient != nil),
             @"axClientSelectors": axSelStatus
+        };
+    } @catch (NSException *exception) {
+        return @{
+            @"ok": @NO,
+            @"message": [NSString stringWithFormat:@"捕获异常 %@: %@", exception.name, exception.reason ?: @""]
+        };
+    }
+}
+
++ (NSDictionary<NSString *, id> *)enableAutomationMode {
+    @try {
+        id session = [self sharedDaemonSession];
+        if (session == nil) {
+            return @{ @"ok": @NO, @"message": @"请先加载 XCTest 并建立 DaemonSession" };
+        }
+        SEL enableSel = NSSelectorFromString(@"enableAutomationModeWithError:");
+        if (![session respondsToSelector:enableSel]) {
+            return @{ @"ok": @NO, @"message": @"当前版本 XCTRunnerDaemonSession 不响应 enableAutomationModeWithError:" };
+        }
+        NSError *error = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, NSError * __autoreleasing *))objc_msgSend)(session, enableSel, &error);
+        return @{
+            @"ok": @(ok),
+            @"error": error ? (error.localizedDescription ?: [error description]) : @"",
+            @"errorDomain": error ? (error.domain ?: @"") : @"",
+            @"errorCode": error ? @(error.code) : @0
+        };
+    } @catch (NSException *exception) {
+        return @{
+            @"ok": @NO,
+            @"message": [NSString stringWithFormat:@"捕获异常 %@: %@", exception.name, exception.reason ?: @""]
+        };
+    }
+}
+
+/// 将 XCTest elementType 枚举数字转为可读类型名（对齐 WDA / XCUITest 命名）
++ (NSString *)nameForElementType:(NSUInteger)t {
+    static NSDictionary<NSNumber *, NSString *> *map = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        map = @{
+            @0: @"Any", @1: @"Other", @2: @"Application", @3: @"Group", @4: @"Window",
+            @5: @"Sheet", @6: @"Drawer", @7: @"Alert", @8: @"Dialog", @9: @"Button",
+            @10: @"RadioButton", @11: @"RadioGroup", @12: @"CheckBox", @13: @"DisclosureTriangle",
+            @14: @"PopUpButton", @15: @"ComboBox", @16: @"MenuButton", @17: @"ToolbarButton",
+            @18: @"Popover", @19: @"Keyboard", @20: @"Key", @21: @"NavigationBar",
+            @22: @"TabBar", @23: @"TabGroup", @24: @"Toolbar", @25: @"StatusBar",
+            @26: @"Table", @27: @"TableRow", @28: @"TableColumn", @29: @"Outline",
+            @30: @"OutlineRow", @31: @"Browser", @32: @"CollectionView", @33: @"Slider",
+            @34: @"PageIndicator", @35: @"ProgressIndicator", @36: @"ActivityIndicator",
+            @37: @"SegmentedControl", @38: @"Picker", @39: @"PickerWheel", @40: @"Switch",
+            @41: @"Toggle", @42: @"Link", @43: @"Image", @44: @"Icon", @45: @"SearchField",
+            @46: @"ScrollView", @47: @"ScrollBar", @48: @"StaticText", @49: @"TextField",
+            @50: @"SecureTextField", @51: @"DatePicker", @52: @"TextView", @53: @"Menu",
+            @54: @"MenuItem", @55: @"MenuBar", @56: @"MenuBarItem", @57: @"Map",
+            @58: @"WebView", @59: @"IncrementArrow", @60: @"DecrementArrow", @61: @"Timeline",
+            @62: @"RatingIndicator", @63: @"ValueIndicator", @64: @"SplitGroup", @65: @"Splitter",
+            @66: @"RelevanceIndicator", @67: @"ColorWell", @68: @"HelpTag", @69: @"Matte",
+            @70: @"DockItem", @71: @"Ruler", @72: @"RulerMarker", @73: @"Grid",
+            @74: @"LevelIndicator", @75: @"Cell", @76: @"LayoutArea", @77: @"LayoutItem",
+            @78: @"Handle", @79: @"Stepper", @80: @"Tab", @81: @"TouchBar"
+        };
+    });
+    return map[@(t)] ?: [NSString stringWithFormat:@"Type_%lu", (unsigned long)t];
+}
+
++ (void)collectSnapshot:(id)snapshot
+                  depth:(NSInteger)depth
+               maxDepth:(NSInteger)maxDepth
+               maxNodes:(NSInteger)maxNodes
+            processName:(NSString *)processName
+                   into:(NSMutableArray<NSDictionary<NSString *, id> *> *)outNodes {
+    if (snapshot == nil || depth > maxDepth || (NSInteger)outNodes.count >= maxNodes) {
+        return;
+    }
+
+    NSUInteger elemType = 0;
+    SEL typeSel = NSSelectorFromString(@"elementType");
+    if ([snapshot respondsToSelector:typeSel]) {
+        elemType = ((NSUInteger (*)(id, SEL))objc_msgSend)(snapshot, typeSel);
+    }
+
+    NSString *identifier = @"";
+    SEL idSel = NSSelectorFromString(@"identifier");
+    if ([snapshot respondsToSelector:idSel]) {
+        id v = ((id (*)(id, SEL))objc_msgSend)(snapshot, idSel);
+        if ([v isKindOfClass:[NSString class]]) { identifier = v; }
+    }
+
+    NSString *label = @"";
+    SEL labelSel = NSSelectorFromString(@"label");
+    if ([snapshot respondsToSelector:labelSel]) {
+        id v = ((id (*)(id, SEL))objc_msgSend)(snapshot, labelSel);
+        if ([v isKindOfClass:[NSString class]]) { label = v; }
+    }
+
+    NSString *title = @"";
+    SEL titleSel = NSSelectorFromString(@"title");
+    if ([snapshot respondsToSelector:titleSel]) {
+        id v = ((id (*)(id, SEL))objc_msgSend)(snapshot, titleSel);
+        if ([v isKindOfClass:[NSString class]]) { title = v; }
+    }
+
+    NSString *valStr = @"";
+    SEL valSel = NSSelectorFromString(@"value");
+    if ([snapshot respondsToSelector:valSel]) {
+        id v = ((id (*)(id, SEL))objc_msgSend)(snapshot, valSel);
+        if ([v isKindOfClass:[NSString class]]) {
+            valStr = v;
+        } else if (v != nil && ![v isKindOfClass:[NSNull class]]) {
+            valStr = [v description] ?: @"";
+        }
+    }
+
+    CGRect frame = CGRectZero;
+    SEL frameSel = NSSelectorFromString(@"frame");
+    if ([snapshot respondsToSelector:frameSel]) {
+        frame = ((CGRect (*)(id, SEL))objc_msgSend)(snapshot, frameSel);
+    }
+
+    BOOL enabled = YES;
+    SEL enabledSel = NSSelectorFromString(@"isEnabled");
+    if ([snapshot respondsToSelector:enabledSel]) {
+        enabled = ((BOOL (*)(id, SEL))objc_msgSend)(snapshot, enabledSel);
+    }
+
+    BOOL selected = NO;
+    SEL selectedSel = NSSelectorFromString(@"isSelected");
+    if ([snapshot respondsToSelector:selectedSel]) {
+        selected = ((BOOL (*)(id, SEL))objc_msgSend)(snapshot, selectedSel);
+    }
+
+    BOOL visible = !CGRectIsEmpty(frame);
+    NSString *uid = [NSString stringWithFormat:@"n_%lu", (unsigned long)outNodes.count];
+    [outNodes addObject:@{
+        @"uid": uid,
+        @"type": [self nameForElementType:elemType],
+        @"identifier": identifier,
+        @"label": label,
+        @"title": title,
+        @"value": valStr,
+        @"x": @(frame.origin.x),
+        @"y": @(frame.origin.y),
+        @"width": @(frame.size.width),
+        @"height": @(frame.size.height),
+        @"depth": @(depth),
+        @"visible": @(visible),
+        @"enabled": @(enabled),
+        @"selected": @(selected),
+        @"process": processName
+    }];
+
+    SEL childrenSel = NSSelectorFromString(@"children");
+    if ([snapshot respondsToSelector:childrenSel]) {
+        id children = ((id (*)(id, SEL))objc_msgSend)(snapshot, childrenSel);
+        if ([children isKindOfClass:[NSArray class]]) {
+            for (id child in (NSArray *)children) {
+                if ((NSInteger)outNodes.count >= maxNodes) { break; }
+                [self collectSnapshot:child
+                                depth:depth + 1
+                             maxDepth:maxDepth
+                             maxNodes:maxNodes
+                          processName:processName
+                                 into:outNodes];
+            }
+        }
+    }
+}
+
++ (NSDictionary<NSString *, id> *)dumpForegroundNodesWithMaxDepth:(NSInteger)maxDepth
+                                                       maxNodes:(NSInteger)maxNodes
+                                             includeSpringBoard:(BOOL)includeSpringBoard {
+    NSDate *start = [NSDate date];
+    @try {
+        id axClient = [self sharedAXClient];
+        if (axClient == nil) {
+            return @{ @"ok": @NO, @"message": @"XCAXClient_iOS.sharedClient 不可用（请先加载 XCUIAutomation / XCTest）" };
+        }
+
+        SEL activeSel = NSSelectorFromString(@"activeApplications");
+        SEL snapSel = NSSelectorFromString(@"snapshotForElement:attributes:parameters:error:");
+        if (![axClient respondsToSelector:activeSel] || ![axClient respondsToSelector:snapSel]) {
+            return @{
+                @"ok": @NO,
+                @"message": @"XCAXClient_iOS 缺少 activeApplications 或 snapshotForElement:attributes:parameters:error:",
+                @"methods": [self inspectMethodsOfClassNamed:@"XCAXClient_iOS"]
+            };
+        }
+
+        // 获取默认属性与参数，尽量只取核心属性提速
+        id attrs = nil;
+        SEL attrsSel = NSSelectorFromString(@"defaultAttributes");
+        if ([axClient respondsToSelector:attrsSel]) {
+            attrs = ((id (*)(id, SEL))objc_msgSend)(axClient, attrsSel);
+        }
+        id params = nil;
+        SEL paramsSel = NSSelectorFromString(@"defaultParameters");
+        if ([axClient respondsToSelector:paramsSel]) {
+            params = ((id (*)(id, SEL))objc_msgSend)(axClient, paramsSel);
+        }
+
+        NSMutableArray *targets = [NSMutableArray array];
+        id activeApps = ((id (*)(id, SEL))objc_msgSend)(axClient, activeSel);
+        if ([activeApps isKindOfClass:[NSArray class]]) {
+            [targets addObjectsFromArray:(NSArray *)activeApps];
+        }
+        if (includeSpringBoard) {
+            SEL sysSel = NSSelectorFromString(@"systemApplication");
+            if ([axClient respondsToSelector:sysSel]) {
+                id sysApp = ((id (*)(id, SEL))objc_msgSend)(axClient, sysSel);
+                if (sysApp != nil) {
+                    [targets addObject:sysApp];
+                }
+            }
+        }
+
+        NSMutableArray<NSDictionary<NSString *, id> *> *nodes = [NSMutableArray array];
+        NSMutableArray<NSString *> *errors = [NSMutableArray array];
+        NSInteger depthLimit = MAX(1, maxDepth);
+        NSInteger nodeLimit = MAX(10, maxNodes);
+
+        for (NSUInteger idx = 0; idx < targets.count; idx++) {
+            id axElem = targets[idx];
+            NSError *err = nil;
+            id snapshot = ((id (*)(id, SEL, id, id, id, NSError * __autoreleasing *))objc_msgSend)(
+                axClient, snapSel, axElem, attrs, params, &err
+            );
+            if (err != nil) {
+                [errors addObject:err.localizedDescription ?: [err description]];
+            }
+            if (snapshot != nil) {
+                NSString *procName = (includeSpringBoard && idx == targets.count - 1 && targets.count > 1)
+                    ? @"SpringBoard"
+                    : [NSString stringWithFormat:@"ActiveApp_%lu", (unsigned long)idx];
+                [self collectSnapshot:snapshot
+                                depth:0
+                             maxDepth:depthLimit
+                             maxNodes:nodeLimit
+                          processName:procName
+                                 into:nodes];
+            }
+        }
+
+        NSInteger costMs = (NSInteger)([[NSDate date] timeIntervalSinceDate:start] * 1000.0);
+        return @{
+            @"ok": @(nodes.count > 0),
+            @"costMs": @(costMs),
+            @"targetCount": @(targets.count),
+            @"nodeCount": @(nodes.count),
+            @"errors": errors,
+            @"nodes": nodes
+        };
+    } @catch (NSException *exception) {
+        return @{
+            @"ok": @NO,
+            @"message": [NSString stringWithFormat:@"捕获异常 %@: %@", exception.name, exception.reason ?: @""]
+        };
+    }
+}
+
++ (NSDictionary<NSString *, id> *)synthesizeTapAtX:(double)x
+                                                 y:(double)y
+                                        durationMs:(NSInteger)durationMs {
+    @try {
+        Class pathCls = NSClassFromString(@"XCPointerEventPath");
+        Class recCls = NSClassFromString(@"XCSynthesizedEventRecord");
+        if (pathCls == Nil || recCls == Nil) {
+            return @{ @"ok": @NO, @"message": @"XCPointerEventPath 或 XCSynthesizedEventRecord 未加载" };
+        }
+
+        SEL initTouchSel = NSSelectorFromString(@"initForTouchAtPoint:offset:");
+        SEL liftSel = NSSelectorFromString(@"liftUpAtOffset:");
+        SEL addPathSel = NSSelectorFromString(@"addPointerEventPath:");
+        SEL synthSel = NSSelectorFromString(@"synthesizeWithError:");
+
+        if (![pathCls instancesRespondToSelector:initTouchSel] ||
+            ![pathCls instancesRespondToSelector:liftSel] ||
+            ![recCls instancesRespondToSelector:addPathSel] ||
+            ![recCls instancesRespondToSelector:synthSel]) {
+            return @{
+                @"ok": @NO,
+                @"message": @"触控合成类缺少预期 selector",
+                @"pathMethods": [self inspectMethodsOfClassNamed:@"XCPointerEventPath"],
+                @"recordMethods": [self inspectMethodsOfClassNamed:@"XCSynthesizedEventRecord"]
+            };
+        }
+
+        CGPoint pt = CGPointMake((CGFloat)x, (CGFloat)y);
+        NSTimeInterval holdSec = MAX(0.02, (double)durationMs / 1000.0);
+
+        id path = ((id (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)([pathCls alloc], initTouchSel, pt, 0.0);
+        ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(path, liftSel, holdSec);
+
+        id record = nil;
+        SEL initNameSel = NSSelectorFromString(@"initWithName:interfaceOrientation:");
+        if ([recCls instancesRespondToSelector:initNameSel]) {
+            record = ((id (*)(id, SEL, NSString *, NSInteger))objc_msgSend)([recCls alloc], initNameSel, @"iAutoJS-Tap", 1);
+        } else {
+            record = [[recCls alloc] init];
+        }
+        ((void (*)(id, SEL, id))objc_msgSend)(record, addPathSel, path);
+
+        NSError *error = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, NSError * __autoreleasing *))objc_msgSend)(record, synthSel, &error);
+        return @{
+            @"ok": @(ok),
+            @"x": @(x),
+            @"y": @(y),
+            @"durationMs": @(durationMs),
+            @"error": error ? (error.localizedDescription ?: [error description]) : @""
+        };
+    } @catch (NSException *exception) {
+        return @{
+            @"ok": @NO,
+            @"message": [NSString stringWithFormat:@"捕获异常 %@: %@", exception.name, exception.reason ?: @""]
+        };
+    }
+}
+
++ (NSDictionary<NSString *, id> *)synthesizeSwipeFromX:(double)x1
+                                                    y1:(double)y1
+                                                   toX:(double)x2
+                                                    y2:(double)y2
+                                            durationMs:(NSInteger)durationMs {
+    @try {
+        Class pathCls = NSClassFromString(@"XCPointerEventPath");
+        Class recCls = NSClassFromString(@"XCSynthesizedEventRecord");
+        if (pathCls == Nil || recCls == Nil) {
+            return @{ @"ok": @NO, @"message": @"XCPointerEventPath 或 XCSynthesizedEventRecord 未加载" };
+        }
+
+        SEL initTouchSel = NSSelectorFromString(@"initForTouchAtPoint:offset:");
+        SEL moveSel = NSSelectorFromString(@"moveToPoint:atOffset:");
+        SEL liftSel = NSSelectorFromString(@"liftUpAtOffset:");
+        SEL addPathSel = NSSelectorFromString(@"addPointerEventPath:");
+        SEL synthSel = NSSelectorFromString(@"synthesizeWithError:");
+
+        if (![pathCls instancesRespondToSelector:initTouchSel] ||
+            ![pathCls instancesRespondToSelector:moveSel] ||
+            ![pathCls instancesRespondToSelector:liftSel] ||
+            ![recCls instancesRespondToSelector:addPathSel] ||
+            ![recCls instancesRespondToSelector:synthSel]) {
+            return @{ @"ok": @NO, @"message": @"滑动合成缺少预期 selector" };
+        }
+
+        NSTimeInterval totalSec = MAX(0.08, (double)durationMs / 1000.0);
+        NSInteger steps = 12;
+        id path = ((id (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)(
+            [pathCls alloc], initTouchSel, CGPointMake((CGFloat)x1, (CGFloat)y1), 0.0
+        );
+        // 使用平滑缓动曲线 (smoothstep) 生成滑动路径点
+        for (NSInteger i = 1; i <= steps; i++) {
+            double t = (double)i / (double)steps;
+            double ease = t * t * (3.0 - 2.0 * t);
+            CGPoint p = CGPointMake((CGFloat)(x1 + (x2 - x1) * ease), (CGFloat)(y1 + (y2 - y1) * ease));
+            ((void (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)(path, moveSel, p, totalSec * t);
+        }
+        ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(path, liftSel, totalSec + 0.02);
+
+        id record = nil;
+        SEL initNameSel = NSSelectorFromString(@"initWithName:interfaceOrientation:");
+        if ([recCls instancesRespondToSelector:initNameSel]) {
+            record = ((id (*)(id, SEL, NSString *, NSInteger))objc_msgSend)([recCls alloc], initNameSel, @"iAutoJS-Swipe", 1);
+        } else {
+            record = [[recCls alloc] init];
+        }
+        ((void (*)(id, SEL, id))objc_msgSend)(record, addPathSel, path);
+
+        NSError *error = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, NSError * __autoreleasing *))objc_msgSend)(record, synthSel, &error);
+        return @{
+            @"ok": @(ok),
+            @"error": error ? (error.localizedDescription ?: [error description]) : @""
         };
     } @catch (NSException *exception) {
         return @{

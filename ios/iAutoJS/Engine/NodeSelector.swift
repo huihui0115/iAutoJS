@@ -238,3 +238,97 @@ final class InactiveProbeDriver: AutomationDriver {
         Bundle.main.bundleIdentifier ?? "com.iautojs.runner"
     }
 }
+
+/// 真实 Self-Runner 驱动（进程内直调 XCAXClient_iOS 原生节点树 + XCPointerEventPath 触控合成）
+final class SelfRunnerDriver: AutomationDriver {
+    let name = "SelfRunnerDriver (XCTest 进程内直调)"
+    private(set) var isActive: Bool = true
+    let supportsNodeTree: Bool = true
+
+    func snapshotNodes(maxDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool) -> [UINode] {
+        let res = SelfRunnerBridge.dumpForegroundNodes(
+            maxDepth: maxDepth,
+            maxNodes: 600,
+            includeSpringBoard: includeSpringBoard
+        )
+        guard let rawList = res["nodes"] as? [[String: Any]] else {
+            return []
+        }
+        var out: [UINode] = []
+        out.reserveCapacity(rawList.count)
+        for item in rawList {
+            let visible = (item["visible"] as? Bool) ?? true
+            if visibleOnly && !visible { continue }
+            let rect = NodeRect(
+                x: (item["x"] as? Double) ?? 0,
+                y: (item["y"] as? Double) ?? 0,
+                width: (item["width"] as? Double) ?? 0,
+                height: (item["height"] as? Double) ?? 0
+            )
+            out.append(UINode(
+                uid: (item["uid"] as? String) ?? "",
+                type: (item["type"] as? String) ?? "Other",
+                identifier: (item["identifier"] as? String) ?? "",
+                label: (item["label"] as? String) ?? "",
+                title: (item["title"] as? String) ?? "",
+                value: (item["value"] as? String) ?? "",
+                bounds: rect,
+                depth: (item["depth"] as? Int) ?? 0,
+                visible: visible,
+                enabled: (item["enabled"] as? Bool) ?? true,
+                selected: (item["selected"] as? Bool) ?? false,
+                process: (item["process"] as? String) ?? ""
+            ))
+        }
+        return out
+    }
+
+    func tap(x: Double, y: Double, durationMs: Int) -> Bool {
+        let res = SelfRunnerBridge.synthesizeTap(x: x, y: y, durationMs: durationMs)
+        let ok = (res["ok"] as? Bool) ?? false
+        if !ok {
+            let err = (res["error"] as? String) ?? (res["message"] as? String) ?? "未知错误"
+            LogStore.shared.error("SelfRunner tap(\(Int(x)), \(Int(y))) 失败: \(err)")
+        }
+        return ok
+    }
+
+    func swipe(x1: Double, y1: Double, x2: Double, y2: Double, durationMs: Int) -> Bool {
+        let res = SelfRunnerBridge.synthesizeSwipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: durationMs)
+        let ok = (res["ok"] as? Bool) ?? false
+        if !ok {
+            let err = (res["error"] as? String) ?? (res["message"] as? String) ?? "未知错误"
+            LogStore.shared.error("SelfRunner swipe 失败: \(err)")
+        }
+        return ok
+    }
+
+    func performSemanticClick(nodeUid: String) -> Bool {
+        LogStore.shared.warn("performSemanticClick(\(nodeUid)) 将在 Stage 2 接入 AXPress，请先使用 click()")
+        return false
+    }
+
+    func inputText(_ text: String) -> Bool {
+        LogStore.shared.warn("inputText 将在 Stage 2 接入键盘合成")
+        return false
+    }
+
+    func pressKey(_ key: String) -> Bool {
+        LogStore.shared.warn("pressKey(\(key)) 将在 Stage 2 接入 XCUIDevice")
+        return false
+    }
+
+    func launchApp(bundleId: String) -> Bool {
+        LogStore.shared.warn("launchApp(\(bundleId)) 将在 Stage 2 接入 XCUIApplication")
+        return false
+    }
+
+    func terminateApp(bundleId: String) -> Bool {
+        LogStore.shared.warn("terminateApp(\(bundleId)) 将在 Stage 2 接入 XCUIApplication")
+        return false
+    }
+
+    func currentBundleId() -> String {
+        Bundle.main.bundleIdentifier ?? "com.iautojs.runner"
+    }
+}
