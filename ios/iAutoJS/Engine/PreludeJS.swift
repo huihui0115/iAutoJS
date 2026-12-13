@@ -348,8 +348,36 @@ enum PreludeJS {
 
   function buildSelector(target, exact) {
     if (isSelectorObject(target)) return target;
+    // 支持极简多参数对象选择器: e.g. click({ type: "Button", textContains: "Follow", enabled: true, index: 0 })
+    if (target && typeof target === "object" && !isNodeObject(target)) {
+      let sel = node().maxDepth(target.maxDepth !== undefined ? Number(target.maxDepth) : 28);
+      if (target.includeOffscreen) sel = sel.includeOffscreen();
+      if (target.visible !== undefined) sel = sel.visible(Boolean(target.visible));
+      if (target.enabled !== undefined) sel = sel.enabled(Boolean(target.enabled));
+      if (target.selected !== undefined) sel = sel.selected(Boolean(target.selected));
+      if (target.type) sel = sel.type(String(target.type));
+      if (target.id !== undefined && target.id !== "") sel = sel.id(String(target.id));
+      if (target.idContains) sel = sel.idContains(String(target.idContains));
+      if (target.text !== undefined) sel = sel.text(String(target.text));
+      if (target.textContains) sel = sel.textContains(String(target.textContains));
+      if (target.textMatches) sel = sel.textMatches(String(target.textMatches));
+      if (target.label !== undefined) sel = sel.label(String(target.label));
+      if (target.labelContains) sel = sel.labelContains(String(target.labelContains));
+      if (target.title !== undefined) sel = sel.title(String(target.title));
+      if (target.titleContains) sel = sel.titleContains(String(target.titleContains));
+      if (target.value !== undefined) sel = sel.value(String(target.value));
+      if (target.valueContains) sel = sel.valueContains(String(target.valueContains));
+      if (target.depth !== undefined) sel = sel.depth(Number(target.depth));
+      if (target.process) sel = sel.process(String(target.process));
+      const reg = target.region || target.boundsInside;
+      if (Array.isArray(reg) && reg.length >= 4) {
+        sel = sel.boundsInside(Number(reg[0]), Number(reg[1]), Number(reg[2]), Number(reg[3]));
+      }
+      if (target.index !== undefined) sel = sel.index(Number(target.index));
+      return sel;
+    }
     const str = String(target ?? "");
-    const sel = node().maxDepth(22);
+    const sel = node().maxDepth(24);
     return exact ? sel.text(str) : sel.textContains(str);
   }
 
@@ -1250,6 +1278,10 @@ enum PreludeJS {
     const pt = findColor(hex, region, sim);
     return pt ? tapPointHuman(pt.x, pt.y, 2) : false;
   }
+  function clickColors(firstHex, offsets, region, sim) {
+    const pt = findColors(firstHex, offsets, region, sim);
+    return pt ? tapPointHuman(pt.x, pt.y, 2.5) : false;
+  }
 
   // =========================================================================
   // 7. File Queue, Deduplication Set, Binary Base64 & CSV Reporting (fs.*)
@@ -1593,7 +1625,7 @@ enum PreludeJS {
     totp, totpFresh, checkIP, ensureCountry,
     setOcrLang, setOcrMode, ocrAll, ocrFind, ocrClick,
     findImage, findAllImages, existsImage, waitImage, clickImage, clickImageRandom, scanQRCode, screenshot,
-    getColor, matchColor, findColor, findColors, clickColor,
+    getColor, matchColor, findColor, findColors, clickColor, clickColors,
     fs, require, ui, threads, retry, defineConfig, saveConfig, cloud, requestHuman, reportCloud, runFlow,
     autoDismiss, tiktok
   };

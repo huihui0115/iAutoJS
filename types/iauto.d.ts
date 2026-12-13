@@ -76,20 +76,48 @@ interface TreeOptions {
 }
 declare function setTreeOptions(options: TreeOptions): Required<TreeOptions>;
 
+/** 多参数对象字面量节点选择器（支持在 Web Studio 中自由勾选任意组合） */
+interface NodeCriteria {
+  type?: string;
+  id?: string;
+  idContains?: string;
+  text?: string;
+  textContains?: string;
+  textMatches?: string;
+  label?: string;
+  labelContains?: string;
+  title?: string;
+  titleContains?: string;
+  value?: string;
+  valueContains?: string;
+  enabled?: boolean;
+  visible?: boolean;
+  selected?: boolean;
+  depth?: number;
+  process?: string;
+  region?: RegionTuple;
+  boundsInside?: RegionTuple;
+  index?: number;
+  maxDepth?: number;
+  includeOffscreen?: boolean;
+}
+
+type NodeTarget = string | NodeCriteria | NodeSelector | UINodeObject;
+
 declare function click(x: number, y: number): boolean;
-declare function click(target: string | NodeSelector | UINodeObject, timeoutMs?: number): boolean;
+declare function click(target: NodeTarget, timeoutMs?: number): boolean;
 /** 在目标节点的有效矩形范围内均匀随机生成落点并点击（防固定中心坐标风控，paddingRatio 默认 0.18 避开边缘） */
-declare function clickRandom(target: string | NodeSelector | UINodeObject, timeoutMs?: number, paddingRatio?: number): boolean;
+declare function clickRandom(target: NodeTarget, timeoutMs?: number, paddingRatio?: number): boolean;
 declare function clickExact(text: string, timeoutMs?: number): boolean;
 declare function clickId(id: string, timeoutMs?: number): boolean;
 /** 点击第 index 个匹配元素（支持负数，如 -1 表示最后一个） */
-declare function clickAt(target: string | NodeSelector, index: number, timeoutMs?: number): boolean;
-declare function clickIf(target: string | NodeSelector): boolean;
+declare function clickAt(target: string | NodeCriteria | NodeSelector, index: number, timeoutMs?: number): boolean;
+declare function clickIf(target: string | NodeCriteria | NodeSelector): boolean;
 declare function clickAny(targets: string[]): boolean;
 /** 原生节点树 + Apple Vision OCR 双擎兜底点击 */
 declare function smartClick(text: string, timeoutMs?: number): boolean;
 declare function longClick(x: number, y: number, durationMs?: number): boolean;
-declare function longClick(target: string | NodeSelector | UINodeObject, durationMs?: number): boolean;
+declare function longClick(target: NodeTarget, durationMs?: number): boolean;
 declare function doubleTap(x?: number, y?: number): boolean;
 
 declare function findRightOf(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): UINodeObject | null;
@@ -110,17 +138,17 @@ declare function readRightOf(anchor: string | NodeSelector | UINodeObject, filte
 // 2. 等待、判断、30秒防卡死页面变化检测与文本提取
 // ============================================================================
 
-declare function wait(target: string | NodeSelector, timeoutMs?: number): UINodeObject | null;
+declare function wait(target: string | NodeCriteria | NodeSelector, timeoutMs?: number): UINodeObject | null;
 declare function waitExact(text: string, timeoutMs?: number): UINodeObject | null;
 declare function waitId(id: string, timeoutMs?: number): UINodeObject | null;
 declare function waitAny(targets: string[], timeoutMs?: number): string | null;
 declare function waitAll(targets: string[], timeoutMs?: number): boolean;
-declare function waitGone(target: string | NodeSelector, timeoutMs?: number): boolean;
-declare function exists(target: string | NodeSelector): boolean;
+declare function waitGone(target: string | NodeCriteria | NodeSelector, timeoutMs?: number): boolean;
+declare function exists(target: string | NodeCriteria | NodeSelector): boolean;
 declare function existsId(id: string): boolean;
-declare function countNodes(target: string | NodeSelector): number;
-declare function findAllTexts(target?: string | NodeSelector): string[];
-declare function readText(target: string | NodeSelector, timeoutMs?: number): string;
+declare function countNodes(target: string | NodeCriteria | NodeSelector): number;
+declare function findAllTexts(target?: string | NodeCriteria | NodeSelector): string[];
+declare function readText(target: string | NodeCriteria | NodeSelector, timeoutMs?: number): string;
 
 interface PageFingerprint {
   ts: number;
@@ -152,11 +180,11 @@ declare function swipeRight(ratio?: number, durationMs?: number): boolean;
 declare function back(): boolean;
 declare function nextVideo(): boolean;
 declare function prevVideo(): boolean;
-declare function scrollWait(target: string | NodeSelector, maxSwipes?: number): UINodeObject | null;
-declare function scrollClick(target: string | NodeSelector, maxSwipes?: number): boolean;
+declare function scrollWait(target: string | NodeCriteria | NodeSelector, maxSwipes?: number): UINodeObject | null;
+declare function scrollClick(target: string | NodeCriteria | NodeSelector, maxSwipes?: number): boolean;
 
 declare function input(text: string): boolean;
-declare function input(target: string | NodeSelector, text: string): boolean;
+declare function input(target: string | NodeCriteria | NodeSelector, text: string): boolean;
 declare function getClipboard(): string;
 declare function setClipboard(text: string): boolean;
 declare function paste(text: string): boolean;
@@ -322,7 +350,14 @@ declare function findColors(
   region?: RegionTuple,
   similarity?: number
 ): PointPt | null;
-declare function clickColor(hexColor: string, region?: RegionTuple, similarity?: number): boolean;
+declare function clickColor(hexColor: string, region?: RegionTuple | null, similarity?: number): boolean;
+/** 多点找色并自动点击命中位置（offsets 格式如 `"12|4|#FFFFFF,-8|10|#161823"`） */
+declare function clickColors(
+  firstHex: string,
+  offsets: Array<[number, number, string]> | string,
+  region?: RegionTuple | null,
+  similarity?: number
+): boolean;
 
 // ============================================================================
 // 6. 本地文件、账号队列、去重集合与加密哈希套件 (fs & crypto)
@@ -513,8 +548,17 @@ interface NodeSelector {
   text(value: string): NodeSelector;
   textContains(substring: string): NodeSelector;
   textMatches(regexPattern: string): NodeSelector;
+  label(value: string): NodeSelector;
+  labelContains(substring: string): NodeSelector;
+  title(value: string): NodeSelector;
+  titleContains(substring: string): NodeSelector;
+  value(val: string): NodeSelector;
+  valueContains(substring: string): NodeSelector;
   id(identifier: string): NodeSelector;
   idContains(substring: string): NodeSelector;
+  depth(exactDepth: number): NodeSelector;
+  process(processName: string): NodeSelector;
+  index(targetIndex: number): NodeSelector;
   visible(isVisible: boolean): NodeSelector;
   includeOffscreen(): NodeSelector;
   enabled(isEnabled: boolean): NodeSelector;

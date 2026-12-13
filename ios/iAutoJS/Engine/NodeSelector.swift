@@ -248,8 +248,16 @@ final class NodeQuery {
     var textExact: String?
     var textContainsStr: String?
     var textRegex: NSRegularExpression?
+    var labelExact: String?
+    var labelContainsStr: String?
+    var titleExact: String?
+    var titleContainsStr: String?
+    var valueExact: String?
+    var valueContainsStr: String?
     var idExact: String?
     var idContainsStr: String?
+    var depthExact: Int?
+    var processExact: String?
     var visibleFilter: Bool? = true
     var skipOffscreen: Bool = true
     var enabledFilter: Bool?
@@ -260,16 +268,24 @@ final class NodeQuery {
 
     func matches(_ node: UINode, screenWidth: Double, screenHeight: Double) -> Bool {
         if node.depth > maxDepthValue { return false }
+        if let d = depthExact, node.depth != d { return false }
         if !includeSystemAlertsValue && node.process == "SpringBoard" { return false }
+        if let proc = processExact, !proc.isEmpty, node.process != proc { return false }
         if let v = visibleFilter, node.visible != v { return false }
         if skipOffscreen && !node.bounds.intersects(width: screenWidth, height: screenHeight) {
             return false
         }
         if let e = enabledFilter, node.enabled != e { return false }
         if let s = selectedFilter, node.selected != s { return false }
-        if let t = elementType, node.type != t { return false }
+        if let t = elementType, !t.isEmpty, node.type != t { return false }
         if let idE = idExact, node.identifier != idE { return false }
         if let idC = idContainsStr, !node.identifier.contains(idC) { return false }
+        if let lbE = labelExact, node.label != lbE { return false }
+        if let lbC = labelContainsStr, !node.label.contains(lbC) { return false }
+        if let ttE = titleExact, node.title != ttE { return false }
+        if let ttC = titleContainsStr, !node.title.contains(ttC) { return false }
+        if let valE = valueExact, node.value != valE { return false }
+        if let valC = valueContainsStr, !node.value.contains(valC) { return false }
 
         let combined = node.text
         if let tx = textExact {

@@ -616,71 +616,126 @@ final class LocalServer: ObservableObject {
         })
     }
 
-    // MARK: - 内置电脑端专业级三栏可视化 Web Studio v0.5.0 (精准等比画布零裁切 + 框选截小图 + Accelerate 找图 + 节点拾取)
+    // MARK: - 内置电脑端专业级三栏可视化 Web Studio Pro v0.5.0 (对标并超越 AScript/EasyClick: 多属性自由勾选 + 实时全屏命中高亮 + 8x放大镜多点找色 + 截小图模板库 + 区域OCR)
     private static let studioHTML = #"""
 <!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>iAutoJS Studio v0.5.0 — 原生节点拾取 + 毫秒级找图工作台</title>
+  <title>iAutoJS Studio Pro — 多参节点检索 · 多点图色 · 找图 · OCR 一体化工作台</title>
   <style>
     :root {
-      --bg:#0b0f14; --panel:#131922; --panel2:#0e131a; --bd:#263040;
-      --tx:#e6edf3; --sub:#8b98a9; --acc:#2f81f7; --ok:#3fb950; --warn:#d29922; --err:#f85149;
+      --bg:#0b0f14; --panel:#131922; --panel2:#0d1219; --panel3:#18202c; --bd:#263142;
+      --tx:#e6edf3; --sub:#8b98a9; --acc:#2f81f7; --ok:#3fb950; --warn:#e3b341; --err:#f85149; --purp:#a371f7;
     }
     * { box-sizing:border-box; }
-    body { margin:0; background:var(--bg); color:var(--tx); font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif; height:100vh; display:flex; flex-direction:column; overflow:hidden; }
-    header { height:46px; background:var(--panel); border-bottom:1px solid var(--bd); padding:0 14px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-shrink:0; }
-    .brand { display:flex; align-items:center; gap:8px; font-weight:700; font-size:15px; flex-wrap:wrap; }
-    .badge { font-size:11px; padding:2px 8px; border-radius:99px; background:#1f2937; color:var(--sub); font-weight:600; }
-    .badge.ok { background:rgba(63,185,80,.16); color:var(--ok); border:1px solid rgba(63,185,80,.35); }
-    .badge.err { background:rgba(248,81,73,.16); color:var(--err); border:1px solid rgba(248,81,73,.35); }
-    .top-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
-    button, select, input { font:inherit; color:var(--tx); }
-    button { background:var(--acc); border:none; border-radius:6px; padding:5px 10px; cursor:pointer; font-weight:600; font-size:12px; }
-    button:hover { filter:brightness(1.08); }
-    button.sec { background:#1c2432; border:1px solid var(--bd); }
+    body { margin:0; background:var(--bg); color:var(--tx); font:12.5px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; height:100vh; display:flex; flex-direction:column; overflow:hidden; }
+    header { height:44px; background:var(--panel); border-bottom:1px solid var(--bd); padding:0 12px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-shrink:0; }
+    .brand { display:flex; align-items:center; gap:7px; font-weight:700; font-size:14px; flex-wrap:wrap; }
+    .badge { font-size:11px; padding:2px 8px; border-radius:99px; background:#1e2736; color:var(--sub); font-weight:600; }
+    .badge.ok { background:rgba(63,185,80,.16); color:var(--ok); border:1px solid rgba(63,185,80,.38); }
+    .badge.warn { background:rgba(227,179,65,.16); color:var(--warn); border:1px solid rgba(227,179,65,.38); }
+    .badge.err { background:rgba(248,81,73,.16); color:var(--err); border:1px solid rgba(248,81,73,.38); }
+    .top-actions { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
+
+    button, select, input, textarea { font:inherit; color:var(--tx); }
+    button { background:var(--acc); border:none; border-radius:5px; padding:4px 9px; cursor:pointer; font-weight:600; font-size:12px; transition:filter .12s; white-space:nowrap; }
+    button:hover { filter:brightness(1.1); }
+    button.sec { background:#1b2331; border:1px solid var(--bd); font-weight:500; }
     button.ok { background:#238636; }
+    button.warn { background:#9e6a03; }
     button.danger { background:var(--err); }
-    button.active { outline:2px solid #58a6ff; background:#1f3a68; }
-    select, input[type="text"] { background:var(--panel2); border:1px solid var(--bd); border-radius:6px; padding:4px 8px; font-size:12px; }
+    button.active { outline:1.5px solid #58a6ff; background:#1c3b6e; color:#fff; }
+    button.xs { padding:2px 7px; font-size:11px; border-radius:4px; }
+    select, input[type="text"], input[type="number"] { background:var(--panel2); border:1px solid var(--bd); border-radius:5px; padding:3px 7px; font-size:12px; outline:none; }
+    select:focus, input[type="text"]:focus, input[type="number"]:focus { border-color:#58a6ff; }
+    input[type="checkbox"] { accent-color:var(--acc); cursor:pointer; }
 
-    .workspace { flex:1; display:grid; grid-template-columns: 360px 380px 1fr; gap:1px; background:var(--bd); min-height:0; }
+    .workspace { flex:1; display:grid; grid-template-columns: 356px 486px 1fr; gap:1px; background:var(--bd); min-height:0; }
     .col { background:var(--panel); display:flex; flex-direction:column; min-height:0; overflow:hidden; }
-    .col-hd { padding:8px 10px; background:var(--panel2); border-bottom:1px solid var(--bd); display:flex; align-items:center; justify-content:space-between; gap:6px; flex-shrink:0; font-weight:600; font-size:12px; }
-    .toolbar { padding:6px 10px; border-bottom:1px solid var(--bd); display:flex; flex-wrap:wrap; gap:5px; align-items:center; flex-shrink:0; }
+    .col-hd { padding:6px 10px; background:var(--panel2); border-bottom:1px solid var(--bd); display:flex; align-items:center; justify-content:space-between; gap:6px; flex-shrink:0; font-weight:600; font-size:12px; }
+    .toolbar { padding:5px 8px; border-bottom:1px solid var(--bd); display:flex; flex-wrap:wrap; gap:4px; align-items:center; flex-shrink:0; }
 
+    /* 左栏：真机屏幕与 8x 像素放大镜 */
     .screen-stage { flex:1; background:#070a0e; display:flex; align-items:center; justify-content:center; padding:8px; position:relative; min-height:0; overflow:hidden; }
-    .canvas-box { position:relative; box-sizing:content-box; line-height:0; border:1px solid var(--bd); border-radius:10px; overflow:hidden; box-shadow:0 8px 24px rgba(0,0,0,.5); flex-shrink:0; }
+    .canvas-box { position:relative; box-sizing:content-box; line-height:0; border:1px solid var(--bd); border-radius:10px; overflow:hidden; box-shadow:0 8px 24px rgba(0,0,0,.55); flex-shrink:0; }
     #screenImg { display:block; width:100%; height:100%; object-fit:fill; user-select:none; -webkit-user-drag:none; }
     #overlayCanvas { position:absolute; left:0; top:0; width:100%; height:100%; cursor:crosshair; }
-    .coord-bar { padding:6px 10px; border-top:1px solid var(--bd); background:var(--panel2); font-family:Consolas,Menlo,monospace; font-size:11px; color:var(--sub); display:flex; justify-content:space-between; align-items:center; flex-shrink:0; }
+    .loupe-box { position:absolute; right:10px; top:10px; width:116px; background:rgba(13,18,25,.94); border:1px solid #58a6ff; border-radius:8px; padding:5px; pointer-events:none; display:none; box-shadow:0 6px 18px rgba(0,0,0,.65); z-index:20; text-align:center; }
+    .loupe-box canvas { width:104px; height:104px; image-rendering:pixelated; border-radius:4px; border:1px solid var(--bd); display:block; margin:0 auto 4px; }
+    .loupe-meta { font:10.5px/1.3 Consolas,Menlo,monospace; color:#e6edf3; }
+    .coord-bar { padding:5px 10px; border-top:1px solid var(--bd); background:var(--panel2); font-family:Consolas,Menlo,monospace; font-size:11px; color:var(--sub); display:flex; justify-content:space-between; align-items:center; flex-shrink:0; }
     .color-chip { display:inline-block; width:11px; height:11px; border-radius:3px; border:1px solid #fff; vertical-align:middle; margin-right:4px; }
 
-    .tree-list { flex:1; overflow:auto; padding:6px; font-family:Consolas,Menlo,monospace; font-size:11.5px; }
-    .tree-row { padding:3px 6px; border-radius:4px; cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:#c9d1d9; }
+    /* 中栏：三大工作台页签 (节点检索 / 图色助手 / OCR与手势) */
+    .tab-bar { display:flex; background:var(--panel2); border-bottom:1px solid var(--bd); flex-shrink:0; }
+    .tab-btn { flex:1; padding:8px 6px; text-align:center; font-weight:600; font-size:12px; color:var(--sub); cursor:pointer; border-bottom:2px solid transparent; background:transparent; border-radius:0; }
+    .tab-btn:hover { color:var(--tx); background:rgba(255,255,255,.03); }
+    .tab-btn.active { color:#58a6ff; border-bottom-color:#58a6ff; background:rgba(47,129,247,.08); outline:none; }
+    .tab-pane { display:none; flex:1; flex-direction:column; min-height:0; overflow:hidden; }
+    .tab-pane.active { display:flex; }
+
+    /* 节点树与类型快筛胶囊 */
+    .chip-row { display:flex; gap:4px; flex-wrap:wrap; padding:5px 8px; border-bottom:1px solid var(--bd); background:#10161f; flex-shrink:0; }
+    .chip { padding:2px 7px; border-radius:99px; font-size:11px; background:#1b2331; color:var(--sub); cursor:pointer; border:1px solid transparent; user-select:none; }
+    .chip:hover { color:var(--tx); }
+    .chip.active { background:#1c3b6e; color:#fff; border-color:#58a6ff; font-weight:600; }
+    .tree-list { flex:1; min-height:130px; overflow:auto; padding:4px 6px; font-family:Consolas,Menlo,monospace; font-size:11.5px; }
+    .tree-row { padding:2.5px 6px; border-radius:4px; cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:#c9d1d9; display:flex; align-items:center; gap:4px; }
     .tree-row:hover { background:#1d2635; }
     .tree-row.sel { background:#1f3d73; color:#fff; font-weight:600; }
+    .tree-row.multi-hit { border-left:2px solid var(--warn); }
+    .tree-twisty { display:inline-block; width:12px; text-align:center; color:var(--sub); font-size:10px; flex-shrink:0; }
     .tree-type { color:#79c0ff; }
     .tree-txt { color:#a5d6ff; }
     .tree-id { color:#d2a8ff; }
-    .inspector { height:255px; border-top:1px solid var(--bd); background:var(--panel2); padding:8px 10px; overflow:auto; flex-shrink:0; display:flex; flex-direction:column; gap:6px; }
-    .code-gen { background:#080b10; border:1px solid var(--bd); border-radius:6px; padding:6px 8px; font-family:Consolas,Menlo,monospace; font-size:11.5px; color:#7ee787; word-break:break-all; }
-    .kv-table { display:grid; grid-template-columns:72px 1fr; gap:3px 6px; font-size:11.5px; }
-    .kv-table b { color:var(--sub); font-weight:500; }
 
+    /* 多参数自由勾选与代码生成器 */
+    .builder-panel { border-top:2px solid var(--bd); background:var(--panel2); padding:8px 10px; overflow-y:auto; flex-shrink:0; max-height:62%; display:flex; flex-direction:column; gap:6px; }
+    .sec-title { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11.5px; font-weight:700; color:#c9d1d9; }
+    .attr-list { display:flex; flex-direction:column; gap:4px; background:#0a0e14; border:1px solid var(--bd); border-radius:6px; padding:6px; }
+    .attr-row { display:grid; grid-template-columns: 78px 66px 1fr; gap:4px; align-items:center; font-size:11.5px; }
+    .attr-row label { display:flex; align-items:center; gap:4px; cursor:pointer; color:#c9d1d9; font-family:Consolas,Menlo,monospace; white-space:nowrap; overflow:hidden; }
+    .attr-row select { padding:2px 4px; font-size:11px; }
+    .attr-row input[type="text"], .attr-row input[type="number"] { padding:2px 6px; font-size:11.5px; font-family:Consolas,Menlo,monospace; width:100%; }
+    .attr-inline { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:2px 2px; font-size:11.5px; font-family:Consolas,Menlo,monospace; }
+    .attr-inline label { display:flex; align-items:center; gap:3px; cursor:pointer; color:#c9d1d9; }
+
+    .action-pills { display:flex; flex-wrap:wrap; gap:4px; }
+    .act-pill { padding:3px 7px; border-radius:5px; font-size:11px; background:#19212e; border:1px solid var(--bd); color:#c9d1d9; cursor:pointer; user-select:none; }
+    .act-pill:hover { border-color:#58a6ff; }
+    .act-pill.active { background:#1f4380; border-color:#58a6ff; color:#fff; font-weight:600; }
+
+    .code-box { width:100%; min-height:52px; max-height:95px; background:#070a0f; border:1px solid #304057; border-radius:6px; padding:6px 8px; font:12px/1.45 Consolas,Menlo,monospace; color:#7ee787; resize:vertical; outline:none; }
+    .code-box:focus { border-color:#58a6ff; }
+    .btn-bar { display:flex; gap:5px; flex-wrap:wrap; align-items:center; }
+
+    /* 图色与模板工作台卡片 */
+    .tool-scroll { flex:1; overflow-y:auto; padding:8px 10px; display:flex; flex-direction:column; gap:10px; }
+    .card { background:var(--panel2); border:1px solid var(--bd); border-radius:7px; padding:8px 10px; display:flex; flex-direction:column; gap:6px; }
+    .pt-list { display:flex; flex-direction:column; gap:3px; max-height:135px; overflow-y:auto; font:11px/1.4 Consolas,Menlo,monospace; }
+    .pt-item { display:flex; align-items:center; justify-content:space-between; gap:6px; background:#090d13; padding:3px 6px; border-radius:4px; border:1px solid #1d2635; }
+    .tpl-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(128px, 1fr)); gap:5px; max-height:145px; overflow-y:auto; }
+    .tpl-item { background:#090d13; border:1px solid var(--bd); border-radius:5px; padding:4px 6px; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:4px; font:11px Consolas,monospace; }
+    .tpl-item.sel { border-color:#58a6ff; background:#16294a; color:#fff; }
+    .ocr-list { display:flex; flex-direction:column; gap:3px; max-height:210px; overflow-y:auto; font:11.5px Consolas,monospace; }
+    .ocr-row { background:#090d13; border:1px solid #1d2635; border-radius:4px; padding:4px 7px; cursor:pointer; display:flex; justify-content:space-between; gap:6px; }
+    .ocr-row:hover, .ocr-row.sel { border-color:#58a6ff; background:#16294a; }
+
+    /* 右栏：代码编辑器与控制台 */
     .editor-wrap { flex:1; display:flex; flex-direction:column; min-height:0; }
     #codeEditor { flex:1; width:100%; background:#080b10; color:#e6edf3; border:none; outline:none; padding:12px; font:13px/1.55 Consolas,Menlo,"JetBrains Mono",monospace; resize:none; tab-size:2; }
-    .log-panel { height:225px; border-top:1px solid var(--bd); display:flex; flex-direction:column; background:#07090d; flex-shrink:0; }
-    #logBox { flex:1; margin:0; padding:8px 10px; overflow:auto; font:11.5px/1.48 Consolas,Menlo,monospace; white-space:pre-wrap; word-break:break-all; }
+    .log-panel { height:220px; border-top:1px solid var(--bd); display:flex; flex-direction:column; background:#07090d; flex-shrink:0; }
+    #logBox { flex:1; margin:0; padding:7px 10px; overflow:auto; font:11.5px/1.48 Consolas,Menlo,monospace; white-space:pre-wrap; word-break:break-all; }
     .log-JS { color:#58a6ff; } .log-WARN { color:#e3b341; } .log-ERROR { color:#ff7b72; } .log-INFO { color:#c9d1d9; }
 
-    @media (max-width: 1080px) {
+    @media (max-width: 1120px) {
       body { overflow:auto; height:auto; }
       .workspace { grid-template-columns:1fr; height:auto; }
       .screen-stage { min-height:520px; }
-      .tree-list { max-height:320px; }
+      .tree-list { max-height:280px; }
+      .builder-panel { max-height:none; }
       #codeEditor { min-height:280px; }
     }
   </style>
@@ -688,7 +743,7 @@ final class LocalServer: ObservableObject {
 <body>
   <header>
     <div class="brand">
-      <span>⚡ iAutoJS Studio</span>
+      <span>⚡ iAutoJS Studio Pro</span>
       <span class="badge" id="verBadge">v0.5.0</span>
       <span class="badge" id="drvBadge">检测驱动中...</span>
       <span class="badge" id="devBadge">--</span>
@@ -697,84 +752,351 @@ final class LocalServer: ObservableObject {
     <div class="top-actions">
       <button class="sec" id="btnKeepAlive" onclick="toggleKeepAlive()">后台保活: 关</button>
       <button class="sec" onclick="togglePiP()">画中画浮窗</button>
-      <button class="sec" onclick="selfActivate()">本机免电脑自激活</button>
+      <button class="sec" onclick="selfActivate()">本机自激活</button>
       <button class="sec" onclick="promptLaunchApp()">启动指定App</button>
     </div>
   </header>
 
   <div class="workspace">
+    <!-- ==================== 左栏：真机画面 + 8倍放大镜 + 交互模式 ==================== -->
     <div class="col">
       <div class="col-hd">
         <span>📱 真机画面与交互</span>
-        <label style="font-weight:400;color:var(--sub);cursor:pointer;">
-          <input type="checkbox" id="chkLive" onchange="toggleLiveStream()" /> 实时流
-        </label>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <label style="font-weight:400;color:var(--sub);cursor:pointer;" title="开启后每 0.55 秒自动同步手机画面">
+            <input type="checkbox" id="chkLive" onchange="toggleLiveStream()" /> 实时流
+          </label>
+          <button class="xs" onclick="refreshSnapshotAndTree()">🔄 刷新画面&amp;节点</button>
+        </div>
       </div>
       <div class="toolbar">
-        <button id="modeInspect" class="sec active" onclick="setMode('inspect')">🎯 拾取</button>
-        <button id="modeControl" class="sec" onclick="setMode('control')">👆 控屏</button>
-        <button id="modeColor" class="sec" onclick="setMode('color')">🎨 取色</button>
-        <button id="modeCrop" class="sec" onclick="setMode('crop')" title="在画面上拖拽框选小图图标保存为找图模板">✂️ 截小图</button>
-        <button onclick="refreshSnapshotAndTree()">刷新</button>
+        <button id="modeInspect" class="sec active" onclick="setMode('inspect')" title="点击画面定位控件并展开多参数勾选">🎯 拾取节点</button>
+        <button id="modeColor" class="sec" onclick="setMode('color')" title="在画面上连续点击多点自动生成多点找色偏移串">🎨 多点取色</button>
+        <button id="modeCrop" class="sec" onclick="setMode('crop')" title="拖拽框选查找区域 ROI 或截取保存找图小图">🔲 框选/截小图</button>
+        <button id="modeControl" class="sec" onclick="setMode('control')" title="鼠标点击或滑动直接控制手机并录制坐标手势">👆 控屏录制</button>
       </div>
       <div class="screen-stage">
         <div class="canvas-box">
-          <img id="screenImg" alt="点击『刷新』获取真机实时画面" onload="syncCanvasSize()" />
+          <img id="screenImg" crossorigin="anonymous" alt="点击上方『刷新画面&节点』获取真机画面" onload="onScreenImgLoaded()" />
           <canvas id="overlayCanvas"></canvas>
+        </div>
+        <div class="loupe-box" id="loupeBox">
+          <canvas id="loupeCanvas" width="104" height="104"></canvas>
+          <div class="loupe-meta" id="loupeMeta">(--, --)<br/>#000000</div>
         </div>
       </div>
       <div class="toolbar" style="border-top:1px solid var(--bd);border-bottom:none;justify-content:space-between;">
         <div style="display:flex;gap:4px;">
-          <button class="sec" onclick="pressKey('home')">Home</button>
-          <button class="sec" onclick="pressKey('volumeUp')">音量+</button>
-          <button class="sec" onclick="pressKey('lock')">锁屏</button>
+          <button class="sec xs" onclick="pressKey('home')">Home</button>
+          <button class="sec xs" onclick="pressKey('volumeUp')">音量+</button>
+          <button class="sec xs" onclick="pressKey('lock')">锁屏</button>
         </div>
         <div style="display:flex;gap:4px;flex:1;justify-content:flex-end;">
-          <input type="text" id="quickText" placeholder="输入文字发送到手机..." style="width:135px;" onkeydown="if(event.key==='Enter')sendQuickText()" />
-          <button class="sec" onclick="sendQuickText()">发送</button>
+          <input type="text" id="quickText" placeholder="输入文字直发手机..." style="width:140px;" onkeydown="if(event.key==='Enter')sendQuickText()" />
+          <button class="sec xs" onclick="sendQuickText()">发送</button>
         </div>
       </div>
       <div class="coord-bar">
         <span id="coordInfo">坐标: (--, --) pt</span>
+        <span id="roiInfo" style="color:#a371f7;"></span>
         <span id="colorInfo"></span>
       </div>
     </div>
 
+    <!-- ==================== 中栏：对标 AScript 三大可视化代码生成工作台 ==================== -->
     <div class="col">
-      <div class="col-hd">
-        <span>🌲 原生节点树 (<span id="nodeCount">0</span>)</span>
-        <div style="display:flex;gap:4px;">
-          <button class="sec" onclick="testFindImagePrompt()" style="padding:3px 7px;">测试找图</button>
-          <button class="sec" onclick="runFullOCR()" style="padding:3px 7px;">OCR</button>
+      <div class="tab-bar">
+        <button class="tab-btn active" id="tabBtnNode" onclick="switchInspectorTab('node')">🌲 节点多参检索</button>
+        <button class="tab-btn" id="tabBtnColor" onclick="switchInspectorTab('color')">🎨 图色 / 找图助手</button>
+        <button class="tab-btn" id="tabBtnOcr" onclick="switchInspectorTab('ocr')">🔤 OCR / 坐标手势</button>
+      </div>
+
+      <!-- ========== Tab 1: 节点树 + 多属性自由勾选代码生成器 ========== -->
+      <div class="tab-pane active" id="paneNode">
+        <div class="toolbar" style="justify-content:space-between;">
+          <input type="text" id="treeFilter" placeholder="🔍 搜索文本 / id / type / value..." style="flex:1;" oninput="renderTree()" />
+          <span style="font-size:11px;color:var(--sub);">共 <b id="nodeCount" style="color:var(--tx);">0</b></span>
+          <label style="font-size:11px;color:var(--sub);cursor:pointer;"><input type="checkbox" id="chkVisOnly" checked onchange="renderTree()" />仅可见</label>
         </div>
-      </div>
-      <div class="toolbar">
-        <input type="text" id="treeFilter" placeholder="搜索节点文本 / type / identifier..." style="flex:1;" oninput="renderTree()" />
-        <label style="font-size:11px;color:var(--sub);"><input type="checkbox" id="chkVisOnly" checked onchange="renderTree()" />仅可见</label>
-      </div>
-      <div class="tree-list" id="treeList">点击左侧『刷新』拉取当前前台 App 原生节点树...</div>
-      <div class="inspector">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <b style="font-size:12px;">选中属性 & 智能一行流代码</b>
-          <div style="display:flex;gap:4px;">
-            <button class="sec" style="padding:2px 7px;" onclick="copySelector()">复制</button>
-            <button style="padding:2px 7px;" onclick="insertSelectorToEditor()">插入脚本</button>
-            <button class="ok" style="padding:2px 7px;" onclick="testClickSelectedNode()">测试点击</button>
+        <div class="chip-row" id="typeChips">
+          <span class="chip active" data-t="ALL" onclick="setTypeChip('ALL')">全部</span>
+          <span class="chip" data-t="HAS_TEXT" onclick="setTypeChip('HAS_TEXT')">有文本/ID</span>
+          <span class="chip" data-t="Button" onclick="setTypeChip('Button')">Button</span>
+          <span class="chip" data-t="StaticText" onclick="setTypeChip('StaticText')">Text</span>
+          <span class="chip" data-t="INPUT" onclick="setTypeChip('INPUT')">输入框</span>
+          <span class="chip" data-t="Image" onclick="setTypeChip('Image')">Image</span>
+          <span class="chip" data-t="Switch" onclick="setTypeChip('Switch')">Switch</span>
+          <span class="chip" data-t="Cell" onclick="setTypeChip('Cell')">Cell</span>
+        </div>
+
+        <div class="tree-list" id="treeList">点击左上角『🔄 刷新画面&amp;节点』抓取当前屏幕节点树...</div>
+
+        <!-- 多参数自由勾选构建器 -->
+        <div class="builder-panel">
+          <div class="sec-title">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span>⚙️ 多参数条件勾选</span>
+              <span class="badge" id="matchCountBadge">未选节点</span>
+            </div>
+            <div style="display:flex;gap:3px;">
+              <button class="sec xs" onclick="applyNodePreset('smart')" title="自动勾选最稳的唯一特征">⚡智能</button>
+              <button class="sec xs" onclick="applyNodePreset('strict')" title="勾选类型+文本+状态多重严格约束">🔒多参</button>
+              <button class="sec xs" onclick="applyNodePreset('coord')" title="不依赖任何属性，纯坐标点击">📍纯坐标</button>
+            </div>
+          </div>
+
+          <div class="attr-list">
+            <div class="attr-row">
+              <label title="控件唯一标识符 accessibilityIdentifier"><input type="checkbox" id="chk_id" onchange="onAttrChanged()" />id 标识</label>
+              <select id="op_id" onchange="onAttrChanged()">
+                <option value="eq">= 精确</option>
+                <option value="contains">⊃ 包含</option>
+              </select>
+              <input type="text" id="val_id" placeholder="无 identifier" oninput="document.getElementById('chk_id').checked=true;onAttrChanged()" />
+            </div>
+            <div class="attr-row">
+              <label title="合并文本 (匹配 label / title / value，支持正则)"><input type="checkbox" id="chk_text" onchange="onAttrChanged()" />text 文本</label>
+              <select id="op_text" onchange="onAttrChanged()">
+                <option value="eq">= 精确</option>
+                <option value="contains">⊃ 包含</option>
+                <option value="regex">.* 正则</option>
+              </select>
+              <input type="text" id="val_text" placeholder="无文本" oninput="document.getElementById('chk_text').checked=true;onAttrChanged()" />
+            </div>
+            <div class="attr-row">
+              <label title="原生控件类型 XCUIElementType"><input type="checkbox" id="chk_type" onchange="onAttrChanged()" />type 类型</label>
+              <select id="op_type" disabled><option value="eq">= 精确</option></select>
+              <input type="text" id="val_type" placeholder="如 Button / StaticText" oninput="document.getElementById('chk_type').checked=true;onAttrChanged()" />
+            </div>
+            <div class="attr-row">
+              <label title="原生 accessibilityLabel"><input type="checkbox" id="chk_label" onchange="onAttrChanged()" />label 标签</label>
+              <select id="op_label" onchange="onAttrChanged()">
+                <option value="eq">= 精确</option>
+                <option value="contains">⊃ 包含</option>
+              </select>
+              <input type="text" id="val_label" placeholder="无 label" oninput="document.getElementById('chk_label').checked=true;onAttrChanged()" />
+            </div>
+            <div class="attr-row">
+              <label title="控件值 (如 Switch 开关 0/1 或输入框当前内容)"><input type="checkbox" id="chk_value" onchange="onAttrChanged()" />value 值</label>
+              <select id="op_value" onchange="onAttrChanged()">
+                <option value="eq">= 精确</option>
+                <option value="contains">⊃ 包含</option>
+              </select>
+              <input type="text" id="val_value" placeholder="无 value" oninput="document.getElementById('chk_value').checked=true;onAttrChanged()" />
+            </div>
+            <div class="attr-row">
+              <label title="限定控件必须完全位于指定矩形 [x, y, w, h] 内"><input type="checkbox" id="chk_region" onchange="onAttrChanged()" />区域范围</label>
+              <button class="sec xs" onclick="fillNodeRegionFromCropOrBounds()" title="优先使用画面紫色框选区，否则使用当前节点外扩区域">套用区域</button>
+              <input type="text" id="val_region" placeholder="x, y, w, h (防上下同名误点)" oninput="document.getElementById('chk_region').checked=true;onAttrChanged()" />
+            </div>
+            <div class="attr-inline">
+              <label title="当全屏命中多个同条件控件时，指定取第几个 (从 0 开始)"><input type="checkbox" id="chk_index" onchange="onAttrChanged()" />序号 index:</label>
+              <input type="number" id="val_index" value="0" style="width:52px;padding:1px 4px;" oninput="document.getElementById('chk_index').checked=true;onAttrChanged()" />
+              <label><input type="checkbox" id="chk_enabled" onchange="onAttrChanged()" />enabled=<span id="txt_enabled">true</span></label>
+              <label><input type="checkbox" id="chk_visible" onchange="onAttrChanged()" />visible=<span id="txt_visible">true</span></label>
+              <label><input type="checkbox" id="chk_selected" onchange="onAttrChanged()" />selected=<span id="txt_selected">false</span></label>
+              <label><input type="checkbox" id="chk_depth" onchange="onAttrChanged()" />depth=<span id="txt_depth">0</span></label>
+            </div>
+          </div>
+
+          <!-- 动作与代码风格自由切换 -->
+          <div class="sec-title">
+            <span>🎬 选择生成动作</span>
+            <div style="display:flex;align-items:center;gap:5px;font-weight:400;">
+              <span style="color:var(--sub);">风格:</span>
+              <select id="selCodeStyle" onchange="rebuildNodeCode()" style="padding:1px 5px;font-size:11px;">
+                <option value="concise">极简函数 / 对象风 (推荐)</option>
+                <option value="chain">链式 node().xxx() (类AS风)</option>
+              </select>
+              <span style="color:var(--sub);">超时ms:</span>
+              <input type="number" id="inpTimeoutMs" value="3000" step="500" style="width:58px;padding:1px 4px;font-size:11px;" oninput="rebuildNodeCode()" />
+            </div>
+          </div>
+
+          <div class="action-pills" id="nodeActionPills">
+            <span class="act-pill active" data-act="clickRandom" onclick="setNodeAction('clickRandom')" title="在控件有效范围内随机防风控点击 (TikTok首选)">🎲 随机点</span>
+            <span class="act-pill" data-act="click" onclick="setNodeAction('click')">👆 点击</span>
+            <span class="act-pill" data-act="ifClick" onclick="setNodeAction('ifClick')">❓ 存在则点</span>
+            <span class="act-pill" data-act="wait" onclick="setNodeAction('wait')">⏳ 等待出现</span>
+            <span class="act-pill" data-act="exists" onclick="setNodeAction('exists')">🔍 判断存在</span>
+            <span class="act-pill" data-act="waitGone" onclick="setNodeAction('waitGone')">💨 等待消失</span>
+            <span class="act-pill" data-act="readText" onclick="setNodeAction('readText')">📖 读取文字</span>
+            <span class="act-pill" data-act="input" onclick="setNodeAction('input')">⌨️ 输入文字</span>
+            <span class="act-pill" data-act="scrollClick" onclick="setNodeAction('scrollClick')">📜 滑动找点</span>
+            <span class="act-pill" data-act="findOne" onclick="setNodeAction('findOne')">🎯 查单个对象</span>
+            <span class="act-pill" data-act="findAll" onclick="setNodeAction('findAll')">📚 查全部遍历</span>
+          </div>
+
+          <div id="inputExtraRow" style="display:none;align-items:center;gap:6px;">
+            <span style="font-size:11px;color:var(--sub);">输入/粘贴文本:</span>
+            <input type="text" id="inpActionText" value="Hello" style="flex:1;" oninput="rebuildNodeCode()" />
+          </div>
+
+          <textarea class="code-box" id="selectorBox" spellcheck="false">// 在左屏点击任意元素，或从上方节点树选择控件</textarea>
+
+          <div class="btn-bar">
+            <button class="sec xs" onclick="testNodeQueryOnDevice()" title="发送到手机真实引擎测试当前条件命中数">🔍 真机检索测试</button>
+            <button class="ok xs" onclick="execGeneratedCodeNow('selectorBox')" title="立即在手机上运行上方这句代码并刷新画面">▶ 真机执行此句</button>
+            <button class="xs" id="btnCopyNodeCode" onclick="copyCodeFrom('selectorBox', 'btnCopyNodeCode')">📋 复制代码</button>
+            <button class="sec xs" onclick="insertCodeFrom('selectorBox')">⤵ 插入右侧脚本</button>
           </div>
         </div>
-        <div class="code-gen" id="selectorBox">// 点击控件、吸管取色或使用『✂️ 截小图』框选图标</div>
-        <div class="kv-table" id="nodeDetailGrid"></div>
+      </div>
+
+      <!-- ========== Tab 2: 图色助手 (多点取色比色 + 截小图模板找图库) ========== -->
+      <div class="tab-pane" id="paneColor">
+        <div class="tool-scroll">
+          <!-- 卡片 A: 多点取色 & 多点找色 -->
+          <div class="card">
+            <div class="sec-title">
+              <span>🎨 多点取色 &amp; 多点找色生成器 (第一个点为基准色 P0)</span>
+              <div style="display:flex;gap:4px;">
+                <button class="sec xs" onclick="setMode('color')">吸管取色</button>
+                <button class="sec xs" onclick="clearColorPoints()">清空点</button>
+              </div>
+            </div>
+            <div style="font-size:11px;color:var(--sub);">
+              提示：切到『🎨 多点取色』后在左屏连续点击特征像素（右上角自带 8x 放大镜），自动计算相对偏移 <code>dx|dy|#HEX</code>。
+            </div>
+            <div class="pt-list" id="colorPtList">
+              <div style="color:var(--sub);padding:4px;">暂无取色点，请在左侧真机画面上点击取色...</div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:11.5px;">
+              <label>相似度: <input type="number" id="colorSim" value="0.92" min="0.60" max="1.0" step="0.02" style="width:58px;" oninput="rebuildColorCode()" /></label>
+              <label style="cursor:pointer;"><input type="checkbox" id="chkColorRegion" onchange="rebuildColorCode()" />限定框选区域 ROI</label>
+              <select id="selColorAction" onchange="rebuildColorCode()" style="flex:1;min-width:130px;">
+                <option value="clickColors">多点找色并点击 clickColors</option>
+                <option value="findColors">多点找色返回坐标 findColors</option>
+                <option value="ifFindColors">if 判断多点找色成功</option>
+                <option value="matchAll">多点原位比色判断 matchColor</option>
+                <option value="clickColor">单点找色点击 clickColor</option>
+              </select>
+            </div>
+            <textarea class="code-box" id="colorCodeBox" spellcheck="false">// 在左屏点击 1~N 个颜色特征点自动生成多点找色代码</textarea>
+            <div class="btn-bar">
+              <button class="sec xs" onclick="testMultiColorOnDevice()">🔍 真机测试找色</button>
+              <button class="ok xs" onclick="execGeneratedCodeNow('colorCodeBox')">▶ 真机执行</button>
+              <button class="xs" id="btnCopyColor" onclick="copyCodeFrom('colorCodeBox', 'btnCopyColor')">📋 复制代码</button>
+              <button class="sec xs" onclick="insertCodeFrom('colorCodeBox')">⤵ 插入脚本</button>
+              <span id="colorTestRes" style="font-size:11px;color:var(--warn);"></span>
+            </div>
+          </div>
+
+          <!-- 卡片 B: 框选截小图 & 模板找图库 -->
+          <div class="card">
+            <div class="sec-title">
+              <span>🖼️ 框选截小图 &amp; Accelerate 多尺度找图库</span>
+              <div style="display:flex;gap:4px;">
+                <button class="sec xs" onclick="setMode('crop')">🔲 去左屏框选</button>
+                <button class="sec xs" onclick="loadTemplateList()">刷新列表</button>
+              </div>
+            </div>
+
+            <!-- 实时框选裁剪预览与一键保存 (免弹窗) -->
+            <div id="cropSaveBar" style="display:flex;align-items:center;gap:8px;background:#090d13;padding:6px;border-radius:6px;border:1px dashed var(--bd);">
+              <canvas id="cropThumbCanvas" width="46" height="46" style="width:46px;height:46px;background:#000;border:1px solid var(--bd);border-radius:4px;object-fit:contain;flex-shrink:0;"></canvas>
+              <div style="flex:1;display:flex;flex-direction:column;gap:4px;">
+                <div style="font-size:11px;color:var(--sub);" id="cropRectLabel">左屏切『🔲 框选/截小图』拖拽框出小图标</div>
+                <div style="display:flex;gap:4px;">
+                  <input type="text" id="inpTplName" placeholder="模板名 如 like_btn.png" style="flex:1;" />
+                  <button class="ok xs" onclick="saveCroppedTemplateNow()">💾 保存小图</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="tpl-grid" id="tplGrid"></div>
+
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:11.5px;">
+              <label>阈值: <input type="number" id="imgSim" value="0.82" min="0.55" max="0.99" step="0.02" style="width:56px;" oninput="rebuildImageCode()" /></label>
+              <label style="cursor:pointer;"><input type="checkbox" id="chkImgRegion" onchange="rebuildImageCode()" />限定框选区</label>
+              <select id="selImgAction" onchange="rebuildImageCode()" style="flex:1;min-width:135px;">
+                <option value="clickImageRandom">防风控随机点图 clickImageRandom</option>
+                <option value="clickImage">点击图片中心 clickImage</option>
+                <option value="waitImage">等待图片出现 waitImage</option>
+                <option value="existsImage">判断图片存在 existsImage</option>
+                <option value="findAllImages">查找全部匹配 findAllImages</option>
+              </select>
+            </div>
+            <textarea class="code-box" id="imgCodeBox" spellcheck="false">// 框选保存或点选上方任意 .png 模板生成找图代码</textarea>
+            <div class="btn-bar">
+              <button class="sec xs" onclick="testSelectedTemplateNow()">🔍 真机测试找图</button>
+              <button class="ok xs" onclick="execGeneratedCodeNow('imgCodeBox')">▶ 真机执行</button>
+              <button class="xs" id="btnCopyImg" onclick="copyCodeFrom('imgCodeBox', 'btnCopyImg')">📋 复制代码</button>
+              <button class="sec xs" onclick="insertCodeFrom('imgCodeBox')">⤵ 插入脚本</button>
+              <span id="imgTestRes" style="font-size:11px;color:var(--ok);"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ========== Tab 3: 区域/全屏 OCR & 跨机型自适应手势生成器 ========== -->
+      <div class="tab-pane" id="paneOcr">
+        <div class="tool-scroll">
+          <div class="card">
+            <div class="sec-title">
+              <span>🔤 Apple Vision 硬件加速 OCR 识字检索</span>
+              <div style="display:flex;gap:4px;">
+                <label style="font-size:11px;font-weight:400;color:var(--sub);cursor:pointer;">
+                  <input type="checkbox" id="chkOcrRegion" /> 仅识别框选区
+                </label>
+                <button class="xs" onclick="runStudioOCR()">⚡ 立即识别</button>
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;font-size:11.5px;">
+              <span style="color:var(--sub);">动作:</span>
+              <select id="selOcrAction" onchange="rebuildOcrCode()" style="flex:1;">
+                <option value="ocrClick">OCR 识字点击 ocrClick</option>
+                <option value="smartClick">原生节点优先+OCR兜底 smartClick</option>
+                <option value="ocrFind">OCR 查找返回坐标对象 ocrFind</option>
+                <option value="ocrAll">获取区域全部识别文本 ocrAll</option>
+              </select>
+              <span id="ocrStatBadge" style="font-size:11px;color:var(--sub);"></span>
+            </div>
+            <div class="ocr-list" id="ocrListBox">
+              <div style="color:var(--sub);padding:4px;">点击『⚡ 立即识别』提取画面所有文字（WebView/游戏/特效字通吃）...</div>
+            </div>
+            <textarea class="code-box" id="ocrCodeBox" spellcheck="false">// 点击上方识别出的任意文字自动生成 OCR 代码</textarea>
+            <div class="btn-bar">
+              <button class="ok xs" onclick="execGeneratedCodeNow('ocrCodeBox')">▶ 真机执行</button>
+              <button class="xs" id="btnCopyOcr" onclick="copyCodeFrom('ocrCodeBox', 'btnCopyOcr')">📋 复制代码</button>
+              <button class="sec xs" onclick="insertCodeFrom('ocrCodeBox')">⤵ 插入脚本</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="sec-title">
+              <span>👆 坐标与滑动手势生成器 (支持苹果7~16跨分辨率自适应比例)</span>
+              <button class="sec xs" onclick="setMode('control')">切到控屏录制</button>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;font-size:11.5px;flex-wrap:wrap;">
+              <label style="cursor:pointer;"><input type="checkbox" id="chkRelCoord" checked onchange="rebuildGestureCode()" />使用屏幕比例自适应 (<code>device.width * ...</code>)</label>
+              <select id="selGestureAction" onchange="rebuildGestureCode()">
+                <option value="auto">自动 (点选=click / 拖动=swipe)</option>
+                <option value="doubleTap">双击点赞 doubleTap</option>
+                <option value="longClick">长按 longClick</option>
+                <option value="dragSlider">拟人过滑块验证 dragSlider</option>
+              </select>
+            </div>
+            <textarea class="code-box" id="gestureCodeBox" spellcheck="false">// 在左屏任意点击或拖拽滑动，自动生成比例自适应坐标代码</textarea>
+            <div class="btn-bar">
+              <button class="ok xs" onclick="execGeneratedCodeNow('gestureCodeBox')">▶ 真机重放</button>
+              <button class="xs" id="btnCopyGes" onclick="copyCodeFrom('gestureCodeBox', 'btnCopyGes')">📋 复制代码</button>
+              <button class="sec xs" onclick="insertCodeFrom('gestureCodeBox')">⤵ 插入脚本</button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
+    <!-- ==================== 右栏：在线调试脚本编辑器 & 实时控制台 ==================== -->
     <div class="col">
       <div class="col-hd">
-        <div style="display:flex;align-items:center;gap:6px;flex:1;">
-          <span>📜 脚本:</span>
-          <select id="scriptSelect" onchange="onSelectScript()" style="max-width:210px;"></select>
-          <button class="sec" onclick="newScript()">新建</button>
-          <button class="sec" onclick="saveCurrentScript()">保存</button>
-          <button class="sec" onclick="deleteCurrentScript()">删除</button>
+        <div style="display:flex;align-items:center;gap:6px;flex:1;flex-wrap:wrap;">
+          <span>📜 调试脚本:</span>
+          <select id="scriptSelect" onchange="onSelectScript()" style="max-width:200px;"></select>
+          <button class="sec xs" onclick="newScript()">新建</button>
+          <button class="sec xs" onclick="saveCurrentScript()">保存(Ctrl+S)</button>
+          <button class="sec xs" onclick="deleteCurrentScript()">删除</button>
         </div>
         <div style="display:flex;gap:6px;">
           <button class="ok" onclick="runEditorCode()">▶ 运行 (Ctrl+Enter)</button>
@@ -782,14 +1104,12 @@ final class LocalServer: ObservableObject {
         </div>
       </div>
       <div class="editor-wrap">
-        <textarea id="codeEditor" spellcheck="false" placeholder="在此编写 iAutoJS 自动化脚本..."></textarea>
+        <textarea id="codeEditor" spellcheck="false" placeholder="在此编写测试片段，或直接点击中栏『📋 复制代码』粘贴到 VS Code 多文件工程中..."></textarea>
       </div>
       <div class="log-panel">
         <div class="col-hd" style="padding:5px 10px;">
           <span>🖥 实时日志控制台</span>
-          <div style="display:flex;gap:6px;">
-            <button class="sec" style="padding:2px 8px;" onclick="clearLogs()">清空日志</button>
-          </div>
+          <button class="sec xs" onclick="clearLogs()">清空日志</button>
         </div>
         <div id="logBox">连接中...</div>
       </div>
@@ -799,12 +1119,34 @@ final class LocalServer: ObservableObject {
   <script>
     let deviceStatus = { widthPt: 0, heightPt: 0, scale: 3, loaded: false };
     let allNodes = [];
+    let nodesByUid = {};
+    let collapsedUids = new Set();
+    let typeChipFilter = 'ALL';
+
     let selectedNode = null;
     let hoveredNode = null;
-    let ocrItems = [];
-    let imageMatches = [];
+    let matchedNodesPreview = []; // 当前勾选的多参数在全屏实时命中的全部节点
+    let nodeActionMode = 'clickRandom';
+
+    // 图色、框选 ROI、模板与 OCR 状态
+    let interactMode = 'inspect'; // inspect | color | crop | control
+    let activeTab = 'node';       // node | color | ocr
+    let offscreenCanvas = document.createElement('canvas');
+    let offscreenCtx = offscreenCanvas.getContext('2d', { willReadFrequently: true });
+    let screenPixelReady = false;
+
+    let colorPoints = []; // [{ x, y, hex, enabled }]
+    let colorHitMarker = null; // { x, y }
+    let roiRect = null; // { x, y, w, h } 逻辑点框选区域
     let cropPreviewRect = null;
-    let interactMode = 'inspect'; // inspect | control | color | crop
+    let templatesList = [];
+    let selectedTemplate = '';
+    let imageMatches = [];
+
+    let ocrItems = [];
+    let selectedOcrItem = null;
+    let lastGesture = { type: 'tap', x1: 180, y1: 350, x2: 180, y2: 350, durationMs: 320 };
+
     let liveTimer = null;
     let scriptsList = [];
     let currentScriptId = '';
@@ -815,9 +1157,7 @@ final class LocalServer: ObservableObject {
         return { w: deviceStatus.widthPt, h: deviceStatus.heightPt };
       }
       const appNode = allNodes.find(n => (n.type === 'Application' || n.type === 'Window') && n.width >= 300 && n.height >= 300);
-      if (appNode) {
-        return { w: appNode.width, h: appNode.height };
-      }
+      if (appNode) return { w: appNode.width, h: appNode.height };
       const img = document.getElementById('screenImg');
       if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
         const sc = (deviceStatus && deviceStatus.scale) ? deviceStatus.scale : (img.naturalWidth > 1000 ? 3 : 2);
@@ -826,12 +1166,25 @@ final class LocalServer: ObservableObject {
       return { w: 375, h: 667 };
     }
 
+    function switchInspectorTab(tab) {
+      activeTab = tab;
+      ['Node','Color','Ocr'].forEach(k => {
+        const low = k.toLowerCase();
+        document.getElementById('tabBtn' + k).classList.toggle('active', low === tab);
+        document.getElementById('pane' + k).classList.toggle('active', low === tab);
+      });
+      if (tab === 'color') loadTemplateList();
+      drawOverlay();
+    }
+
     function setMode(m) {
       interactMode = m;
       cropPreviewRect = null;
-      ['Inspect','Control','Color','Crop'].forEach(k => {
+      ['Inspect','Color','Crop','Control'].forEach(k => {
         document.getElementById('mode' + k).classList.toggle('active', k.toLowerCase() === m);
       });
+      if (m === 'color' && activeTab !== 'color') switchInspectorTab('color');
+      document.getElementById('loupeBox').style.display = 'none';
       drawOverlay();
     }
 
@@ -847,13 +1200,59 @@ final class LocalServer: ObservableObject {
         document.getElementById('devBadge').textContent = `${r.modelName || r.machine || r.model} iOS ${r.systemVersion} | ${r.widthPt}x${r.heightPt}pt`;
         if (r.health) {
           const bat = r.health.battery >= 0 ? ` · 🔋${r.health.battery}%` : '';
-          document.getElementById('memBadge').textContent = `占用 ${r.health.footprintMB}MB${bat}`;
+          document.getElementById('memBadge').textContent = `RAM ${r.health.footprintMB}MB${bat}`;
         }
         const kaBtn = document.getElementById('btnKeepAlive');
         kaBtn.textContent = '后台保活: ' + (r.keepAliveActive ? '开' : '关');
         kaBtn.classList.toggle('active', !!r.keepAliveActive);
         syncCanvasSize();
       } catch (e) {}
+    }
+
+    function onScreenImgLoaded() {
+      const img = document.getElementById('screenImg');
+      if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        offscreenCanvas.width = img.naturalWidth;
+        offscreenCanvas.height = img.naturalHeight;
+        offscreenCtx.drawImage(img, 0, 0);
+        screenPixelReady = true;
+      }
+      syncCanvasSize();
+      if (roiRect) updateCropThumbCanvas(roiRect);
+    }
+
+    function sampleLocalHexAtPt(pt) {
+      if (!screenPixelReady) return '';
+      const logical = getLogicalScreenSize();
+      const px = Math.max(0, Math.min(offscreenCanvas.width - 1, Math.round((pt.x / logical.w) * offscreenCanvas.width)));
+      const py = Math.max(0, Math.min(offscreenCanvas.height - 1, Math.round((pt.y / logical.h) * offscreenCanvas.height)));
+      const d = offscreenCtx.getImageData(px, py, 1, 1).data;
+      return '#' + [d[0], d[1], d[2]].map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+    }
+
+    function renderLoupe(pt) {
+      const box = document.getElementById('loupeBox');
+      if (!screenPixelReady || (interactMode !== 'color' && interactMode !== 'crop')) {
+        box.style.display = 'none';
+        return;
+      }
+      box.style.display = 'block';
+      const logical = getLogicalScreenSize();
+      const px = Math.max(0, Math.min(offscreenCanvas.width - 1, Math.round((pt.x / logical.w) * offscreenCanvas.width)));
+      const py = Math.max(0, Math.min(offscreenCanvas.height - 1, Math.round((pt.y / logical.h) * offscreenCanvas.height)));
+      const lc = document.getElementById('loupeCanvas');
+      const lctx = lc.getContext('2d');
+      lctx.imageSmoothingEnabled = false;
+      lctx.fillStyle = '#000';
+      lctx.fillRect(0, 0, 104, 104);
+      const radius = 6; // 13x13 像素放大 8 倍 = 104x104
+      lctx.drawImage(offscreenCanvas, px - radius, py - radius, 13, 13, 0, 0, 104, 104);
+      // 中心像素瞄准框
+      lctx.strokeStyle = '#ff7b72';
+      lctx.lineWidth = 1.5;
+      lctx.strokeRect(radius * 8, radius * 8, 8, 8);
+      const hex = sampleLocalHexAtPt(pt);
+      document.getElementById('loupeMeta').innerHTML = `(${Math.round(pt.x)}, ${Math.round(pt.y)}) pt<br/><span class="color-chip" style="background:${hex}"></span><b>${hex}</b>`;
     }
 
     function syncCanvasSize() {
@@ -868,13 +1267,12 @@ final class LocalServer: ObservableObject {
       const natH = img.naturalHeight || logical.h;
       if (!natW || !natH) return;
 
-      const isNarrow = window.innerWidth <= 1080;
-      const stageW = Math.max(160, (stage.clientWidth || 340) - 18);
+      const isNarrow = window.innerWidth <= 1120;
+      const stageW = Math.max(160, (stage.clientWidth || 340) - 16);
       const stageH = isNarrow
         ? Math.max(320, Math.min(620, Math.round(window.innerHeight * 0.72)))
-        : Math.max(180, (stage.clientHeight || 560) - 18);
+        : Math.max(180, (stage.clientHeight || 560) - 16);
 
-      // 严格按原图宽高比等比缩放，同时锁死容器、截图与 Canvas 尺寸，彻底杜绝底边被 overflow 裁切导致的坐标上移！
       const fitScale = Math.min(stageW / natW, stageH / natH);
       const dispW = Math.max(1, Math.round(natW * fitScale));
       const dispH = Math.max(1, Math.round(natH * fitScale));
@@ -894,28 +1292,33 @@ final class LocalServer: ObservableObject {
     function refreshScreenshotOnly() {
       return new Promise((resolve) => {
         const img = document.getElementById('screenImg');
-        img.onload = () => { syncCanvasSize(); resolve(); };
+        img.onload = () => { onScreenImgLoaded(); resolve(); };
         img.onerror = () => resolve();
-        img.src = '/api/screenshot?q=0.62&t=' + Date.now();
+        img.src = '/api/screenshot?q=0.68&t=' + Date.now();
       });
     }
 
     async function refreshSnapshotAndTree() {
-      ocrItems = [];
       imageMatches = [];
-      if (!deviceStatus.loaded) {
-        await fetchStatus();
-      }
+      colorHitMarker = null;
+      if (!deviceStatus.loaded) await fetchStatus();
       await Promise.all([refreshScreenshotOnly(), fetchNodes()]);
       syncCanvasSize();
     }
 
     async function fetchNodes() {
       try {
-        const r = await fetch('/api/nodes?maxDepth=30&maxNodes=650').then(x => x.json());
+        const r = await fetch('/api/nodes?maxDepth=30&maxNodes=750').then(x => x.json());
         allNodes = r.nodes || [];
-        document.getElementById('nodeCount').textContent = allNodes.length + (r.costMs ? ` · ${r.costMs}ms` : '');
+        nodesByUid = {};
+        allNodes.forEach(n => { nodesByUid[n.uid] = n; });
+        document.getElementById('nodeCount').textContent = allNodes.length + (r.costMs ? ` (${r.costMs}ms)` : '');
         renderTree();
+        if (selectedNode) {
+          const updated = allNodes.find(n => n.uid === selectedNode.uid);
+          if (updated) selectedNode = updated;
+          evaluateNodeMatchesLive();
+        }
         drawOverlay();
       } catch (e) {}
     }
@@ -948,29 +1351,19 @@ final class LocalServer: ObservableObject {
     }
 
     function hitTestSmallestNode(pt) {
-      let bestSemantic = null;
-      let bestSemanticArea = Infinity;
-      let bestAny = null;
-      let bestAnyArea = Infinity;
+      let bestSemantic = null, bestSemanticArea = Infinity;
+      let bestAny = null, bestAnyArea = Infinity;
       for (const n of allNodes) {
         if (!n.visible || n.width <= 0 || n.height <= 0) continue;
         if (n.type === 'Application' || n.type === 'Window') continue;
         if (pt.x >= n.x && pt.x <= n.x + n.width && pt.y >= n.y && pt.y <= n.y + n.height) {
           const area = n.width * n.height;
-          if (area <= bestAnyArea) {
-            bestAnyArea = area;
-            bestAny = n;
-          }
-          const hasSemantics = Boolean((n.label || '').trim() || (n.title || '').trim() || (n.value || '').trim() || (n.identifier || '').trim() || n.type !== 'Other');
-          if (hasSemantics && area <= bestSemanticArea) {
-            bestSemanticArea = area;
-            bestSemantic = n;
-          }
+          if (area <= bestAnyArea) { bestAnyArea = area; bestAny = n; }
+          const hasSem = Boolean((n.label || '').trim() || (n.title || '').trim() || (n.value || '').trim() || (n.identifier || '').trim() || n.type !== 'Other');
+          if (hasSem && area <= bestSemanticArea) { bestSemanticArea = area; bestSemantic = n; }
         }
       }
-      if (bestSemantic && (!bestAny || bestSemanticArea <= bestAnyArea * 3.2)) {
-        return bestSemantic;
-      }
+      if (bestSemantic && (!bestAny || bestSemanticArea <= bestAnyArea * 3.2)) return bestSemantic;
       return bestAny || bestSemantic;
     }
 
@@ -983,13 +1376,33 @@ final class LocalServer: ObservableObject {
       const sx = cvs.width / logical.w;
       const sy = cvs.height / logical.h;
 
-      for (const item of ocrItems) {
-        const b = item.bounds;
-        ctx.strokeStyle = 'rgba(210,153,34,0.85)';
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(b.x * sx, b.y * sy, b.width * sx, b.height * sy);
+      // 1. 框选区域 ROI (紫色虚线)
+      const activeCrop = cropPreviewRect || roiRect;
+      if (activeCrop && activeCrop.w >= 4 && activeCrop.h >= 4) {
+        ctx.save();
+        ctx.strokeStyle = '#a371f7';
+        ctx.fillStyle = 'rgba(163,113,247,0.10)';
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([5, 3]);
+        ctx.fillRect(activeCrop.x * sx, activeCrop.y * sy, activeCrop.w * sx, activeCrop.h * sy);
+        ctx.strokeRect(activeCrop.x * sx, activeCrop.y * sy, activeCrop.w * sx, activeCrop.h * sy);
+        ctx.restore();
       }
 
+      // 2. OCR 框
+      if (activeTab === 'ocr') {
+        for (const item of ocrItems) {
+          const b = item.bounds;
+          const isSel = selectedOcrItem === item;
+          ctx.strokeStyle = isSel ? '#3fb950' : 'rgba(227,179,65,0.85)';
+          ctx.fillStyle = isSel ? 'rgba(63,185,80,0.22)' : 'transparent';
+          ctx.lineWidth = isSel ? 2.2 : 1.4;
+          if (isSel) ctx.fillRect(b.x * sx, b.y * sy, b.width * sx, b.height * sy);
+          ctx.strokeRect(b.x * sx, b.y * sy, b.width * sx, b.height * sy);
+        }
+      }
+
+      // 3. 找图匹配框
       for (const m of imageMatches) {
         ctx.strokeStyle = '#ff7b72';
         ctx.fillStyle = 'rgba(255,123,114,0.20)';
@@ -998,44 +1411,94 @@ final class LocalServer: ObservableObject {
         ctx.strokeRect(m.x * sx, m.y * sy, m.width * sx, m.height * sy);
       }
 
-      if (cropPreviewRect) {
-        ctx.strokeStyle = '#a371f7';
-        ctx.fillStyle = 'rgba(163,113,247,0.18)';
+      // 4. 多点取色特征点与找色命中十字靶心
+      if (colorPoints.length > 0 && (activeTab === 'color' || interactMode === 'color')) {
+        colorPoints.forEach((p, idx) => {
+          if (!p.enabled) return;
+          const cx = p.x * sx, cy = p.y * sy;
+          ctx.beginPath();
+          ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+          ctx.fillStyle = p.hex;
+          ctx.fill();
+          ctx.lineWidth = 1.8;
+          ctx.strokeStyle = idx === 0 ? '#3fb950' : '#ffffff';
+          ctx.stroke();
+          ctx.fillStyle = '#fff';
+          ctx.font = 'bold 10px Consolas,monospace';
+          ctx.fillText('P' + idx, cx + 7, cy + 3);
+        });
+      }
+      if (colorHitMarker) {
+        const hx = colorHitMarker.x * sx, hy = colorHitMarker.y * sy;
+        ctx.strokeStyle = '#ff7b72';
         ctx.lineWidth = 2;
-        ctx.fillRect(cropPreviewRect.x * sx, cropPreviewRect.y * sy, cropPreviewRect.w * sx, cropPreviewRect.h * sy);
-        ctx.strokeRect(cropPreviewRect.x * sx, cropPreviewRect.y * sy, cropPreviewRect.w * sx, cropPreviewRect.h * sy);
+        ctx.beginPath();
+        ctx.arc(hx, hy, 9, 0, Math.PI * 2);
+        ctx.moveTo(hx - 14, hy); ctx.lineTo(hx + 14, hy);
+        ctx.moveTo(hx, hy - 14); ctx.lineTo(hx, hy + 14);
+        ctx.stroke();
       }
 
+      // 5. 多参数实时命中的全部兄弟节点 (橙色虚线 + #index 角标)
+      if (activeTab === 'node' && matchedNodesPreview.length > 1) {
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.font = 'bold 10px Consolas,monospace';
+        matchedNodesPreview.forEach((mn, idx) => {
+          if (selectedNode && mn.uid === selectedNode.uid) return;
+          ctx.strokeStyle = 'rgba(227,179,65,0.9)';
+          ctx.fillStyle = 'rgba(227,179,65,0.10)';
+          ctx.lineWidth = 1.5;
+          ctx.fillRect(mn.x * sx, mn.y * sy, mn.width * sx, mn.height * sy);
+          ctx.strokeRect(mn.x * sx, mn.y * sy, mn.width * sx, mn.height * sy);
+          ctx.fillStyle = '#e3b341';
+          ctx.fillText('#' + idx, mn.x * sx + 2, Math.max(10, mn.y * sy - 2));
+        });
+        ctx.restore();
+      }
+
+      // 6. 鼠标悬停节点 & 当前选中节点 (亮绿实线框)
       if (hoveredNode && hoveredNode !== selectedNode && interactMode === 'inspect') {
-        ctx.strokeStyle = 'rgba(88,166,255,0.85)';
+        ctx.strokeStyle = 'rgba(88,166,255,0.88)';
         ctx.fillStyle = 'rgba(88,166,255,0.12)';
         ctx.lineWidth = 1.5;
         ctx.fillRect(hoveredNode.x * sx, hoveredNode.y * sy, hoveredNode.width * sx, hoveredNode.height * sy);
         ctx.strokeRect(hoveredNode.x * sx, hoveredNode.y * sy, hoveredNode.width * sx, hoveredNode.height * sy);
       }
-
-      if (selectedNode && interactMode === 'inspect') {
+      if (selectedNode && activeTab === 'node') {
         ctx.strokeStyle = '#3fb950';
         ctx.fillStyle = 'rgba(63,185,80,0.18)';
-        ctx.lineWidth = 2;
+        ctx.lineWidth = 2.2;
         ctx.fillRect(selectedNode.x * sx, selectedNode.y * sy, selectedNode.width * sx, selectedNode.height * sy);
         ctx.strokeRect(selectedNode.x * sx, selectedNode.y * sy, selectedNode.width * sx, selectedNode.height * sy);
       }
     }
 
+    // ==================== 画布鼠标交互 ====================
     const cvsEl = document.getElementById('overlayCanvas');
+    cvsEl.addEventListener('mouseleave', () => {
+      document.getElementById('loupeBox').style.display = 'none';
+      if (hoveredNode) { hoveredNode = null; drawOverlay(); }
+    });
+
     cvsEl.addEventListener('mousemove', (e) => {
       const pt = clientToDevicePt(e);
+      const hex = sampleLocalHexAtPt(pt);
       document.getElementById('coordInfo').textContent = `坐标: (${Math.round(pt.x)}, ${Math.round(pt.y)}) pt`;
+      if (hex) {
+        document.getElementById('colorInfo').innerHTML = `<span class="color-chip" style="background:${hex}"></span>${hex}`;
+      }
+      renderLoupe(pt);
+
       if (interactMode === 'inspect') {
         const hit = hitTestSmallestNode(pt);
         if (hit !== hoveredNode) { hoveredNode = hit; drawOverlay(); }
       } else if (interactMode === 'crop' && dragStart) {
         cropPreviewRect = {
-          x: Math.min(dragStart.pt.x, pt.x),
-          y: Math.min(dragStart.pt.y, pt.y),
-          w: Math.abs(pt.x - dragStart.pt.x),
-          h: Math.abs(pt.y - dragStart.pt.y)
+          x: Math.round(Math.min(dragStart.pt.x, pt.x)),
+          y: Math.round(Math.min(dragStart.pt.y, pt.y)),
+          w: Math.round(Math.abs(pt.x - dragStart.pt.x)),
+          h: Math.round(Math.abs(pt.y - dragStart.pt.y))
         };
         drawOverlay();
       }
@@ -1049,106 +1512,199 @@ final class LocalServer: ObservableObject {
       const pt = clientToDevicePt(e);
       if (interactMode === 'inspect') {
         const hit = hitTestSmallestNode(pt);
-        if (hit) selectNode(hit, true);
+        if (hit) {
+          if (activeTab !== 'node') switchInspectorTab('node');
+          selectNode(hit, true);
+        }
       } else if (interactMode === 'color') {
-        const r = await fetch('/api/color', {
-          method: 'POST', headers: {'Content-Type':'application/json'},
-          body: JSON.stringify({ x: Math.round(pt.x), y: Math.round(pt.y) })
-        }).then(x => x.json());
-        if (r.hex) {
-          document.getElementById('colorInfo').innerHTML = `<span class="color-chip" style="background:${r.hex}"></span>${r.hex}`;
-          document.getElementById('selectorBox').textContent = `clickColor("${r.hex}"); // matchColor(${Math.round(pt.x)}, ${Math.round(pt.y)}, "${r.hex}")`;
+        const rx = Math.round(pt.x), ry = Math.round(pt.y);
+        let hex = sampleLocalHexAtPt(pt);
+        if (!hex) {
+          const r = await fetch('/api/color', {
+            method: 'POST', headers: {'Content-Type':'application/json'},
+            body: JSON.stringify({ x: rx, y: ry })
+          }).then(x => x.json());
+          hex = r.hex || '';
+        }
+        if (hex) {
+          colorPoints.push({ x: rx, y: ry, hex: hex.toUpperCase(), enabled: true });
+          renderColorPoints();
+          rebuildColorCode();
+          drawOverlay();
         }
       } else if (interactMode === 'crop' && dragStart) {
         const rx = Math.round(Math.min(dragStart.pt.x, pt.x));
         const ry = Math.round(Math.min(dragStart.pt.y, pt.y));
         const rw = Math.round(Math.abs(pt.x - dragStart.pt.x));
         const rh = Math.round(Math.abs(pt.y - dragStart.pt.y));
-        if (rw >= 6 && rh >= 6) {
-          const scaleSuffix = Math.round(deviceStatus.scale || 2) >= 3 ? '@3x' : '@2x';
-          const defaultName = `icon_${Date.now() % 10000}${scaleSuffix}.png`;
-          const name = prompt(`保存框选区域 [${rx}, ${ry}, ${rw}, ${rh}] 为找图小图模板:`, defaultName);
-          if (name) {
-            const r = await fetch('/api/vision/crop-template', {
-              method: 'POST', headers: {'Content-Type':'application/json'},
-              body: JSON.stringify({ name, region: [rx, ry, rw, rh] })
-            }).then(x => x.json());
-            if (r.ok) {
-              const shortName = name.endsWith('.png') ? name : (name + '.png');
-              document.getElementById('selectorBox').textContent = `clickImage(${JSON.stringify(shortName)}); // saved to data/${r.path}`;
-            }
-          }
-        }
         cropPreviewRect = null;
+        if (rw >= 6 && rh >= 6) {
+          roiRect = { x: rx, y: ry, w: rw, h: rh };
+          document.getElementById('roiInfo').textContent = `ROI:[${rx},${ry},${rw},${rh}]`;
+          updateCropThumbCanvas(roiRect);
+          const scaleSuffix = Math.round(deviceStatus.scale || 2) >= 3 ? '@3x' : '@2x';
+          const nameInp = document.getElementById('inpTplName');
+          if (!nameInp.value) nameInp.value = `tpl_${Date.now() % 10000}${scaleSuffix}.png`;
+          document.getElementById('cropRectLabel').textContent = `已框选区域: [${rx}, ${ry}, ${rw}, ${rh}] pt`;
+          if (document.getElementById('chk_region').checked) {
+            document.getElementById('val_region').value = `${rx}, ${ry}, ${rw}, ${rh}`;
+            onAttrChanged();
+          }
+          rebuildColorCode();
+          rebuildImageCode();
+        }
         drawOverlay();
       } else if (interactMode === 'control' && dragStart) {
-        const dx = pt.x - dragStart.pt.x;
-        const dy = pt.y - dragStart.pt.y;
-        const dist = Math.hypot(dx, dy);
+        const x1 = Math.round(dragStart.pt.x), y1 = Math.round(dragStart.pt.y);
+        const x2 = Math.round(pt.x), y2 = Math.round(pt.y);
+        const dist = Math.hypot(x2 - x1, y2 - y1);
         const dt = Math.max(40, Date.now() - dragStart.time);
         if (dist > 18) {
+          const dur = Math.min(800, Math.max(220, dt));
+          lastGesture = { type: 'swipe', x1, y1, x2, y2, durationMs: dur };
+          rebuildGestureCode();
           await fetch('/api/action/swipe', {
             method:'POST', headers:{'Content-Type':'application/json'},
-            body: JSON.stringify({ x1: Math.round(dragStart.pt.x), y1: Math.round(dragStart.pt.y), x2: Math.round(pt.x), y2: Math.round(pt.y), durationMs: Math.min(800, Math.max(220, dt)) })
+            body: JSON.stringify({ x1, y1, x2, y2, durationMs: dur })
           });
         } else {
+          const dur = dt > 450 ? dt : 45;
+          lastGesture = { type: dur > 450 ? 'long' : 'tap', x1: x2, y1: y2, x2, y2, durationMs: dur };
+          rebuildGestureCode();
           await fetch('/api/action/tap', {
             method:'POST', headers:{'Content-Type':'application/json'},
-            body: JSON.stringify({ x: Math.round(pt.x), y: Math.round(pt.y), durationMs: dt > 450 ? dt : 40 })
+            body: JSON.stringify({ x: x2, y: y2, durationMs: dur })
           });
         }
-        setTimeout(refreshScreenshotOnly, 350);
+        setTimeout(refreshScreenshotOnly, 360);
       }
       dragStart = null;
     });
 
-    async function testFindImagePrompt() {
-      const tpl = prompt('输入要测试匹配的模板文件名 (位于 data/templates/):', '');
-      if (!tpl) return;
-      const r = await fetch('/api/vision/find-image', {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({ template: tpl, threshold: 0.80 })
-      }).then(x => x.json());
-      imageMatches = r.matches || [];
-      drawOverlay();
-      if (imageMatches.length > 0) {
-        const m = imageMatches[0];
-        document.getElementById('selectorBox').textContent = `clickImage(${JSON.stringify(tpl)}); // 命中 (${Math.round(m.centerX)}, ${Math.round(m.centerY)}) 相似度=${m.score} 耗时=${r.costMs}ms`;
-      } else {
-        document.getElementById('selectorBox').textContent = `// 未匹配到模板 ${tpl} (耗时 ${r.costMs}ms)`;
-      }
+    // ==================== Tab 1: 节点树渲染 & 多参数自由勾选生成器 ====================
+    function setTypeChip(t) {
+      typeChipFilter = t;
+      document.querySelectorAll('#typeChips .chip').forEach(el => {
+        el.classList.toggle('active', el.dataset.t === t);
+      });
+      renderTree();
     }
 
-    function buildSmartSelector(n) {
-      const txt = (n.label || n.title || n.value || '').trim();
-      if (n.identifier) {
-        return `clickId(${JSON.stringify(n.identifier)});`;
+    function isAncestorCollapsed(n) {
+      let curPid = n.parentUid;
+      let guard = 0;
+      while (curPid && guard++ < 40) {
+        if (collapsedUids.has(curPid)) return true;
+        const p = nodesByUid[curPid];
+        curPid = p ? p.parentUid : '';
       }
-      if (txt && txt.length <= 24) {
-        return `clickExact(${JSON.stringify(txt)});`;
+      return false;
+    }
+
+    function toggleCollapseNode(evt, uid) {
+      evt.stopPropagation();
+      if (collapsedUids.has(uid)) collapsedUids.delete(uid);
+      else collapsedUids.add(uid);
+      renderTree();
+    }
+
+    function renderTree() {
+      const kw = (document.getElementById('treeFilter').value || '').trim().toLowerCase();
+      const visOnly = document.getElementById('chkVisOnly').checked;
+      const box = document.getElementById('treeList');
+      const matchedUidSet = new Set(matchedNodesPreview.map(x => x.uid));
+      const isFlatFilter = Boolean(kw) || typeChipFilter !== 'ALL';
+
+      const filtered = allNodes.filter(n => {
+        if (visOnly && !n.visible) return false;
+        if (!isFlatFilter && isAncestorCollapsed(n)) return false;
+        if (typeChipFilter === 'HAS_TEXT') {
+          const hasT = Boolean((n.text || n.label || n.title || n.value || n.identifier || '').trim());
+          if (!hasT) return false;
+        } else if (typeChipFilter === 'INPUT') {
+          if (!['TextField','SecureTextField','SearchField','TextView'].includes(n.type)) return false;
+        } else if (typeChipFilter !== 'ALL') {
+          if (n.type !== typeChipFilter) return false;
+        }
+        if (!kw) return true;
+        const blob = `${n.type} ${n.identifier} ${n.label} ${n.title} ${n.value} ${n.process}`.toLowerCase();
+        return blob.includes(kw);
+      });
+
+      if (!filtered.length) {
+        box.innerHTML = '<div style="padding:10px;color:var(--sub);">无匹配节点（可切换上方『全部』胶囊或清空搜索词）</div>';
+        return;
       }
-      if (txt) {
-        return `click(${JSON.stringify(txt.slice(0, 16))});`;
+
+      box.innerHTML = filtered.map(n => {
+        const pad = isFlatFilter ? 4 : (Math.min(18, n.depth || 0) * 11 + 4);
+        const txt = (n.text || n.label || n.title || n.value || '').trim();
+        const selCls = (selectedNode && selectedNode.uid === n.uid) ? ' sel' : '';
+        const hitCls = (matchedUidSet.size > 1 && matchedUidSet.has(n.uid)) ? ' multi-hit' : '';
+        const hasKids = !isFlatFilter && Array.isArray(n.childUids) && n.childUids.length > 0;
+        const twisty = hasKids
+          ? `<span class="tree-twisty" onclick="toggleCollapseNode(event,'${n.uid}')">${collapsedUids.has(n.uid) ? '▸' : '▾'}</span>`
+          : `<span class="tree-twisty"></span>`;
+        return `<div class="tree-row${selCls}${hitCls}" data-uid="${n.uid}" style="padding-left:${pad}px" onclick="onTreeRowClick('${n.uid}')" onmouseenter="onTreeRowHover('${n.uid}')">`
+          + twisty
+          + `<span class="tree-type">[${escapeHtml(n.type)}]</span>`
+          + (txt ? `<span class="tree-txt">"${escapeHtml(txt.slice(0,34))}"</span>` : '')
+          + (n.identifier ? `<span class="tree-id">#${escapeHtml(n.identifier)}</span>` : '')
+          + `</div>`;
+      }).join('');
+    }
+
+    function onTreeRowClick(uid) {
+      const hit = nodesByUid[uid];
+      if (hit) selectNode(hit, false);
+    }
+
+    function onTreeRowHover(uid) {
+      const hit = nodesByUid[uid];
+      if (hit && hit !== hoveredNode) {
+        hoveredNode = hit;
+        drawOverlay();
       }
-      const cx = Math.round(n.x + n.width / 2);
-      const cy = Math.round(n.y + n.height / 2);
-      return `click(${cx}, ${cy}); // [${n.type}]`;
     }
 
     function selectNode(n, scrollIntoTree) {
       selectedNode = n;
-      drawOverlay();
-      document.getElementById('selectorBox').textContent = buildSmartSelector(n);
-      const rows = [
-        ['UID / 进程', `${n.uid} · ${n.process || ''}`],
-        ['类型 (type)', n.type],
-        ['标识符 (id)', n.identifier || '-'],
-        ['标签 (label)', n.label || '-'],
-        ['标题 / 值', `${n.title || '-'} / ${n.value || '-'}`],
-        ['逻辑坐标', `x:${Math.round(n.x)}, y:${Math.round(n.y)}, w:${Math.round(n.width)}, h:${Math.round(n.height)}`],
-        ['状态', `visible:${n.visible} | enabled:${n.enabled} | depth:${n.depth}`]
-      ];
-      document.getElementById('nodeDetailGrid').innerHTML = rows.map(([k,v]) => `<b>${k}</b><span>${escapeHtml(String(v))}</span>`).join('');
+      const mergedText = (n.text || n.label || n.title || n.value || '').trim();
+      document.getElementById('val_id').value = n.identifier || '';
+      document.getElementById('val_text').value = mergedText;
+      document.getElementById('val_type').value = n.type || '';
+      document.getElementById('val_label').value = n.label || '';
+      document.getElementById('val_value').value = n.value || '';
+      document.getElementById('op_id').value = 'eq';
+      document.getElementById('op_text').value = mergedText.length > 26 ? 'contains' : 'eq';
+      if (mergedText.length > 26) {
+        document.getElementById('val_text').value = mergedText.slice(0, 18);
+      }
+      document.getElementById('op_label').value = 'eq';
+      document.getElementById('op_value').value = 'eq';
+
+      document.getElementById('txt_enabled').textContent = String(Boolean(n.enabled));
+      document.getElementById('txt_visible').textContent = String(Boolean(n.visible));
+      document.getElementById('txt_selected').textContent = String(Boolean(n.selected));
+      document.getElementById('txt_depth').textContent = String(n.depth || 0);
+
+      if (roiRect) {
+        document.getElementById('val_region').value = `${roiRect.x}, ${roiRect.y}, ${roiRect.w}, ${roiRect.h}`;
+      } else {
+        const pad = 12;
+        const logical = getLogicalScreenSize();
+        const rx = Math.max(0, Math.floor(n.x - pad));
+        const ry = Math.max(0, Math.floor(n.y - pad));
+        const rw = Math.min(Math.round(logical.w) - rx, Math.ceil(n.width + pad * 2));
+        const rh = Math.min(Math.round(logical.h) - ry, Math.ceil(n.height + pad * 2));
+        document.getElementById('val_region').value = `${rx}, ${ry}, ${rw}, ${rh}`;
+      }
+
+      if (['TextField','SecureTextField','SearchField','TextView'].includes(n.type) && nodeActionMode === 'clickRandom') {
+        setNodeAction('input', true);
+      }
+      applyNodePreset('smart');
+
       document.querySelectorAll('.tree-row').forEach(el => {
         const hit = el.dataset.uid === n.uid;
         el.classList.toggle('sel', hit);
@@ -1156,71 +1712,707 @@ final class LocalServer: ObservableObject {
       });
     }
 
-    function renderTree() {
-      const kw = (document.getElementById('treeFilter').value || '').trim().toLowerCase();
-      const visOnly = document.getElementById('chkVisOnly').checked;
-      const box = document.getElementById('treeList');
-      const filtered = allNodes.filter(n => {
-        if (visOnly && !n.visible) return false;
-        if (!kw) return true;
-        const blob = `${n.type} ${n.identifier} ${n.label} ${n.title} ${n.value} ${n.process}`.toLowerCase();
-        return blob.includes(kw);
+    function applyNodePreset(mode) {
+      const n = selectedNode;
+      ['id','text','type','label','value','region','index','enabled','visible','selected','depth'].forEach(k => {
+        document.getElementById('chk_' + k).checked = false;
       });
-      if (!filtered.length) {
-        box.innerHTML = '<div style="padding:10px;color:var(--sub);">无匹配节点</div>';
+      if (!n || mode === 'coord') {
+        onAttrChanged();
         return;
       }
-      box.innerHTML = filtered.map(n => {
-        const pad = Math.min(18, n.depth || 0) * 10;
-        const txt = n.label || n.title || n.value || '';
-        const selCls = (selectedNode && selectedNode.uid === n.uid) ? ' sel' : '';
-        return `<div class="tree-row${selCls}" data-uid="${n.uid}" style="padding-left:${6+pad}px" onclick="onTreeRowClick('${n.uid}')">`
-          + `<span class="tree-type">[${escapeHtml(n.type)}]</span> `
-          + (txt ? `<span class="tree-txt">"${escapeHtml(txt.slice(0,36))}"</span> ` : '')
-          + (n.identifier ? `<span class="tree-id">#${escapeHtml(n.identifier)}</span>` : '')
+      const hasId = Boolean((n.identifier || '').trim());
+      const hasTxt = Boolean((document.getElementById('val_text').value || '').trim());
+
+      if (mode === 'smart') {
+        if (hasId) {
+          document.getElementById('chk_id').checked = true;
+        } else if (hasTxt) {
+          document.getElementById('chk_text').checked = true;
+          // 如果仅凭文本命中超过 1 个，自动补勾 type；若仍超过 1 个，自动补勾 index！
+          evaluateNodeMatchesLive(true);
+          if (matchedNodesPreview.length > 1 && n.type) {
+            document.getElementById('chk_type').checked = true;
+          }
+        } else {
+          document.getElementById('chk_type').checked = true;
+        }
+        evaluateNodeMatchesLive(true);
+        if (matchedNodesPreview.length > 1) {
+          const myIdx = matchedNodesPreview.findIndex(x => x.uid === n.uid);
+          if (myIdx >= 0) {
+            document.getElementById('val_index').value = myIdx;
+            document.getElementById('chk_index').checked = true;
+          }
+        }
+      } else if (mode === 'strict') {
+        if (n.type) document.getElementById('chk_type').checked = true;
+        if (hasId) document.getElementById('chk_id').checked = true;
+        if (hasTxt) document.getElementById('chk_text').checked = true;
+        document.getElementById('chk_enabled').checked = true;
+        document.getElementById('chk_visible').checked = true;
+      }
+      onAttrChanged();
+    }
+
+    function fillNodeRegionFromCropOrBounds() {
+      if (roiRect) {
+        document.getElementById('val_region').value = `${roiRect.x}, ${roiRect.y}, ${roiRect.w}, ${roiRect.h}`;
+      } else if (selectedNode) {
+        const n = selectedNode;
+        const rx = Math.max(0, Math.floor(n.x - 16));
+        const ry = Math.max(0, Math.floor(n.y - 16));
+        const rw = Math.ceil(n.width + 32);
+        const rh = Math.ceil(n.height + 32);
+        document.getElementById('val_region').value = `${rx}, ${ry}, ${rw}, ${rh}`;
+      }
+      document.getElementById('chk_region').checked = true;
+      onAttrChanged();
+    }
+
+    function parseRegionInput(str) {
+      const nums = String(str || '').split(/[\s,[\]]+/).filter(Boolean).map(Number);
+      if (nums.length >= 4 && nums.slice(0, 4).every(v => !isNaN(v))) {
+        return nums.slice(0, 4);
+      }
+      return null;
+    }
+
+    function readCheckedCriteria() {
+      const c = {};
+      if (document.getElementById('chk_type').checked) {
+        const v = document.getElementById('val_type').value.trim();
+        if (v) c.type = v;
+      }
+      if (document.getElementById('chk_id').checked) {
+        const v = document.getElementById('val_id').value;
+        const op = document.getElementById('op_id').value;
+        if (v) { if (op === 'eq') c.id = v; else c.idContains = v; }
+      }
+      if (document.getElementById('chk_text').checked) {
+        const v = document.getElementById('val_text').value;
+        const op = document.getElementById('op_text').value;
+        if (v !== '') {
+          if (op === 'eq') c.text = v;
+          else if (op === 'contains') c.textContains = v;
+          else c.textMatches = v;
+        }
+      }
+      if (document.getElementById('chk_label').checked) {
+        const v = document.getElementById('val_label').value;
+        const op = document.getElementById('op_label').value;
+        if (v !== '') { if (op === 'eq') c.label = v; else c.labelContains = v; }
+      }
+      if (document.getElementById('chk_value').checked) {
+        const v = document.getElementById('val_value').value;
+        const op = document.getElementById('op_value').value;
+        if (v !== '') { if (op === 'eq') c.value = v; else c.valueContains = v; }
+      }
+      if (document.getElementById('chk_enabled').checked) {
+        c.enabled = document.getElementById('txt_enabled').textContent === 'true';
+      }
+      if (document.getElementById('chk_visible').checked) {
+        c.visible = document.getElementById('txt_visible').textContent === 'true';
+      }
+      if (document.getElementById('chk_selected').checked) {
+        c.selected = document.getElementById('txt_selected').textContent === 'true';
+      }
+      if (document.getElementById('chk_depth').checked) {
+        c.depth = Number(document.getElementById('txt_depth').textContent || 0);
+      }
+      if (document.getElementById('chk_region').checked) {
+        const reg = parseRegionInput(document.getElementById('val_region').value);
+        if (reg) c.region = reg;
+      }
+      if (document.getElementById('chk_index').checked) {
+        c.index = Number(document.getElementById('val_index').value || 0);
+      }
+      return c;
+    }
+
+    // 与手机端 NodeQuery.matches 100% 对齐的前端实时过滤引擎
+    function evaluateNodeMatchesLive(skipUiUpdate) {
+      const c = readCheckedCriteria();
+      const keys = Object.keys(c).filter(k => k !== 'index');
+      if (keys.length === 0) {
+        matchedNodesPreview = [];
+        if (!skipUiUpdate) {
+          const b = document.getElementById('matchCountBadge');
+          b.textContent = selectedNode ? '📍 纯坐标模式' : '未选属性';
+          b.className = 'badge';
+        }
+        return;
+      }
+
+      const logical = getLogicalScreenSize();
+      let rxObj = null;
+      if (c.textMatches) {
+        try { rxObj = new RegExp(c.textMatches); } catch (_) {}
+      }
+
+      const pool = allNodes.filter(n => {
+        const visFilter = (c.visible !== undefined) ? c.visible : true;
+        if (Boolean(n.visible) !== visFilter) return false;
+        if (!((n.x + n.width) > 0 && n.x < logical.w && (n.y + n.height) > 0 && n.y < logical.h)) return false;
+        if (c.type && n.type !== c.type) return false;
+        if (c.id !== undefined && (n.identifier || '') !== c.id) return false;
+        if (c.idContains && !(n.identifier || '').includes(c.idContains)) return false;
+
+        const combined = n.text || n.label || n.title || n.value || '';
+        if (c.text !== undefined) {
+          if (!(combined === c.text || n.label === c.text || n.title === c.text || n.value === c.text)) return false;
+        }
+        if (c.textContains !== undefined) {
+          if (!(combined.includes(c.textContains) || (n.label||'').includes(c.textContains) || (n.title||'').includes(c.textContains) || (n.value||'').includes(c.textContains))) return false;
+        }
+        if (c.textMatches !== undefined) {
+          if (!rxObj) return false;
+          const arr = [combined, n.label || '', n.title || '', n.value || ''];
+          if (!arr.some(s => s && rxObj.test(s))) return false;
+        }
+        if (c.label !== undefined && (n.label || '') !== c.label) return false;
+        if (c.labelContains && !(n.label || '').includes(c.labelContains)) return false;
+        if (c.value !== undefined && (n.value || '') !== c.value) return false;
+        if (c.valueContains && !(n.value || '').includes(c.valueContains)) return false;
+        if (c.enabled !== undefined && Boolean(n.enabled) !== c.enabled) return false;
+        if (c.selected !== undefined && Boolean(n.selected) !== c.selected) return false;
+        if (c.depth !== undefined && Number(n.depth) !== c.depth) return false;
+        if (c.region) {
+          const [rx, ry, rw, rh] = c.region;
+          if (!(n.x >= rx && n.y >= ry && (n.x + n.width) <= (rx + rw) && (n.y + n.height) <= (ry + rh))) return false;
+        }
+        return true;
+      });
+
+      matchedNodesPreview = pool;
+      if (skipUiUpdate) return;
+
+      const myIdx = selectedNode ? pool.findIndex(x => x.uid === selectedNode.uid) : -1;
+      if (myIdx >= 0 && !document.getElementById('chk_index').checked) {
+        document.getElementById('val_index').value = myIdx;
+      }
+
+      const badge = document.getElementById('matchCountBadge');
+      if (pool.length === 0) {
+        badge.textContent = '❌ 命中 0 个 (请放宽勾选)';
+        badge.className = 'badge err';
+      } else if (pool.length === 1) {
+        badge.textContent = '✅ 唯一精准命中 (1 个)';
+        badge.className = 'badge ok';
+      } else {
+        if (c.index !== undefined) {
+          badge.textContent = `✅ 共 ${pool.length} 个 · 已锁定 index=${c.index}`;
+          badge.className = 'badge ok';
+        } else {
+          const posHint = myIdx >= 0 ? ` (当前为 #${myIdx}，可勾 index)` : '';
+          badge.textContent = `⚠️ 命中 ${pool.length} 个${posHint}`;
+          badge.className = 'badge warn';
+        }
+      }
+    }
+
+    function onAttrChanged() {
+      evaluateNodeMatchesLive(false);
+      rebuildNodeCode();
+      renderTree();
+      drawOverlay();
+    }
+
+    function setNodeAction(act, skipRebuild) {
+      nodeActionMode = act;
+      document.querySelectorAll('#nodeActionPills .act-pill').forEach(el => {
+        el.classList.toggle('active', el.dataset.act === act);
+      });
+      document.getElementById('inputExtraRow').style.display = (act === 'input') ? 'flex' : 'none';
+      if (!skipRebuild) rebuildNodeCode();
+    }
+
+    function buildChainExpr(c) {
+      let s = 'node()';
+      if (c.type) s += `.type(${JSON.stringify(c.type)})`;
+      if (c.id !== undefined) s += `.id(${JSON.stringify(c.id)})`;
+      if (c.idContains) s += `.idContains(${JSON.stringify(c.idContains)})`;
+      if (c.text !== undefined) s += `.text(${JSON.stringify(c.text)})`;
+      if (c.textContains) s += `.textContains(${JSON.stringify(c.textContains)})`;
+      if (c.textMatches) s += `.textMatches(${JSON.stringify(c.textMatches)})`;
+      if (c.label !== undefined) s += `.label(${JSON.stringify(c.label)})`;
+      if (c.labelContains) s += `.labelContains(${JSON.stringify(c.labelContains)})`;
+      if (c.value !== undefined) s += `.value(${JSON.stringify(c.value)})`;
+      if (c.valueContains) s += `.valueContains(${JSON.stringify(c.valueContains)})`;
+      if (c.enabled !== undefined) s += `.enabled(${c.enabled})`;
+      if (c.visible !== undefined) s += `.visible(${c.visible})`;
+      if (c.selected !== undefined) s += `.selected(${c.selected})`;
+      if (c.depth !== undefined) s += `.depth(${c.depth})`;
+      if (c.region) s += `.boundsInside(${c.region.join(', ')})`;
+      if (c.index !== undefined) s += `.index(${c.index})`;
+      return s;
+    }
+
+    function buildObjectLiteralExpr(c) {
+      const parts = [];
+      for (const k of Object.keys(c)) {
+        const v = c[k];
+        if (Array.isArray(v)) parts.push(`${k}: [${v.join(', ')}]`);
+        else parts.push(`${k}: ${JSON.stringify(v)}`);
+      }
+      return `{ ${parts.join(', ')} }`;
+    }
+
+    function rebuildNodeCode() {
+      const c = readCheckedCriteria();
+      const keys = Object.keys(c);
+      const style = document.getElementById('selCodeStyle').value;
+      const ms = Math.max(0, Number(document.getElementById('inpTimeoutMs').value || 3000));
+      const msArg = (ms === 3000) ? '' : `, ${ms}`;
+      const waitArg = (ms === 5000) ? '' : `, ${ms}`;
+      const inpTxt = JSON.stringify(document.getElementById('inpActionText').value || '');
+      const box = document.getElementById('selectorBox');
+
+      // 0 参数时走纯坐标模式
+      if (keys.length === 0) {
+        if (!selectedNode) {
+          box.value = '// 请先在左屏点击拾取目标元素';
+          return;
+        }
+        const cx = Math.round(selectedNode.x + selectedNode.width / 2);
+        const cy = Math.round(selectedNode.y + selectedNode.height / 2);
+        const logical = getLogicalScreenSize();
+        const rx = (cx / logical.w).toFixed(3), ry = (cy / logical.h).toFixed(3);
+        box.value = `click(device.width * ${rx}, device.height * ${ry}); // (${cx}, ${cy}) [${selectedNode.type}]`;
+        return;
+      }
+
+      const isSingleId = (keys.length === 1 && c.id !== undefined);
+      const isSingleTextEq = (keys.length === 1 && c.text !== undefined);
+      const isSingleTextContains = (keys.length === 1 && c.textContains !== undefined);
+
+      // 构造 target 表达式
+      let targetExpr = '';
+      if (style === 'chain') {
+        targetExpr = buildChainExpr(c);
+      } else {
+        if (isSingleTextContains) targetExpr = JSON.stringify(c.textContains);
+        else targetExpr = buildObjectLiteralExpr(c);
+      }
+
+      const chain = buildChainExpr(c);
+      let out = '';
+
+      switch (nodeActionMode) {
+        case 'clickRandom':
+          if (style === 'concise' && isSingleId) out = `clickRandom({ id: ${JSON.stringify(c.id)} }${msArg});`;
+          else if (style === 'concise' && isSingleTextEq) out = `clickRandom({ text: ${JSON.stringify(c.text)} }${msArg});`;
+          else out = `clickRandom(${targetExpr}${msArg});`;
+          break;
+        case 'click':
+          if (style === 'concise' && isSingleId) out = `clickId(${JSON.stringify(c.id)}${msArg});`;
+          else if (style === 'concise' && isSingleTextEq) out = `clickExact(${JSON.stringify(c.text)}${msArg});`;
+          else if (style === 'chain') out = `${chain}.findOne(${ms})?.click();`;
+          else out = `click(${targetExpr}${msArg});`;
+          break;
+        case 'ifClick':
+          out = `if (exists(${targetExpr})) {\n  clickRandom(${targetExpr});\n}`;
+          break;
+        case 'wait':
+          if (style === 'concise' && isSingleId) out = `const el = waitId(${JSON.stringify(c.id)}${waitArg});`;
+          else if (style === 'concise' && isSingleTextEq) out = `const el = waitExact(${JSON.stringify(c.text)}${waitArg});`;
+          else if (style === 'chain') out = `const el = ${chain}.findOne(${ms});`;
+          else out = `const el = wait(${targetExpr}${waitArg});`;
+          break;
+        case 'exists':
+          if (style === 'concise' && isSingleId) out = `if (existsId(${JSON.stringify(c.id)})) {\n  \n}`;
+          else if (style === 'chain') out = `if (${chain}.exists()) {\n  \n}`;
+          else out = `if (exists(${targetExpr})) {\n  \n}`;
+          break;
+        case 'waitGone':
+          out = style === 'chain' ? `${chain}.waitGone(${ms || 8000});` : `waitGone(${targetExpr}, ${ms || 8000});`;
+          break;
+        case 'readText':
+          out = `const txt = readText(${targetExpr}${ms === 1500 ? '' : ', ' + ms});\nlog("读取结果:", txt);`;
+          break;
+        case 'input':
+          out = `input(${targetExpr}, ${inpTxt});`;
+          break;
+        case 'scrollClick':
+          out = `scrollClick(${targetExpr}, 5);`;
+          break;
+        case 'findOne':
+          out = `const el = ${chain}.findOne(${ms});\nif (el) {\n  log(el.text, el.bounds);\n}`;
+          break;
+        case 'findAll':
+          out = `const list = ${chain}.findAll();\nlog("共找到节点:", list.length);\nfor (const item of list) {\n  log(item.text, item.bounds);\n}`;
+          break;
+      }
+      box.value = out;
+    }
+
+    async function testNodeQueryOnDevice() {
+      const c = readCheckedCriteria();
+      if (Object.keys(c).length === 0) return;
+      const chain = buildChainExpr(c);
+      const expr = `(() => { const t0 = Date.now(); const arr = ${chain}.findAll(); return JSON.stringify({ count: arr.length, costMs: Date.now() - t0, first: arr[0] ? arr[0].bounds : null }); })()`;
+      const r = await fetch('/api/eval', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ code: expr })
+      }).then(x => x.json());
+      if (r.ok && r.result) {
+        try {
+          const parsed = JSON.parse(JSON.parse(r.result));
+          const b = document.getElementById('matchCountBadge');
+          b.textContent = `📱 真机实测命中: ${parsed.count} 个 (${parsed.costMs}ms)`;
+          b.className = 'badge ' + (parsed.count > 0 ? 'ok' : 'err');
+        } catch (_) {}
+      }
+    }
+
+    // ==================== Tab 2: 多点取色 & 截小图模板找图助手 ====================
+    function renderColorPoints() {
+      const box = document.getElementById('colorPtList');
+      if (!colorPoints.length) {
+        box.innerHTML = '<div style="color:var(--sub);padding:4px;">暂无取色点，请在左侧真机画面上点击取色...</div>';
+        return;
+      }
+      const base = colorPoints.find(p => p.enabled) || colorPoints[0];
+      box.innerHTML = colorPoints.map((p, i) => {
+        const isBase = (p === base);
+        const rel = isBase ? '基准点 P0' : `偏移 ${p.x - base.x}|${p.y - base.y}`;
+        return `<div class="pt-item">`
+          + `<label style="display:flex;align-items:center;gap:5px;cursor:pointer;">`
+          + `<input type="checkbox" ${p.enabled ? 'checked' : ''} onchange="toggleColorPt(${i}, this.checked)" />`
+          + `<span class="color-chip" style="background:${p.hex}"></span><b>${p.hex}</b>`
+          + `<span style="color:var(--sub);">(${p.x},${p.y}) · ${rel}</span></label>`
+          + `<button class="sec xs" onclick="removeColorPt(${i})" style="padding:0 5px;">✕</button>`
           + `</div>`;
       }).join('');
     }
 
-    function onTreeRowClick(uid) {
-      const hit = allNodes.find(x => x.uid === uid);
-      if (hit) selectNode(hit, false);
+    function toggleColorPt(i, on) {
+      if (colorPoints[i]) colorPoints[i].enabled = on;
+      renderColorPoints();
+      rebuildColorCode();
+      drawOverlay();
     }
 
-    function copySelector() {
-      const code = document.getElementById('selectorBox').textContent;
+    function removeColorPt(i) {
+      colorPoints.splice(i, 1);
+      renderColorPoints();
+      rebuildColorCode();
+      drawOverlay();
+    }
+
+    function clearColorPoints() {
+      colorPoints = [];
+      colorHitMarker = null;
+      renderColorPoints();
+      rebuildColorCode();
+      drawOverlay();
+    }
+
+    function getActiveMultiColorSpec() {
+      const active = colorPoints.filter(p => p.enabled);
+      if (!active.length) return null;
+      const base = active[0];
+      const offsets = active.slice(1).map(p => `${p.x - base.x}|${p.y - base.y}|${p.hex}`).join(',');
+      const sim = Number(document.getElementById('colorSim').value || 0.92);
+      const useReg = document.getElementById('chkColorRegion').checked && roiRect;
+      const regStr = useReg ? `[${roiRect.x}, ${roiRect.y}, ${roiRect.w}, ${roiRect.h}]` : 'null';
+      return { base, offsets, active, sim, useReg, regStr };
+    }
+
+    function rebuildColorCode() {
+      const box = document.getElementById('colorCodeBox');
+      const spec = getActiveMultiColorSpec();
+      if (!spec) {
+        box.value = '// 在左屏点击 1~N 个颜色特征点自动生成多点找色代码';
+        return;
+      }
+      const act = document.getElementById('selColorAction').value;
+      const { base, offsets, active, sim, regStr } = spec;
+
+      if (act === 'clickColor' || (active.length === 1 && act !== 'matchAll')) {
+        box.value = `clickColor("${base.hex}", ${regStr}, ${sim});`;
+      } else if (act === 'clickColors') {
+        box.value = `clickColors("${base.hex}", "${offsets}", ${regStr}, ${sim});`;
+      } else if (act === 'findColors') {
+        box.value = `const pt = findColors("${base.hex}", "${offsets}", ${regStr}, ${sim});\nif (pt) {\n  click(pt.x, pt.y);\n}`;
+      } else if (act === 'ifFindColors') {
+        box.value = `if (findColors("${base.hex}", "${offsets}", ${regStr}, ${sim})) {\n  \n}`;
+      } else if (act === 'matchAll') {
+        const conds = active.map(p => `matchColor(${p.x}, ${p.y}, "${p.hex}", ${sim})`).join(' && ');
+        box.value = active.length > 1
+          ? `if (withSnapshot(() => ${conds})) {\n  \n}`
+          : `if (${conds}) {\n  \n}`;
+      }
+    }
+
+    async function testMultiColorOnDevice() {
+      const spec = getActiveMultiColorSpec();
+      const resEl = document.getElementById('colorTestRes');
+      if (!spec) { resEl.textContent = '请先取色'; return; }
+      const { base, offsets, active, sim, regStr } = spec;
+      const expr = active.length === 1
+        ? `(() => { const t0=Date.now(); const p=findColor("${base.hex}", ${regStr}, ${sim}); return JSON.stringify({p, ms:Date.now()-t0}); })()`
+        : `(() => { const t0=Date.now(); const p=findColors("${base.hex}", "${offsets}", ${regStr}, ${sim}); return JSON.stringify({p, ms:Date.now()-t0}); })()`;
+      const r = await fetch('/api/eval', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ code: expr })
+      }).then(x => x.json());
+      if (r.ok && r.result) {
+        try {
+          const data = JSON.parse(JSON.parse(r.result));
+          if (data.p) {
+            colorHitMarker = { x: data.p.x, y: data.p.y };
+            resEl.style.color = 'var(--ok)';
+            resEl.textContent = `✅ 命中 (${Math.round(data.p.x)}, ${Math.round(data.p.y)}) · ${data.ms}ms`;
+          } else {
+            colorHitMarker = null;
+            resEl.style.color = 'var(--err)';
+            resEl.textContent = `❌ 未找到 (${data.ms}ms)`;
+          }
+          drawOverlay();
+        } catch (_) {}
+      }
+    }
+
+    function updateCropThumbCanvas(rect) {
+      if (!screenPixelReady || !rect) return;
+      const logical = getLogicalScreenSize();
+      const sx = Math.max(0, Math.round((rect.x / logical.w) * offscreenCanvas.width));
+      const sy = Math.max(0, Math.round((rect.y / logical.h) * offscreenCanvas.height));
+      const sw = Math.max(1, Math.round((rect.w / logical.w) * offscreenCanvas.width));
+      const sh = Math.max(1, Math.round((rect.h / logical.h) * offscreenCanvas.height));
+      const tc = document.getElementById('cropThumbCanvas');
+      const tctx = tc.getContext('2d');
+      tctx.clearRect(0, 0, tc.width, tc.height);
+      const scale = Math.min(tc.width / sw, tc.height / sh);
+      const dw = Math.round(sw * scale), dh = Math.round(sh * scale);
+      tctx.drawImage(offscreenCanvas, sx, sy, sw, sh, Math.floor((tc.width - dw)/2), Math.floor((tc.height - dh)/2), dw, dh);
+    }
+
+    async function saveCroppedTemplateNow() {
+      if (!roiRect) { alert('请先点『🔲 框选/截小图』在左屏框选一个小图标区域'); return; }
+      let name = (document.getElementById('inpTplName').value || '').trim();
+      if (!name) name = `tpl_${Date.now() % 10000}.png`;
+      if (!name.endsWith('.png')) name += '.png';
+      const r = await fetch('/api/vision/crop-template', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ name, region: [roiRect.x, roiRect.y, roiRect.w, roiRect.h] })
+      }).then(x => x.json());
+      if (r.ok) {
+        selectedTemplate = name;
+        document.getElementById('imgTestRes').textContent = `✓ 已保存 ${name}`;
+        await loadTemplateList();
+        rebuildImageCode();
+      }
+    }
+
+    async function loadTemplateList() {
+      try {
+        const r = await fetch('/api/fs/list?dir=templates').then(x => x.json());
+        templatesList = (r.files || []).filter(f => /\.(png|jpg|jpeg)$/i.test(f));
+        if (!selectedTemplate && templatesList.length > 0) selectedTemplate = templatesList[0];
+        const grid = document.getElementById('tplGrid');
+        if (!templatesList.length) {
+          grid.innerHTML = '<div style="color:var(--sub);font-size:11px;grid-column:1/-1;">暂无已保存模板</div>';
+          return;
+        }
+        grid.innerHTML = templatesList.map(f => {
+          const sel = (f === selectedTemplate) ? ' sel' : '';
+          return `<div class="tpl-item${sel}" onclick="onSelectTemplate('${escapeHtml(f)}')">`
+            + `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(f)}">🖼️ ${escapeHtml(f)}</span>`
+            + `<span onclick="deleteTemplateFile(event,'${escapeHtml(f)}')" style="color:var(--sub);padding:0 3px;">✕</span>`
+            + `</div>`;
+        }).join('');
+        rebuildImageCode();
+      } catch (_) {}
+    }
+
+    function onSelectTemplate(name) {
+      selectedTemplate = name;
+      loadTemplateList();
+      rebuildImageCode();
+    }
+
+    async function deleteTemplateFile(evt, name) {
+      evt.stopPropagation();
+      await fetch('/api/fs/delete?path=' + encodeURIComponent('templates/' + name), { method: 'POST' });
+      if (selectedTemplate === name) selectedTemplate = '';
+      loadTemplateList();
+    }
+
+    function rebuildImageCode() {
+      const box = document.getElementById('imgCodeBox');
+      const tpl = selectedTemplate || (document.getElementById('inpTplName').value || '').trim();
+      if (!tpl) {
+        box.value = '// 框选保存或点选上方任意 .png 模板生成找图代码';
+        return;
+      }
+      const sim = Number(document.getElementById('imgSim').value || 0.82);
+      const useReg = document.getElementById('chkImgRegion').checked && roiRect;
+      const act = document.getElementById('selImgAction').value;
+      const optsParts = [];
+      if (sim !== 0.82) optsParts.push(`threshold: ${sim}`);
+      if (useReg) optsParts.push(`region: [${roiRect.x}, ${roiRect.y}, ${roiRect.w}, ${roiRect.h}]`);
+      const optsArg = optsParts.length ? `, { ${optsParts.join(', ')} }` : '';
+      const qTpl = JSON.stringify(tpl);
+
+      if (act === 'clickImageRandom') box.value = `clickImageRandom(${qTpl}, 3000${optsArg});`;
+      else if (act === 'clickImage') box.value = `clickImage(${qTpl}, 3000${optsArg});`;
+      else if (act === 'waitImage') box.value = `const hit = waitImage(${qTpl}, 5000${optsArg});`;
+      else if (act === 'existsImage') box.value = `if (existsImage(${qTpl}${optsArg})) {\n  \n}`;
+      else if (act === 'findAllImages') box.value = `const hits = findAllImages(${qTpl}${optsArg});\nlog("匹配数量:", hits.length);`;
+    }
+
+    async function testSelectedTemplateNow() {
+      const tpl = selectedTemplate || (document.getElementById('inpTplName').value || '').trim();
+      const resEl = document.getElementById('imgTestRes');
+      if (!tpl) { resEl.textContent = '请先选择模板'; return; }
+      const threshold = Number(document.getElementById('imgSim').value || 0.82);
+      const useReg = document.getElementById('chkImgRegion').checked && roiRect;
+      const payload = { template: tpl, threshold };
+      if (useReg) payload.region = [roiRect.x, roiRect.y, roiRect.w, roiRect.h];
+      const r = await fetch('/api/vision/find-image', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify(payload)
+      }).then(x => x.json());
+      imageMatches = r.matches || [];
+      drawOverlay();
+      if (imageMatches.length > 0) {
+        const m = imageMatches[0];
+        resEl.style.color = 'var(--ok)';
+        resEl.textContent = `✅ 命中 ${imageMatches.length} 处 (${Math.round(m.centerX)},${Math.round(m.centerY)}) 分数=${m.score} · ${r.costMs}ms`;
+      } else {
+        resEl.style.color = 'var(--err)';
+        resEl.textContent = `❌ 未匹配 (${r.costMs}ms)`;
+      }
+    }
+
+    // ==================== Tab 3: OCR 识字 & 跨分辨率手势生成 ====================
+    async function runStudioOCR() {
+      const useReg = document.getElementById('chkOcrRegion').checked && roiRect;
+      const payload = useReg ? { region: [roiRect.x, roiRect.y, roiRect.w, roiRect.h] } : {};
+      const r = await fetch('/api/ocr', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify(payload)
+      }).then(x => x.json());
+      ocrItems = r.items || [];
+      selectedOcrItem = ocrItems[0] || null;
+      document.getElementById('ocrStatBadge').textContent = `共 ${ocrItems.length} 条 (${r.costMs}ms)`;
+      renderOcrList();
+      rebuildOcrCode();
+      drawOverlay();
+    }
+
+    function renderOcrList() {
+      const box = document.getElementById('ocrListBox');
+      if (!ocrItems.length) {
+        box.innerHTML = '<div style="color:var(--sub);padding:4px;">未识别到文字</div>';
+        return;
+      }
+      box.innerHTML = ocrItems.map((it, i) => {
+        const sel = (it === selectedOcrItem) ? ' sel' : '';
+        const b = it.bounds || {};
+        return `<div class="ocr-row${sel}" onclick="onSelectOcrItem(${i})">`
+          + `<span style="color:#a5d6ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">"${escapeHtml(it.text)}"</span>`
+          + `<span style="color:var(--sub);flex-shrink:0;">(${Math.round(b.centerX||0)},${Math.round(b.centerY||0)}) ${Math.round((it.confidence||0)*100)}%</span>`
+          + `</div>`;
+      }).join('');
+    }
+
+    function onSelectOcrItem(idx) {
+      selectedOcrItem = ocrItems[idx] || null;
+      renderOcrList();
+      rebuildOcrCode();
+      drawOverlay();
+    }
+
+    function rebuildOcrCode() {
+      const box = document.getElementById('ocrCodeBox');
+      const act = document.getElementById('selOcrAction').value;
+      const useReg = document.getElementById('chkOcrRegion').checked && roiRect;
+      const regArg = useReg ? `[${roiRect.x}, ${roiRect.y}, ${roiRect.w}, ${roiRect.h}]` : '';
+
+      if (act === 'ocrAll') {
+        box.value = `const items = ocrAll(${regArg});\nlog("OCR结果:", items.map(x => x.text));`;
+        return;
+      }
+      if (!selectedOcrItem) {
+        box.value = '// 点击上方识别出的任意文字自动生成 OCR 代码';
+        return;
+      }
+      const qTxt = JSON.stringify(selectedOcrItem.text);
+      if (act === 'ocrClick') {
+        box.value = regArg ? `ocrClick(${qTxt}, 3000, ${regArg});` : `ocrClick(${qTxt}, 3000);`;
+      } else if (act === 'smartClick') {
+        box.value = `smartClick(${qTxt}, 3000);`;
+      } else if (act === 'ocrFind') {
+        box.value = regArg ? `const hit = ocrFind(${qTxt}, 3000, ${regArg});` : `const hit = ocrFind(${qTxt}, 3000);`;
+      }
+    }
+
+    function fmtCoord(x, y, useRel) {
+      const logical = getLogicalScreenSize();
+      if (!useRel) return `${Math.round(x)}, ${Math.round(y)}`;
+      const rx = (x / logical.w).toFixed(3);
+      const ry = (y / logical.h).toFixed(3);
+      return `device.width * ${rx}, device.height * ${ry}`;
+    }
+
+    function rebuildGestureCode() {
+      const box = document.getElementById('gestureCodeBox');
+      const rel = document.getElementById('chkRelCoord').checked;
+      const mode = document.getElementById('selGestureAction').value;
+      const g = lastGesture;
+
+      if (mode === 'doubleTap') {
+        box.value = `doubleTap(${fmtCoord(g.x2, g.y2, rel)});`;
+      } else if (mode === 'longClick' || (mode === 'auto' && g.type === 'long')) {
+        box.value = `longClick(${fmtCoord(g.x2, g.y2, rel)}, ${Math.max(600, g.durationMs)});`;
+      } else if (mode === 'dragSlider') {
+        const dist = Math.max(40, Math.round(g.x2 - g.x1));
+        box.value = `dragSlider(${fmtCoord(g.x1, g.y1, rel)}, ${dist});`;
+      } else if (g.type === 'swipe') {
+        box.value = `swipe(${fmtCoord(g.x1, g.y1, rel)}, ${fmtCoord(g.x2, g.y2, rel)}, ${g.durationMs});`;
+      } else {
+        box.value = `click(${fmtCoord(g.x2, g.y2, rel)});`;
+      }
+    }
+
+    // ==================== 通用一键真机执行、复制与插入脚本 ====================
+    function copyCodeFrom(boxId, btnId) {
+      const el = document.getElementById(boxId);
+      const code = (el.value !== undefined ? el.value : el.textContent).trim();
+      if (!code) return;
       navigator.clipboard?.writeText(code);
+      if (btnId) {
+        const btn = document.getElementById(btnId);
+        const old = btn.textContent;
+        btn.textContent = '✅ 已复制';
+        setTimeout(() => { btn.textContent = old; }, 900);
+      }
     }
 
-    function insertSelectorToEditor() {
-      const code = document.getElementById('selectorBox').textContent;
+    function insertCodeFrom(boxId) {
+      const el = document.getElementById(boxId);
+      const code = (el.value !== undefined ? el.value : el.textContent).trim();
       if (!code || code.startsWith('//')) return;
       const ta = document.getElementById('codeEditor');
-      const start = ta.selectionStart || ta.value.length;
-      const end = ta.selectionEnd || ta.value.length;
-      ta.value = ta.value.slice(0, start) + code + '\n' + ta.value.slice(end);
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? ta.value.length;
+      const prefix = (start > 0 && ta.value[start - 1] !== '\n') ? '\n' : '';
+      ta.value = ta.value.slice(0, start) + prefix + code + '\n' + ta.value.slice(end);
       ta.focus();
     }
 
-    async function testClickSelectedNode() {
-      if (!selectedNode) return;
-      const cx = Math.round(selectedNode.x + selectedNode.width / 2);
-      const cy = Math.round(selectedNode.y + selectedNode.height / 2);
-      await fetch('/api/action/tap', {
+    async function execGeneratedCodeNow(boxId) {
+      const el = document.getElementById(boxId);
+      const code = (el.value !== undefined ? el.value : el.textContent).trim();
+      if (!code || code.startsWith('//')) return;
+      await fetch('/api/js/run', {
         method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({ x: cx, y: cy, durationMs: 40 })
+        body: JSON.stringify({ name: 'inspector_test.js', code })
       });
-      setTimeout(refreshSnapshotAndTree, 500);
-    }
-
-    async function runFullOCR() {
-      const r = await fetch('/api/ocr', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' }).then(x => x.json());
-      ocrItems = r.items || [];
-      drawOverlay();
-      if (ocrItems.length > 0) {
-        const first = ocrItems[0];
-        document.getElementById('selectorBox').textContent = `smartClick(${JSON.stringify(first.text)}); // Vision OCR ${ocrItems.length} items (${r.costMs}ms)`;
-      }
+      setTimeout(() => { fetchLogs(); refreshSnapshotAndTree(); }, 650);
     }
 
     async function pressKey(key) {
@@ -1260,7 +2452,7 @@ final class LocalServer: ObservableObject {
       if (!name) return;
       const r = await fetch('/api/scripts/save', {
         method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({ name, code: '// 新建自动化脚本\nstatus("Running");\nlog("开始运行:", device.model);\n' })
+        body: JSON.stringify({ name, code: '// 新建自动化脚本\nstatus("Running");\nlog("开始运行:", getDeviceModel());\n' })
       }).then(x => x.json());
       await loadScripts();
       if (r.script) {
@@ -1321,7 +2513,7 @@ final class LocalServer: ObservableObject {
     }
 
     async function promptLaunchApp() {
-      const bid = prompt('输入要跨进程启动的 Bundle ID (例如系统设置 com.apple.Preferences):', 'com.apple.Preferences');
+      const bid = prompt('输入要跨进程启动的 App 别名或包名 (如 com.apple.Preferences / com.zhiliaoapp.musically):', 'com.apple.Preferences');
       if (!bid) return;
       await fetch('/api/app/launch', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ bundleId: bid }) });
       setTimeout(refreshSnapshotAndTree, 1000);
@@ -1345,7 +2537,7 @@ final class LocalServer: ObservableObject {
     }
 
     function escapeHtml(s) {
-      return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
     window.addEventListener('keydown', (e) => {

@@ -380,8 +380,17 @@ final class JSExecutionSession {
     func text(_ value: String) -> JSNodeSelector
     func textContains(_ substring: String) -> JSNodeSelector
     func textMatches(_ pattern: String) -> JSNodeSelector
+    func label(_ value: String) -> JSNodeSelector
+    func labelContains(_ substring: String) -> JSNodeSelector
+    func title(_ value: String) -> JSNodeSelector
+    func titleContains(_ substring: String) -> JSNodeSelector
+    func value(_ val: String) -> JSNodeSelector
+    func valueContains(_ substring: String) -> JSNodeSelector
     func id(_ identifier: String) -> JSNodeSelector
     func idContains(_ substring: String) -> JSNodeSelector
+    func depth(_ exactDepth: Int) -> JSNodeSelector
+    func process(_ processName: String) -> JSNodeSelector
+    func index(_ targetIndex: Int) -> JSNodeSelector
     func visible(_ isVisible: Bool) -> JSNodeSelector
     func includeOffscreen() -> JSNodeSelector
     func enabled(_ isEnabled: Bool) -> JSNodeSelector
@@ -398,6 +407,7 @@ final class JSExecutionSession {
 
 @objc final class JSNodeSelector: NSObject, JSNodeSelectorExport {
     let query = NodeQuery()
+    private var targetIndex: Int?
     private weak var session: JSExecutionSession?
 
     init(session: JSExecutionSession) {
@@ -428,6 +438,36 @@ final class JSExecutionSession {
         return self
     }
 
+    func label(_ value: String) -> JSNodeSelector {
+        query.labelExact = value
+        return self
+    }
+
+    func labelContains(_ substring: String) -> JSNodeSelector {
+        query.labelContainsStr = substring
+        return self
+    }
+
+    func title(_ value: String) -> JSNodeSelector {
+        query.titleExact = value
+        return self
+    }
+
+    func titleContains(_ substring: String) -> JSNodeSelector {
+        query.titleContainsStr = substring
+        return self
+    }
+
+    func value(_ val: String) -> JSNodeSelector {
+        query.valueExact = val
+        return self
+    }
+
+    func valueContains(_ substring: String) -> JSNodeSelector {
+        query.valueContainsStr = substring
+        return self
+    }
+
     func id(_ identifier: String) -> JSNodeSelector {
         query.idExact = identifier
         return self
@@ -435,6 +475,24 @@ final class JSExecutionSession {
 
     func idContains(_ substring: String) -> JSNodeSelector {
         query.idContainsStr = substring
+        return self
+    }
+
+    func depth(_ exactDepth: Int) -> JSNodeSelector {
+        query.depthExact = exactDepth
+        if exactDepth > query.maxDepthValue {
+            query.maxDepthValue = exactDepth
+        }
+        return self
+    }
+
+    func process(_ processName: String) -> JSNodeSelector {
+        query.processExact = processName
+        return self
+    }
+
+    func index(_ idx: Int) -> JSNodeSelector {
+        targetIndex = idx
         return self
     }
 
@@ -479,7 +537,7 @@ final class JSExecutionSession {
         return self
     }
 
-    func findAll() -> [JSNodeObject] {
+    private func matchRawList() -> [JSNodeObject] {
         guard let session = session else { return [] }
         let mapper = CoordinateMapper.current()
         let raw = session.driver.snapshotNodes(
@@ -493,6 +551,18 @@ final class JSExecutionSession {
         }
     }
 
+    func findAll() -> [JSNodeObject] {
+        let list = matchRawList()
+        if let idx = targetIndex {
+            let realIdx = idx < 0 ? (list.count + idx) : idx
+            if realIdx >= 0 && realIdx < list.count {
+                return [list[realIdx]]
+            }
+            return []
+        }
+        return list
+    }
+
     /// JS 调用: findOne(timeoutMs?, intervalMs?)
     func findOne() -> JSNodeObject? {
         guard let session = session else { return nil }
@@ -502,8 +572,9 @@ final class JSExecutionSession {
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
         repeat {
             if session.isCancelled { return nil }
-            if let first = findAll().first {
-                return first
+            let allMatched = findAll()
+            if let hit = allMatched.first {
+                return hit
             }
             if timeoutMs == 0 || Date() >= deadline {
                 break
