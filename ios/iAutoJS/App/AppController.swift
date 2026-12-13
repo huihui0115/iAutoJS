@@ -390,6 +390,7 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         let msg = (result["message"] as? String) ?? ""
         if ok {
             LogStore.shared.info("DaemonSession 握手就绪: \(msg)")
+            _ = SelfRunnerBridge.enableAutomationMode()
         } else {
             LogStore.shared.warn("DaemonSession 探测未通过: \(msg)")
         }
