@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "checkJs": true,
+    "allowJs": true,
+    "noEmit": true,
+    "lib": ["ES2022"]
+  },
+  "include": [
+    "types/iauto.d.ts",
+    "scripts/**/*.js",
+    "examples/**/*.js"
+  ],
+  "exclude": [
+    "node_modules",
+    "tools/vscode-iautojs"
+  ]
+}

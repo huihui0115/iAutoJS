@@ -8,8 +8,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "0.2.1"
-    CURRENT_PROJECT_VERSION: "8"
+    MARKETING_VERSION: "0.3.0"
+    CURRENT_PROJECT_VERSION: "9"
     SWIFT_VERSION: "5.0"
     ENABLE_BITCODE: NO
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -65,6 +65,8 @@ targets:
       - sdk: CoreMedia.framework
       - sdk: CoreVideo.framework
       - sdk: UserNotifications.framework
+      - sdk: Photos.framework
+      - sdk: AudioToolbox.framework
 
 schemes:
   iAutoJS:

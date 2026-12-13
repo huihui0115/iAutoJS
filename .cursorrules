@@ -1,0 +1,1 @@
+Read and follow `AGENTS.md` and `types/iauto.d.ts` at the workspace root before writing any `.js` automation script. Always inspect real iPhone UI nodes via MCP (`iauto_inspect_ui`) or CLI (`.\iauto.cmd inspect`) instead of guessing element names.

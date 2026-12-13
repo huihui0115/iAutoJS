@@ -1,10 +1,10 @@
 /**
- * iAutoJS v0.2.1 自动化脚本完整 TypeScript 类型声明文件（含极简英文一行流标准库 + TikTok 套件）
- * 适配机型：iPhone 6s Plus / iPhone 7 (iOS 15.x) 至 iPhone 16 Pro Max (iOS 27.0+) 全分辨率通用
- * 用法：在脚本顶部添加 `/// <reference path="../types/iauto.d.ts" />`
+ * iAutoJS v0.3.0 生产级全量 TypeScript 类型声明文件
+ * 涵盖：多态点击、相对方位定位、剪贴板/秒粘贴/清空输入、系统相册导入(视频/图片)、
+ *       2FA TOTP 动态码、代理出口 IP 国别自检、fs 账号队列与 CSV 报表、require 模块化、
+ *       防死锁状态机 runFlow、Spintax 话术生成与 TikTok 专属高阶套件。
  */
 
-/** 屏幕逻辑点矩形（单位：pt） */
 interface RectPt {
   x: number;
   y: number;
@@ -14,16 +14,13 @@ interface RectPt {
   centerY: number;
 }
 
-/** 二维逻辑坐标点（单位：pt） */
 interface PointPt {
   x: number;
   y: number;
 }
 
-/** 搜索区域矩形元组：[x, y, width, height]（单位：pt） */
 type RegionTuple = [number, number, number, number];
 
-/** 内置海外与 TikTok 生态常用应用简称 */
 type BuiltinAppName =
   | "tiktok"
   | "tiktok_global"
@@ -57,160 +54,224 @@ type BuiltinAppName =
   | (string & {});
 
 // ============================================================================
-// 一、极简英文一行流全局标准库 (Prelude Standard Library - 零内存释放负担)
+// 1. 点击、索引点击与相对方位定位
 // ============================================================================
 
-/**
- * 智能多态拟人点击（自动附加安全内缩随机坐标偏移与 36~76ms 随机按压时长）：
- * - `click(200, 450)`：点击逻辑坐标 (x, y)
- * - `click("Follow", 3000)`：等待包含该文本的原生节点并在安全区内点击
- * - `click(node().type("Button")..., 3000)`：等待选择器命中并点击
- * - `click(nodeObj)`：直接点击已查找到的节点对象
- */
 declare function click(x: number, y: number): boolean;
 declare function click(target: string | NodeSelector | UINodeObject, timeoutMs?: number): boolean;
-
-/** 精确匹配节点文本并拟人点击 */
 declare function clickExact(text: string, timeoutMs?: number): boolean;
-/** 按无障碍标识符 (accessibilityIdentifier) 查找并拟人点击（不受多国语言影响，最稳定） */
 declare function clickId(id: string, timeoutMs?: number): boolean;
-/** 0 等待瞬时检查：若当前屏幕存在目标则立即点击并返回 true，否则立即返回 false */
+/** 点击第 index 个匹配元素（支持负数，如 -1 表示最后一个） */
+declare function clickAt(target: string | NodeSelector, index: number, timeoutMs?: number): boolean;
 declare function clickIf(target: string | NodeSelector): boolean;
-/** 扫描一次当前屏幕，命中数组中的任意文本或 ID 立即点击 */
 declare function clickAny(targets: string[]): boolean;
-/** 原生节点树 + Apple Vision OCR 双擎智能点击（原生节点未命中时自动降级为 OCR 识字点击） */
+/** 原生节点树 + Apple Vision OCR 双擎兜底点击 */
 declare function smartClick(text: string, timeoutMs?: number): boolean;
-
-/** 长按坐标或匹配文本的节点（如 TikTok 视频长按呼出 Not interested 菜单） */
 declare function longClick(x: number, y: number, durationMs?: number): boolean;
 declare function longClick(target: string | NodeSelector | UINodeObject, durationMs?: number): boolean;
-
-/** 拟人双击（不传坐标时默认在屏幕中偏右视频安全区随机位置双击点赞） */
 declare function doubleTap(x?: number, y?: number): boolean;
 
-/** 等待包含指定文本或匹配选择器的节点出现，超时返回 null */
+/** 查找锚点元素右侧最近的匹配节点（例如同行按钮） */
+declare function findRightOf(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): UINodeObject | null;
+declare function findLeftOf(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): UINodeObject | null;
+declare function findBelow(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): UINodeObject | null;
+declare function findAbove(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): UINodeObject | null;
+declare function findNear(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector, maxDistPt?: number): UINodeObject | null;
+
+/** 点击锚点右侧的控件（如 `clickRightOf("@john", "Follow")`） */
+declare function clickRightOf(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): boolean;
+declare function clickLeftOf(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): boolean;
+declare function clickBelow(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): boolean;
+declare function clickAbove(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): boolean;
+declare function clickNear(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector, maxDistPt?: number): boolean;
+/** 读取锚点正下方节点的文字（如 `readBelow("Followers")` 读取粉丝数） */
+declare function readBelow(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): string;
+declare function readRightOf(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): string;
+
+// ============================================================================
+// 2. 等待、判断与文本批量提取
+// ============================================================================
+
 declare function wait(target: string | NodeSelector, timeoutMs?: number): UINodeObject | null;
-/** 等待精确文本节点出现 */
 declare function waitExact(text: string, timeoutMs?: number): UINodeObject | null;
-/** 等待指定 ID 的节点出现 */
 declare function waitId(id: string, timeoutMs?: number): UINodeObject | null;
-/** 等待多个候选关键词任意一个出现，返回命中的关键词（如判断登录态） */
 declare function waitAny(targets: string[], timeoutMs?: number): string | null;
-/** 等待目标节点或加载提示从屏幕消失 */
+declare function waitAll(targets: string[], timeoutMs?: number): boolean;
 declare function waitGone(target: string | NodeSelector, timeoutMs?: number): boolean;
-/** 快速判断当前屏幕是否存在指定文本或选择器节点 */
 declare function exists(target: string | NodeSelector): boolean;
-/** 快速判断当前屏幕是否存在指定 ID 的节点 */
 declare function existsId(id: string): boolean;
-/** 读取匹配节点的文本内容，未找到返回空字符串 */
+declare function countNodes(target: string | NodeSelector): number;
+/** 提取当前屏幕或指定选择器下所有去重后的可见文本数组 */
+declare function findAllTexts(target?: string | NodeSelector): string[];
 declare function readText(target: string | NodeSelector, timeoutMs?: number): string;
 
-/** 拟人贝塞尔曲线滑动 */
+// ============================================================================
+// 3. 滑动、翻页、剪贴板粘贴与输入框清空
+// ============================================================================
+
 declare function swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): boolean;
-/** 全分辨率自适应拟人上滑翻页（ratio 默认 0.52） */
 declare function swipeUp(ratio?: number, durationMs?: number): boolean;
-/** 全分辨率自适应拟人下滑 */
 declare function swipeDown(ratio?: number, durationMs?: number): boolean;
-/** 全分辨率自适应拟人左滑 */
 declare function swipeLeft(ratio?: number, durationMs?: number): boolean;
-/** 全分辨率自适应拟人右滑 */
 declare function swipeRight(ratio?: number, durationMs?: number): boolean;
-/** iOS 通用屏幕左边缘向右滑动返回上一页 */
 declare function back(): boolean;
-/** TikTok 专用拟人右手拇指微弧度上拨刷下一条视频（兼容 6sP / 7 / 16PM 全尺寸） */
 declare function nextVideo(): boolean;
-/** TikTok 拟人下滑回看上一条视频 */
 declare function prevVideo(): boolean;
-/** 边上滑翻页边查找目标并点击（maxSwipes 默认最多翻 5 屏） */
+declare function scrollWait(target: string | NodeSelector, maxSwipes?: number): UINodeObject | null;
 declare function scrollClick(target: string | NodeSelector, maxSwipes?: number): boolean;
 
-/**
- * 智能文本输入：
- * - `input("hello")`：直接向当前焦点输入框打字
- * - `input("Add comment...", "Nice! 🔥")`：先点击目标输入框聚焦，停顿后再打字
- */
 declare function input(text: string): boolean;
 declare function input(target: string | NodeSelector, text: string): boolean;
+declare function getClipboard(): string;
+declare function setClipboard(text: string): boolean;
+/** 剪贴板极速粘贴（失败自动降级为键盘输入） */
+declare function paste(text: string): boolean;
+declare function paste(target: string | NodeSelector | UINodeObject, text: string): boolean;
+/** 清空输入框原有内容（优先点击 Clear text 叉号，兜底发送退格） */
+declare function clearInput(target?: string | NodeSelector | UINodeObject): boolean;
 
-/** 按简称（如 "tiktok"、"shadowrocket"、"settings"）或 Bundle ID 启动应用 */
+// ============================================================================
+// 4. 应用控制、系统相册导入、2FA TOTP 与代理出口 IP 纯净度自检
+// ============================================================================
+
 declare function openApp(nameOrBundleId: BuiltinAppName, waitMs?: number): boolean;
-/** 强退指定应用 */
 declare function killApp(nameOrBundleId: BuiltinAppName): boolean;
-/** 强退并重新启动指定应用 */
 declare function restartApp(nameOrBundleId: BuiltinAppName, waitMs?: number): boolean;
-/** 打开 URL 或 DeepLink Scheme */
 declare function openLink(url: string, waitMs?: number): boolean;
-/** 按下 Home 键回到桌面 */
 declare function home(): boolean;
-/** 锁屏 */
 declare function lock(): boolean;
+declare function vibrate(): void;
 
-/** 设置 Vision OCR 识别语种（如英文区设为 `["en-US"]` 在 iPhone 6sP / 7 上速度翻倍） */
+/** 将远程 http/https 视频或图片 URL、沙盒 data 相对路径或 Base64 保存至 iPhone 系统相册 */
+declare function saveToAlbum(urlOrDataPathOrBase64: string): boolean;
+
+/** 计算 RFC 6238 6位谷歌动态验证码 (2FA TOTP) */
+declare function totp(base32Secret: string): string;
+/** 防过期版 2FA 动态码：若当前周期剩余不足 minRemainSec 秒（默认4秒），自动等待刷新后再返回新码 */
+declare function totpFresh(base32Secret: string, minRemainSec?: number): string;
+
+interface IPCheckResult {
+  ok: boolean;
+  ip: string;
+  country: string;
+  region: string;
+  city: string;
+  isp: string;
+}
+
+/** 多源自动容灾检测当前手机出口 IP 与国家代码（如 "US"、"GB"、"JP"） */
+declare function checkIP(timeoutMs?: number): IPCheckResult;
+/** 断言当前代理出口国家匹配（如 `ensureCountry("US")`），不匹配立即震动告警并终止脚本以保护 TikTok 账号 */
+declare function ensureCountry(expectedCountryOrList: string | string[]): IPCheckResult;
+
+// ============================================================================
+// 5. 免释放 Vision OCR 与图色查找
+// ============================================================================
+
 declare function setOcrLang(langs: string | string[]): void;
-/** 全屏或区域 Vision OCR 识别 */
 declare function ocrAll(region?: RegionTuple): OCRItem[];
-/** OCR 查找包含指定子串的条目 */
 declare function ocrFind(text: string, timeoutMs?: number, region?: RegionTuple): OCRItem | null;
-/** OCR 查找指定文字并拟人点击 */
 declare function ocrClick(text: string, timeoutMs?: number, region?: RegionTuple): boolean;
 
-/** 获取逻辑点 (x, y) 处的 "#RRGGBB" 颜色 */
 declare function getColor(x: number, y: number): string;
-/** 比对逻辑点 (x, y) 颜色 */
 declare function matchColor(x: number, y: number, hexColor: string, similarity?: number): boolean;
-/** 单点找色 */
 declare function findColor(hexColor: string, region?: RegionTuple, similarity?: number): PointPt | null;
-/** 多点找色（同时支持 `[[dx, dy, "#RRGGBB"]]` 数组与 `"dx|dy|#RRGGBB,..."` 紧凑字符串） */
 declare function findColors(
   firstHex: string,
   offsets: Array<[number, number, string]> | string,
   region?: RegionTuple,
   similarity?: number
 ): PointPt | null;
-/** 查找目标颜色并立即拟人点击 */
 declare function clickColor(hexColor: string, region?: RegionTuple, similarity?: number): boolean;
 
-/** 生成 [min, max] 闭区间随机整数 */
+// ============================================================================
+// 6. 本地文件、账号队列、去重集合与 CSV 采集报表 (fs)
+// ============================================================================
+
+interface FileSystemSuite {
+  exists(path: string): boolean;
+  read(path: string): string | null;
+  write(path: string, content: string): boolean;
+  append(path: string, content: string): boolean;
+  remove(path: string): boolean;
+  list(subDir?: string): string[];
+
+  readLines(path: string): string[];
+  writeLines(path: string, lines: string[]): boolean;
+  appendLine(path: string, line: string): boolean;
+  /** 原子弹出文件首行并保存剩余行（用于批量账号登录或话术轮询） */
+  popLine(path: string): string | null;
+  /** 检查某条记录（如 @username）是否已存在于去重文件中 */
+  hasItem(path: string, item: string): boolean;
+  /** 若记录未存在则追加写入并返回 true；已存在返回 false（防重复关注/私信） */
+  addUnique(path: string, item: string): boolean;
+  readJSON<T = any>(path: string, defaultValue?: T): T;
+  writeJSON(path: string, data: any): boolean;
+  /** 追加一行 CSV 数据（自动处理逗号与引号转义） */
+  appendCSV(path: string, row: Array<string | number | boolean>): boolean;
+}
+
+declare const fs: FileSystemSuite;
+
+// ============================================================================
+// 7. 模块化 require、防死锁状态机 runFlow、Spintax 话术与配置
+// ============================================================================
+
+declare function require(modulePath: string): any;
+declare function retry<T>(times: number, intervalMs: number, fn: (attempt: number) => T): T | false;
+declare function defineConfig<T extends Record<string, any>>(defaults: T, namespace?: string): T;
+declare function saveConfig(values: Record<string, any>, namespace?: string): void;
+
+interface FlowRule {
+  name?: string;
+  when: string | NodeSelector | (() => any);
+  action: (matched: any, step: number) => void | "DONE" | "STOP";
+}
+
+interface FlowOptions {
+  maxSteps?: number;
+  intervalMs?: number;
+  /** 超过该毫秒数未命中任何状态规则时自动触发 onStuck 自愈回调（默认 45000ms） */
+  stuckTimeoutMs?: number;
+  onStuck?: () => void | "STOP";
+}
+
+/** 运行防死锁状态机（支持卡死超时自动重启 App 自愈） */
+declare function runFlow(rules: FlowRule[], options?: FlowOptions): boolean;
+
 declare function randInt(min: number, max: number): number;
-/** 生成 [min, max) 随机浮点数 */
 declare function randFloat(min: number, max: number): number;
-/** 按概率返回 true（例如 `chance(0.15)` 表示 15% 触发概率） */
 declare function chance(probability: number): boolean;
-/** 随机拟人休眠 [minMs, maxMs] 毫秒（期间自动巡检弹窗守护器） */
 declare function sleepRandom(minMs: number, maxMs?: number): void;
 declare function waitRandom(minMs: number, maxMs?: number): void;
-/** 一行注册全局弹窗后台自动点击清理器 */
+declare function randomChoice<T>(items: T[]): T | undefined;
+declare function randomString(length?: number, charset?: string): string;
+/** 随机展开 Spintax 话术模板，如 `spintax("{Great|Nice} {video|post}! {🔥|❤️}")` */
+declare function spintax(template: string): string;
 declare function autoDismiss(buttonWords: string | string[]): void;
-/** 同时输出日志并更新画中画 PiP 悬浮窗顶部状态标题 */
 declare function status(message: string): void;
 declare function toast(message: string): void;
+/** 震动告警、更新悬浮窗并立即终止当前脚本 */
+declare function abort(reason?: string): never;
 
-/** TikTok 自动化专属高阶套件 */
 interface TikTokSuite {
-  /** 启动 TikTok（自动适配国际版 musically 与亚太版 Trill） */
   open(waitMs?: number): boolean;
-  /** 强退 TikTok */
   kill(): boolean;
-  /** 强退并重启 TikTok */
   restart(waitMs?: number): boolean;
-  /** 拟人拇指上拨刷下一条视频 */
   next(): boolean;
-  /** 拟人下滑回看上一条视频 */
   prev(): boolean;
-  /** 在视频安全区随机位置拟人双击点赞 */
   like(): boolean;
-  /** 随机拟人观看停留 [minSec, maxSec] 秒 */
   watch(minSec?: number, maxSec?: number): void;
-  /** 直达指定 @username 博主主页 */
   openProfile(username: string): boolean;
-  /** 一键开启海外系统与 TikTok 常见干扰弹窗后台守护 */
+  /** 自动打开当前视频评论区并发送 Spintax 随机评论话术 */
+  comment(spintaxOrText: string): boolean;
   autoGuard(extraWords?: string[]): void;
 }
 
 declare const tiktok: TikTokSuite;
 
 // ============================================================================
-// 二、底层核心引擎对象 (Low-Level Native Engine APIs)
+// 8. 底层核心原生引擎接口
 // ============================================================================
 
 interface UINodeObject {

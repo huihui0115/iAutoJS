@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "iautojs": {
+      "command": "f:\\ios自动化\\.venv\\Scripts\\python.exe",
+      "args": [
+        "f:\\ios自动化\\tools\\iauto_mcp_server.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}

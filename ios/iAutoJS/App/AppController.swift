@@ -27,6 +27,7 @@ final class AppController: ObservableObject {
 
     init() {
         self.localServer = LocalServer(controller: self, port: 8900)
+        self.jsRuntime.scriptStore = self.scriptStore
         self.pairingController.attach(appController: self)
 
         // 绑定 JSRuntime 与画中画悬浮窗状态联动

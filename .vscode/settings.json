@@ -1,0 +1,6 @@
+{
+  "javascript.suggest.autoImports": true,
+  "javascript.implicitProjectConfig.checkJs": true,
+  "files.encoding": "utf8",
+  "files.eol": "\n"
+}

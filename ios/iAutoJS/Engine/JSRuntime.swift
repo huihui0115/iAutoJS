@@ -757,6 +757,7 @@ final class JSRuntime: ObservableObject {
     @Published private(set) var activeScriptName: String = ""
 
     var driver: AutomationDriver
+    weak var scriptStore: ScriptStore?
     var onPiPStatusUpdate: ((String) -> Void)?
 
     private let queue = DispatchQueue(label: "com.iautojs.jsruntime", qos: .userInitiated)
@@ -967,5 +968,45 @@ final class JSRuntime: ObservableObject {
         context.setObject(JSStorageBridge(), forKeyedSubscript: "storage" as NSString)
         context.setObject(JSHttpBridge(), forKeyedSubscript: "http" as NSString)
         context.setObject(JSPiPBridge(runtime: self), forKeyedSubscript: "pip" as NSString)
+        context.setObject(JSSystemBridge(), forKeyedSubscript: "sys" as NSString)
+        context.setObject(JSFileSystemBridge(scriptStore: scriptStore), forKeyedSubscript: "__fsNative" as NSString)
+    }
+
+    /// 供 AI 工具 (CLI / MCP) 单步执行一行极简 JS 表达式并立即返回序列化结果（不干扰长时后台脚本或用于交互式试探）
+    func evaluateQuickExpression(_ expression: String) -> [String: Any] {
+        guard let context = JSContext() else {
+            return ["ok": false, "error": "无法创建临时 JSContext"]
+        }
+        var capturedError: String?
+        context.exceptionHandler = { _, ex in
+            if let ex = ex {
+                capturedError = ex.toString() ?? "JS 执行异常"
+            }
+        }
+        injectGlobals(into: context)
+        _ = context.evaluateScript(PreludeJS.source, withSourceURL: URL(string: "iautojs:///prelude.js"))
+
+        let t0 = Date()
+        let resultVal = context.evaluateScript(expression, withSourceURL: URL(string: "iautojs:///eval.js"))
+        let costMs = Int(Date().timeIntervalSince(t0) * 1000)
+
+        if let err = capturedError {
+            return ["ok": false, "costMs": costMs, "error": err]
+        }
+        var resultText = "undefined"
+        if let v = resultVal, !v.isUndefined {
+            if let jsonVal = context.objectForKeyedSubscript("JSON")?.invokeMethod("stringify", withArguments: [v]),
+               !jsonVal.isUndefined,
+               let s = jsonVal.toString() {
+                resultText = s
+            } else {
+                resultText = v.toString() ?? "null"
+            }
+        }
+        return [
+            "ok": true,
+            "costMs": costMs,
+            "result": resultText
+        ]
     }
 }

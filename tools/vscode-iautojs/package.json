@@ -1,0 +1,100 @@
+{
+  "name": "iautojs-studio",
+  "displayName": "iAutoJS Studio (iOS Automation)",
+  "description": "One-click run, stop, live console, UI node snapshot & TikTok snippets for self-hosted iAutoJS iOS framework.",
+  "version": "0.3.0",
+  "publisher": "iautojs",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Other",
+    "Snippets"
+  ],
+  "activationEvents": [
+    "onLanguage:javascript",
+    "workspaceContains:iauto.cmd",
+    "workspaceContains:types/iauto.d.ts"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "iautojs.runCurrentFile",
+        "title": "iAutoJS: Run Current Script on iPhone",
+        "icon": "$(play)"
+      },
+      {
+        "command": "iautojs.stopScript",
+        "title": "iAutoJS: Stop Running Script",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "iautojs.inspectUI",
+        "title": "iAutoJS: Capture Screen & Native Nodes",
+        "icon": "$(device-camera)"
+      },
+      {
+        "command": "iautojs.deployScript",
+        "title": "iAutoJS: Deploy Script to Phone Offline Library",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "iautojs.deviceMenu",
+        "title": "iAutoJS: Device Connection & USB Activator Menu"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "resourceLangId == javascript",
+          "command": "iautojs.runCurrentFile",
+          "group": "navigation@1"
+        },
+        {
+          "when": "resourceLangId == javascript",
+          "command": "iautojs.stopScript",
+          "group": "navigation@2"
+        },
+        {
+          "when": "resourceLangId == javascript",
+          "command": "iautojs.deployScript",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "iautojs.runCurrentFile",
+        "key": "alt+r",
+        "when": "editorTextFocus && editorLangId == javascript"
+      },
+      {
+        "command": "iautojs.stopScript",
+        "key": "alt+s",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "iautojs.inspectUI",
+        "key": "alt+i",
+        "when": "editorTextFocus"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "javascript",
+        "path": "./snippets/iautojs.code-snippets"
+      }
+    ],
+    "configuration": {
+      "title": "iAutoJS Studio",
+      "properties": {
+        "iautojs.frameworkRoot": {
+          "type": "string",
+          "default": "f:\\ios自动化",
+          "description": "Root path of the iAutoJS framework containing .venv and tools/iauto_cli.py"
+        }
+      }
+    }
+  }
+}

@@ -280,6 +280,53 @@ final class LocalServer: ObservableObject {
         case ("POST", "/api/js/stop"):
             controller.stopAllExecution()
             sendJSON(connection: connection, object: ["ok": true])
+        case ("POST", "/api/eval"):
+            let expr = (jsonBody?["code"] as? String) ?? String(data: bodyData, encoding: .utf8) ?? ""
+            let res = controller.jsRuntime.evaluateQuickExpression(expr)
+            sendJSON(connection: connection, object: res)
+
+        // 数据文件同步与相册导入 (供 VS Code 插件 / CLI / AI 工具读写账号队列与结果报表)
+        case ("GET", "/api/fs/list"):
+            let sub = query["dir"] ?? ""
+            let fsBridge = JSFileSystemBridge(scriptStore: controller.scriptStore)
+            guard let url = JSFileSystemBridge.resolveSafeDataURL(sub) else {
+                sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "非法路径"])
+                return
+            }
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: url.path))?.sorted() ?? []
+            let _ = fsBridge
+            sendJSON(connection: connection, object: ["ok": true, "dir": sub, "files": files])
+        case ("GET", "/api/fs/read"):
+            let rel = query["path"] ?? ""
+            let fsBridge = JSFileSystemBridge(scriptStore: controller.scriptStore)
+            if let content = fsBridge.read(rel) {
+                sendJSON(connection: connection, object: ["ok": true, "path": rel, "content": content])
+            } else {
+                sendJSON(connection: connection, status: "404 Not Found", object: ["ok": false, "error": "文件不存在: \(rel)"])
+            }
+        case ("POST", "/api/fs/write"):
+            let rel = (jsonBody?["path"] as? String) ?? query["path"] ?? ""
+            let content = (jsonBody?["content"] as? String) ?? String(data: bodyData, encoding: .utf8) ?? ""
+            guard let url = JSFileSystemBridge.resolveSafeDataURL(rel), url != JSFileSystemBridge.dataRootURL else {
+                sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "非法文件路径"])
+                return
+            }
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try content.write(to: url, atomically: true, encoding: .utf8)
+                sendJSON(connection: connection, object: ["ok": true, "path": rel, "bytes": content.utf8.count])
+            } catch {
+                sendJSON(connection: connection, status: "500 Internal Server Error", object: ["ok": false, "error": error.localizedDescription])
+            }
+        case ("POST", "/api/fs/delete"):
+            let rel = (jsonBody?["path"] as? String) ?? query["path"] ?? ""
+            let fsBridge = JSFileSystemBridge(scriptStore: controller.scriptStore)
+            sendJSON(connection: connection, object: ["ok": fsBridge.remove(rel), "path": rel])
+        case ("POST", "/api/album/save"):
+            let src = (jsonBody?["source"] as? String) ?? ""
+            let sysBridge = JSSystemBridge()
+            let ok = sysBridge.saveToAlbum(src)
+            sendJSON(connection: connection, object: ["ok": ok])
 
         // 后台保活、画中画与免电脑自配对控制
         case ("POST", "/api/keepalive/toggle"):

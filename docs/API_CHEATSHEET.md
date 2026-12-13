@@ -1,109 +1,111 @@
-# iAutoJS v0.2.1 极简英文 API 速查表（TikTok 自动化专版）
+# iAutoJS v0.3.0 全量极简英文 API 与 AI / VS Code 协同手册
 
-> **设计原则**：**0 内存手动释放**（无需任何 `release()`）、**全机型自适应坐标**（iPhone 6s Plus `414x736` / iPhone 7 `375x667` / 16 Pro Max `440x956` 一套脚本通用）、**默认自带拟人随机抖动与按压时长**（抵抗 TikTok 行为风控）。
+> **设计原则**：**0 内存手动释放**（底层 `@autoreleasepool` 即时回收，适配 iPhone 6sP / 7 `2GB` 内存）、**全机型自适应分辨率**、**内置拟人防风控**、**无缝接入 VS Code + Codex / DeepSeek / Claude Code**。
 
 ---
 
-## 1. TikTok 专属高阶套件 (`tiktok.*`)
+## 一、 VS Code + AI（Codex / DeepSeek / Claude）自动写代码指南
 
+1. **在 VS Code 中打开 `f:\ios自动化` 文件夹**：
+   - 已安装的 **iAutoJS Studio** 插件会在编辑器右上角与底部状态栏显示 **`▶ Run iPhone` (`Alt+R`)**、**`■ Stop` (`Alt+S`)**、**`📸 Snap UI` (`Alt+I`)** 和 **`📲 Deploy`**。
+   - 在 `scripts/` 目录下新建任何 `.js` 文件，自动享有 `types/iauto.d.ts` 全套英文函数补全与中文参数说明；敲 `ttwarm`、`ttip`、`ttflow`、`tt2fa` 可一键展开代码模板。
+2. **让任何 AI 工具（Codex / Cline+DeepSeek / Claude Code）自动看真机写代码**：
+   - 工作区已内置 `AGENTS.md`（Codex 规范）、`.clinerules`（Cline/DeepSeek 规范）、`CLAUDE.md`、`.mcp.json` 与 `.vscode/mcp.json`。
+   - **MCP 配置路径**（若在全局 AI 客户端手动添加 stdio MCP）：
+     - Command: `f:\ios自动化\.venv\Scripts\python.exe`
+     - Args: `f:\ios自动化\tools\iauto_mcp_server.py`
+   - **通用命令行模式**（任何有终端权限的 AI 均可直接调用）：
+     - `.\iauto.cmd inspect --ocr`：抓取当前真机截图与高密度原生节点列表
+     - `.\iauto.cmd eval "click('Profile')"`：单步试探执行极简动作
+     - `.\iauto.cmd run scripts\my_task.js --clear-logs --wait 15`：推送试跑并收集日志
+     - `.\iauto.cmd deploy scripts\my_task.js`：验证通过后保存到手机脱机脚本库
+     - `.\iauto.cmd data push accounts.txt` / `.\iauto.cmd data pull report.csv`：同步账号表与采集报表
+
+---
+
+## 二、 全量极简英文 API 速查表
+
+### 1. TikTok 专属高阶套件 (`tiktok.*`)
 ```javascript
-setOcrLang(["en-US"]);       // 英文区必加：在 6sP / 7 老芯片上 OCR 速度翻倍、更省内存
-tiktok.autoGuard();          // 一行开启全局弹窗后台守护 (自动点掉 Allow / Not Now / Skip / Got it)
+setOcrLang(["en-US"]);                 // 6sP/7 必加：纯英文高速 OCR
+ensureCountry("US");                   // 保号核心：断言代理出口为美国 IP，否则震动并终止脚本！
+tiktok.autoGuard();                    // 一行自动点掉 Allow / Not Now / Skip / Got it 等弹窗
 
-tiktok.open();               // 启动 TikTok (自动识别国际版 musically 与亚太版 Trill)
-tiktok.restart();            // 强退并重启 TikTok (切小火箭节点或白屏卡死后常用)
-tiktok.kill();               // 强退 TikTok
-
-tiktok.watch(6, 15);         // 拟人随机观看 6 ~ 15 秒
-tiktok.like();               // 在视频安全区随机位置拟人双击点赞
-tiktok.next();               // 拟人右手拇指微弧度上拨刷下一条视频
-tiktok.prev();               // 拟人下滑回看上一条视频
-tiktok.openProfile("khaby.lame"); // 直达指定博主主页
+tiktok.open();                         // 启动 TikTok (自动兼容国际版 musically 与亚太版 Trill)
+tiktok.restart();                      // 强退并重开 TikTok
+tiktok.watch(6, 15);                   // 拟人随机观看 6 ~ 15 秒
+tiktok.like();                         // 视频安全区随机坐标拟人双击点赞
+tiktok.comment("{Nice|Great} {video|clip}! {🔥|❤️}"); // 自动打开评论区并发送 Spintax 随机话术
+tiktok.next();                         // 拟人拇指微弧度上划下一条
+tiktok.openProfile("khaby.lame");      // 直达指定博主主页
 ```
 
----
-
-## 2. 一行点击与查找（多态 `click`）
-
-| 极简写法 | 作用说明 |
-| :--- | :--- |
-| `click("Follow")` | 等待包含 `"Follow"` 的原生节点（默认等 3 秒）并在安全区内随机偏移点击 |
-| `click("Follow", 6000)` | 自定义最长等待 6 秒 |
-| `clickExact("Log in")` | 精确文本匹配并点击（防止误点包含该词的长句） |
-| `clickId("like_btn")` | 按控件无障碍 `id` 点击（跨多国语言最稳定！） |
-| `click(200, 450)` | 坐标点击（自动附加 `±2.5pt` 随机偏移与 `36~76ms` 随机按压时长） |
-| `clickIf("Not now")` | **0 等待瞬时点击**：当前屏幕有就点并返回 `true`，没有立刻返回 `false` |
-| `clickAny(["Skip", "Later"])` | 扫一遍当前屏幕，命中列表里任意一个词立刻点掉 |
-| **`smartClick("Claim")`** | **双擎万能点**：先用 `80ms` 原生节点找，没节点自动无缝降级用 **Vision OCR** 识字点击！ |
-| `longClick("text", 800)` | 长按节点或坐标 `longClick(200, 400, 800)`（如长按视频点 `Not interested`） |
-| `doubleTap()` | 双击点赞（也可传 `doubleTap(x, y)`） |
-
----
-
-## 3. 等待、判断与读取
-
-| 极简写法 | 作用说明 |
-| :--- | :--- |
-| `wait("For You", 8000)` | 等待出现并返回节点对象（超时返回 `null`） |
-| `waitAny(["For You", "Log in"], 10000)` | 等待多个特征词任意一个出现，返回命中的词（秒判账号登录状态） |
-| `waitGone("Loading...", 8000)` | 等待加载框消失 |
-| `exists("Following")` | 当前屏幕是否存在该节点（返回 `true / false`） |
-| `readText(node().id("followers"))` | 一行读取目标节点的文字内容 |
-
----
-
-## 4. 全机型自适应滑动 & 输入框打字
-
-| 极简写法 | 作用说明 |
-| :--- | :--- |
-| `nextVideo()` / `prevVideo()` | TikTok 信息流拟人上下刷视频 |
-| `swipeUp()` / `swipeDown()` | 通用拟人上下翻页（可传比例 `swipeUp(0.6)`） |
-| `swipeLeft()` / `swipeRight()` | 通用拟人左右滑动（如在视频页左滑进博主主页） |
-| `back()` | iOS 屏幕左边缘向右滑返回上一页 |
-| `scrollClick("Log out", 6)` | 当前屏没看到就自动上滑翻页，最多翻 6 屏，找到立刻点 |
-| `input("Nice video! 🔥")` | 直接向当前已弹起键盘的焦点框输入文字（支持英文/中文/Emoji） |
-| `input("Add comment...", "Nice!")` | 先自动点开 `"Add comment..."` 输入框，拟人停顿后再输入文字 |
-
----
-
-## 5. 应用控制（内置海外常用 App 简称）
-
+### 2. 多态点击、索引点击与相对方位定位
 ```javascript
-openApp("tiktok");        // TikTok (国际版/亚太版自适应)
-openApp("shadowrocket");  // 小火箭 Shadowrocket
-openApp("capcut");        // CapCut 剪映海外版
-openApp("instagram");     // Instagram / youtube / telegram / whatsapp / gmail / x / safari / settings
-restartApp("tiktok");     // 强退并重开
-killApp("tiktok");        // 强退
-home();                   // 回桌面
+click("Follow");                       // 模糊/包含匹配并拟人点击（默认等 3s）
+clickExact("Log in");                  // 精确文本点击
+clickId("search_btn");                 // 按无障碍 ID 点击（跨多国语言最稳）
+clickAt("Follow", 2);                  // 页面有多个同名按钮时，点第 3 个（传 -1 点最后一个）
+clickIf("Not now");                    // 0 等待瞬时点击（有就点，没有立刻跳过）
+clickAny(["Skip", "Later", "Close"]);  // 命中任意一个立即点掉
+smartClick("Claim");                   // 原生节点 (~80ms) + Vision OCR 无缝双擎兜底点击
+longClick("video", 800);               // 长按节点或坐标
+doubleTap();                           // 双击点赞
+
+// 相对方位定位（专治无文字图标与列表同行按钮）
+clickRightOf("@username", "Follow");   // 点某用户名右侧的 Follow 按钮
+clickBelow("Bio");                     // 点某元素下方的控件
+const fans = readBelow("Followers");   // 读取 "Followers" 正下方的粉丝数字！
 ```
 
----
-
-## 6. 免释放 OCR 与找色
-
+### 3. 滑动、剪贴板秒粘贴、清空输入与系统相册导入
 ```javascript
-const items = ocrAll();                        // 全屏 Vision OCR，返回 [{text, confidence, bounds}]
-ocrClick("Sign up", 3000);                     // 纯视觉找字点击
+nextVideo(); prevVideo();              // TikTok 拟人上下刷视频
+swipeUp(); swipeDown(); swipeLeft(); swipeRight();
+back();                                // iOS 屏幕左边缘右滑返回上一页
+scrollClick("Log out", 6);             // 自动上滑最多 6 屏查找并点击
 
-const hex = getColor(200, 400);                // 取坐标颜色 "#RRGGBB"
-clickColor("#FE2C55", [300, 300, 114, 350]);   // 在右侧区域找红心颜色并点击
-const pt = findColors("#FE2C55", "5|0|#FFFFFF,0|5|#FE2C55", [0, 0, 414, 736], 0.92);
+input("Search", "fitness");            // 点开输入框并键盘打字
+paste("Add comment", "Long text #fyp");// 剪贴板极速粘贴（失败自动降级键盘输入）
+clearInput("Search");                  // 一键清空输入框原有内容
+setClipboard("hello"); getClipboard();
+
+// 将网络视频/图片或 data/ 素材存入 iPhone 系统相册（供 TikTok 发作品选素材）
+saveToAlbum("https://example.com/video1.mp4");
 ```
 
----
-
-## 7. 拟人防风控与状态悬浮窗
-
+### 4. 2FA 谷歌验证码、账号队列与 CSV 采集报表 (`fs.*`)
 ```javascript
-sleepRandom(4000, 9500);   // 随机停留 4 ~ 9.5 秒
-if (chance(0.15)) { ... }  // 15% 随机概率触发动作
-status("Warmup 8/30");     // 同时输出日志 + 刷新画中画悬浮窗顶部状态文字
+// 1. 原子弹出首行账号（自动从 accounts.txt 删除已取出的行，防重复登录）
+const line = fs.popLine("accounts.txt"); // 格式示例: user:pass:JBSWY3DPEHPK3PXP
+const [user, pass, secret2FA] = line.split(":");
+
+// 2. 计算 6 位 2FA 动态码（若剩余有效时间 <=4 秒会自动等跳新码，绝不卡点过期！）
+const code6 = totpFresh(secret2FA);
+
+// 3. 已互动博主去重库 & CSV 报表导出
+if (fs.addUnique("visited_users.txt", "@creator1")) {
+  // 返回 true 代表首次遇到，执行关注或采集
+  fs.appendCSV("leads.csv", ["@creator1", fans, checkIP().country]);
+}
 ```
 
----
+### 5. 多文件模块化 `require` 与防死锁状态机 `runFlow`
+```javascript
+const { preflight } = require("./helpers/tiktok_guard");
+const cfg = defineConfig({ maxVideos: 30, likeRate: 0.15 });
 
-## 8. iPhone 6s Plus / iPhone 7 (`iOS 15.8.x`) 挂机贴士
-
-1. **无需开启开发者模式**：iOS 15 系统没有开发者模式开关限制，签名装好 App 后，插电脑双击 `dist\iAutoJS-Activator.exe` 按回车自动挂载 iOS 15 DDI 并激活，拔线即可脱机运行。
-2. **2GB 内存长时间稳定挂机**：`v0.2.1` 已在底层所有抓树、截屏、OCR 与找色路径包裹 `@autoreleasepool` 毫秒级即时回收图像内存；建议在跑英文区 TikTok 时在脚本首行加上 `setOcrLang(["en-US"])`。
+runFlow([
+  { name: "Popup", when: "Not Now", action: () => clickIf("Not Now") },
+  { name: "Feed",  when: () => true, action: (_, step) => {
+      tiktok.watch(5, 12);
+      if (step >= cfg.maxVideos) return "DONE";
+      tiktok.next();
+    }
+  }
+], {
+  maxSteps: 100,
+  stuckTimeoutMs: 45000,               // 超过 45 秒卡死无响应自动自愈
+  onStuck: () => tiktok.restart()
+});
+```

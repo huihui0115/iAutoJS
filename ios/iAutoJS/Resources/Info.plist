@@ -45,6 +45,10 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>iAutoJS 需要本地网络权限以提供 Web 可视化调试台、热更新脚本与本机免电脑无线自配对自激活。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>iAutoJS 需要相册权限以便导入自动化任务所需的图片与视频素材。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>iAutoJS 需要向系统相册保存待发布的图片与视频素材。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_http._tcp</string>

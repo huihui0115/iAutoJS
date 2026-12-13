@@ -1,0 +1,60 @@
+{
+  "TikTok Warmup Loop": {
+    "prefix": "ttwarm",
+    "description": "TikTok human-like video warmup loop",
+    "body": [
+      "setOcrLang([\"en-US\"]);",
+      "tiktok.autoGuard();",
+      "",
+      "if (tiktok.open()) {",
+      "  for (let i = 1; i <= ${1:25} && !isStopped(); i++) {",
+      "    status(`Warmup \\${i}/${1:25}`);",
+      "    if (chance(0.15)) {",
+      "      tiktok.watch(1.5, 3);",
+      "    } else {",
+      "      tiktok.watch(6, 15);",
+      "      if (chance(${2:0.14})) tiktok.like();",
+      "    }",
+      "    tiktok.next();",
+      "  }",
+      "}"
+    ]
+  },
+  "Proxy Exit Country Guard": {
+    "prefix": "ttip",
+    "description": "Verify proxy exit IP country before launching TikTok",
+    "body": [
+      "const ipInfo = ensureCountry(\"${1:US}\");",
+      "log(\"Exit IP OK:\", ipInfo.ip, ipInfo.country, ipInfo.city);"
+    ]
+  },
+  "Anti-Stuck State Machine Flow": {
+    "prefix": "ttflow",
+    "description": "Declarative anti-stuck runFlow state machine",
+    "body": [
+      "runFlow([",
+      "  {",
+      "    name: \"${1:MainStep}\",",
+      "    when: () => exists(\"${2:For You}\"),",
+      "    action: () => {",
+      "      $0",
+      "    }",
+      "  }",
+      "], {",
+      "  maxSteps: 200,",
+      "  stuckTimeoutMs: 45000,",
+      "  onStuck: () => tiktok.restart()",
+      "});"
+    ]
+  },
+  "2FA TOTP Login Helper": {
+    "prefix": "tt2fa",
+    "description": "Pop account from queue and generate fresh 6-digit 2FA code",
+    "body": [
+      "const raw = fs.popLine(\"${1:accounts.txt}\");",
+      "if (!raw) abort(\"Account queue empty!\");",
+      "const [user, pass, secret] = raw.split(\":\");",
+      "const code = totpFresh(secret);"
+    ]
+  }
+}

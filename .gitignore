@@ -53,8 +53,11 @@ node_modules/
 *.exe
 *.log
 
-# 编辑器
+# 编辑器与本地真机快照缓存
+.iauto/
+*.vsix
 .vscode/*
 !.vscode/settings.json
 !.vscode/extensions.json
+!.vscode/mcp.json
 .idea/
