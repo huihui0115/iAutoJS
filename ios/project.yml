@@ -8,8 +8,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "0.1.5"
-    CURRENT_PROJECT_VERSION: "6"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "7"
     SWIFT_VERSION: "5.0"
     ENABLE_BITCODE: NO
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -39,6 +39,9 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_OBJC_BRIDGING_HEADER: iAutoJS/Engine/iAutoJS-Bridging-Header.h
         CLANG_ENABLE_MODULES: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lc++"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"
@@ -49,13 +52,19 @@ targets:
           - "/Developer/Library/Frameworks"
           - "/Developer/Library/PrivateFrameworks"
     dependencies:
+      - framework: Frameworks/IAutoDeviceFFI.xcframework
+        embed: false
       - sdk: Foundation.framework
       - sdk: UIKit.framework
       - sdk: SwiftUI.framework
       - sdk: JavaScriptCore.framework
       - sdk: Network.framework
       - sdk: Vision.framework
+      - sdk: AVFoundation.framework
       - sdk: AVKit.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: UserNotifications.framework
 
 schemes:
   iAutoJS:

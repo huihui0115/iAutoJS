@@ -1,47 +1,30 @@
 /// <reference path="../types/iauto.d.ts" />
 
-/**
- * iAutoJS 示例脚本
- * 1. Stage 1 未激活时：可直接运行本脚本前段，验证 JavaScriptCore 虚拟机与节点过滤逻辑
- * 2. Stage 1/2 激活后：自动切入真实原生节点树与跨 App 状态机流程
- */
+// iAutoJS v0.2.0 跨 App 原生节点树 + 弹窗守护 + Vision OCR 混合实战示例
+pip.setStatus("初始化跨 App 任务");
+log("设备:", device.model, "iOS:", device.systemVersion, "分辨率(pt):", device.width + "x" + device.height);
 
-log("========== iAutoJS 示例脚本启动 ==========");
-log("设备型号:", device.model, "iOS:", device.systemVersion);
-log("逻辑分辨率(pt):", device.width, "x", device.height, "倍率:", device.scale);
-log("当前进程 PID:", device.pid, "驱动激活状态:", device.driverActive);
+// 1. 注册全局系统弹窗自动守护（在 sleep / findOne 等待期间自动巡检触发）
+watcher.register("权限弹窗自动允许", node().type("Button").textContains("允许"), (btn) => {
+  log("[Watcher] 自动放行系统弹窗:", btn.text);
+  btn.click(2);
+});
 
-// 1. 基础链式原生节点选择器演示（未激活时会返回空数组并给出提示）
-const target = node()
-  .type("Button")
-  .textContains("允许")
-  .visible(true)
-  .maxDepth(20)
-  .findOne(300);
+// 2. 跨进程启动系统『设置』
+if (app.launch("com.apple.Preferences")) {
+  sleep(1200);
+  pip.setStatus("定位『通用』菜单");
 
-if (target) {
-  log("找到目标按钮:", target.text, JSON.stringify(target.bounds));
-  target.click(2);
-} else {
-  log("未命中「允许」按钮（Stage 1 未激活时属正常现象）");
-}
-
-// 2. 推荐写法：状态机循环（不要写死 sleep 流水账！）
-let round = 0;
-while (!isStopped() && round < 3) {
-  round += 1;
-  log(`第 ${round} 轮状态巡检...`);
-
-  // 演示：优先处理弹窗，再处理业务页面
-  const closeBtn = node().textMatches("^(跳过|以后再说|知道了)$").findOne(100);
-  if (closeBtn) {
-    log("自动关闭弹窗:", closeBtn.text);
-    closeBtn.click();
-    sleep(300);
-    continue;
+  const general = node().textContains("通用").findOne(3000) || node().textContains("General").findOne(1000);
+  if (general) {
+    log("找到原生节点:", general.type, general.text, "父节点:", general.parent()?.type);
+    general.click(2);
+    sleep(1000);
+  } else {
+    // 3. 混合视觉兜底：若遇到自绘视图无节点，直接调用 Apple Vision 硬件加速 OCR 点击文字
+    log("原生节点未在首屏命中，尝试 Vision OCR 视觉定位...");
+    ocr.clickText("通用", 2000);
   }
-
-  sleep(250);
 }
 
-log("========== 示例脚本执行结束 ==========");
+pip.setStatus("演示完成");

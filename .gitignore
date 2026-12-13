@@ -43,6 +43,7 @@ tools/stage0_probe/output/
 ios/*.xcodeproj/
 ios/*.xcworkspace/
 ios/DerivedData/
+ios/Frameworks/
 xcuserdata/
 .DS_Store
 

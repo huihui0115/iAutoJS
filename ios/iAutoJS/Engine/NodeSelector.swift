@@ -1,6 +1,6 @@
 //
 //  NodeSelector.swift
-//  iAutoJS 原生节点模型、链式选择器与统一坐标映射器
+//  iAutoJS 原生节点模型（含父子层级）、链式选择器与统一坐标映射器
 //
 
 import CoreGraphics
@@ -25,6 +25,10 @@ struct NodeRect: Codable {
         (y + height) <= (container.y + container.height)
     }
 
+    func containsPoint(px: Double, py: Double) -> Bool {
+        px >= x && px <= (x + width) && py >= y && py <= (y + height)
+    }
+
     func intersects(width screenW: Double, height screenH: Double) -> Bool {
         guard !isEmpty else { return false }
         return (x + width) > 0 && x < screenW && (y + height) > 0 && y < screenH
@@ -45,6 +49,8 @@ struct NodeRect: Codable {
 /// 统一原生无障碍节点模型（对应 iauto.d.ts 中的 UINodeObject）
 struct UINode: Identifiable, Codable {
     let uid: String
+    let parentUid: String
+    let childUids: [String]
     let type: String
     let identifier: String
     let label: String
@@ -64,6 +70,30 @@ struct UINode: Identifiable, Codable {
         if !label.isEmpty { return label }
         if !title.isEmpty { return title }
         return value
+    }
+
+    func toDictionary() -> [String: Any] {
+        [
+            "uid": uid,
+            "parentUid": parentUid,
+            "childUids": childUids,
+            "type": type,
+            "identifier": identifier,
+            "label": label,
+            "title": title,
+            "text": text,
+            "value": value,
+            "x": bounds.x,
+            "y": bounds.y,
+            "width": bounds.width,
+            "height": bounds.height,
+            "bounds": bounds.toDictionary(),
+            "depth": depth,
+            "visible": visible,
+            "enabled": enabled,
+            "selected": selected,
+            "process": process
+        ]
     }
 }
 
@@ -172,7 +202,7 @@ final class NodeQuery {
     }
 }
 
-/// 跨版本自动化驱动抽象接口（Stage 2 接入 SelfRunnerDriver / PureProtoDriver）
+/// 跨版本自动化驱动抽象接口
 protocol AutomationDriver: AnyObject {
     var name: String { get }
     var isActive: Bool { get }
@@ -186,17 +216,18 @@ protocol AutomationDriver: AnyObject {
     func pressKey(_ key: String) -> Bool
     func launchApp(bundleId: String) -> Bool
     func terminateApp(bundleId: String) -> Bool
+    func openURL(_ urlString: String) -> Bool
     func currentBundleId() -> String
 }
 
-/// Stage 1 默认未激活占位驱动（绝不伪造成功；激活后由真实驱动替换）
+/// 默认未激活占位驱动（绝不伪造成功；激活后由真实驱动替换）
 final class InactiveProbeDriver: AutomationDriver {
     let name = "InactiveProbeDriver (未激活)"
     let isActive = false
     let supportsNodeTree = false
 
     func snapshotNodes(maxDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool) -> [UINode] {
-        return []
+        []
     }
 
     func tap(x: Double, y: Double, durationMs: Int) -> Bool {
@@ -234,12 +265,17 @@ final class InactiveProbeDriver: AutomationDriver {
         return false
     }
 
+    func openURL(_ urlString: String) -> Bool {
+        let res = SelfRunnerBridge.openURL(urlString)
+        return (res["ok"] as? Bool) ?? false
+    }
+
     func currentBundleId() -> String {
         Bundle.main.bundleIdentifier ?? "com.iautojs.runner"
     }
 }
 
-/// 真实 Self-Runner 驱动（进程内直调 XCAXClient_iOS 原生节点树 + XCPointerEventPath 触控合成）
+/// 真实 Self-Runner 驱动（进程内直调 XCAXClient_iOS 原生节点树 + XCPointerEventPath 触控/文本合成）
 final class SelfRunnerDriver: AutomationDriver {
     let name = "SelfRunnerDriver (XCTest 进程内直调)"
     private(set) var isActive: Bool = true
@@ -248,7 +284,7 @@ final class SelfRunnerDriver: AutomationDriver {
     func snapshotNodes(maxDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool) -> [UINode] {
         let res = SelfRunnerBridge.dumpForegroundNodes(
             maxDepth: maxDepth,
-            maxNodes: 600,
+            maxNodes: 800,
             includeSpringBoard: includeSpringBoard
         )
         guard let rawList = res["nodes"] as? [[String: Any]] else {
@@ -258,15 +294,18 @@ final class SelfRunnerDriver: AutomationDriver {
         out.reserveCapacity(rawList.count)
         for item in rawList {
             let visible = (item["visible"] as? Bool) ?? true
-            if visibleOnly && !visible { continue }
+            // 注意：即便 visibleOnly 为 true，仍保留完整树索引关系由上层过滤，防止父节点因 CGRectZero 被提前丢弃断链
             let rect = NodeRect(
                 x: (item["x"] as? Double) ?? 0,
                 y: (item["y"] as? Double) ?? 0,
                 width: (item["width"] as? Double) ?? 0,
                 height: (item["height"] as? Double) ?? 0
             )
+            let childUids = (item["childUids"] as? [String]) ?? []
             out.append(UINode(
                 uid: (item["uid"] as? String) ?? "",
+                parentUid: (item["parentUid"] as? String) ?? "",
+                childUids: childUids,
                 type: (item["type"] as? String) ?? "Other",
                 identifier: (item["identifier"] as? String) ?? "",
                 label: (item["label"] as? String) ?? "",
@@ -304,13 +343,23 @@ final class SelfRunnerDriver: AutomationDriver {
     }
 
     func performSemanticClick(nodeUid: String) -> Bool {
-        LogStore.shared.warn("performSemanticClick(\(nodeUid)) 将在 Stage 2 接入 AXPress，请先使用 click()")
-        return false
+        let res = SelfRunnerBridge.performSemanticClick(nodeUID: nodeUid)
+        let ok = (res["ok"] as? Bool) ?? false
+        if !ok {
+            let err = (res["error"] as? String) ?? (res["message"] as? String) ?? "AXPress 未命中"
+            LogStore.shared.warn("performClick(\(nodeUid)) 返回 false: \(err)")
+        }
+        return ok
     }
 
     func inputText(_ text: String) -> Bool {
-        LogStore.shared.warn("inputText 将在 Stage 2 接入键盘合成")
-        return false
+        let res = SelfRunnerBridge.synthesizeInputText(text)
+        let ok = (res["ok"] as? Bool) ?? false
+        if !ok {
+            let err = (res["error"] as? String) ?? (res["message"] as? String) ?? "输入失败"
+            LogStore.shared.error("inputText 失败: \(err)")
+        }
+        return ok
     }
 
     func pressKey(_ key: String) -> Bool {
@@ -320,15 +369,30 @@ final class SelfRunnerDriver: AutomationDriver {
 
     func launchApp(bundleId: String) -> Bool {
         let res = SelfRunnerBridge.launchApplication(bundleID: bundleId)
-        return (res["ok"] as? Bool) ?? false
+        let ok = (res["ok"] as? Bool) ?? false
+        if !ok {
+            let err = (res["error"] as? String) ?? (res["message"] as? String) ?? "启动失败"
+            LogStore.shared.error("launchApp(\(bundleId)) 失败: \(err)")
+        }
+        return ok
     }
 
     func terminateApp(bundleId: String) -> Bool {
-        LogStore.shared.warn("terminateApp(\(bundleId)) 将在 Stage 2 接入 XCUIApplication")
-        return false
+        let res = SelfRunnerBridge.terminateApplication(bundleID: bundleId)
+        let ok = (res["ok"] as? Bool) ?? false
+        if !ok {
+            let err = (res["error"] as? String) ?? (res["message"] as? String) ?? "终止失败"
+            LogStore.shared.warn("terminateApp(\(bundleId)) 返回 false: \(err)")
+        }
+        return ok
+    }
+
+    func openURL(_ urlString: String) -> Bool {
+        let res = SelfRunnerBridge.openURL(urlString)
+        return (res["ok"] as? Bool) ?? false
     }
 
     func currentBundleId() -> String {
-        Bundle.main.bundleIdentifier ?? "com.iautojs.runner"
+        SelfRunnerBridge.foregroundApplicationSummary()
     }
 }

@@ -1,0 +1,4 @@
+module IAutoDeviceFFI {
+    header "iauto_idevice.h"
+    export *
+}

@@ -1,6 +1,6 @@
 //
 //  LocalServer.swift
-//  iAutoJS 零第三方依赖本地 HTTP 调试服务 (Network.framework, 默认端口 8900)
+//  iAutoJS v0.2.0 零第三方依赖本地 HTTP 服务与内置全功能 Web Studio (实时投屏 / 原生节点拾取器 / 取色 / OCR / 多脚本 IDE)
 //
 
 import Combine
@@ -12,7 +12,7 @@ final class LocalServer: ObservableObject {
     @Published private(set) var port: UInt16 = 8900
 
     private var listener: NWListener?
-    private let queue = DispatchQueue(label: "com.iautojs.httpserver", qos: .utility)
+    private let queue = DispatchQueue(label: "com.iautojs.httpserver", qos: .userInitiated)
     private unowned let controller: AppController
 
     init(controller: AppController, port: UInt16 = 8900) {
@@ -37,7 +37,7 @@ final class LocalServer: ObservableObject {
                 case .ready:
                     DispatchQueue.main.async { self.isListening = true }
                     let ip = SelfRunnerBridge.localWiFiIPAddress()
-                    LogStore.shared.info("本地 Web 调试台已启动: http://\(ip):\(self.port)")
+                    LogStore.shared.info("iAutoJS Web Studio 已启动: http://\(ip):\(self.port)")
                 case .failed(let err):
                     DispatchQueue.main.async { self.isListening = false }
                     LogStore.shared.error("HTTP 服务启动失败: \(err.localizedDescription)")
@@ -84,8 +84,7 @@ final class LocalServer: ObservableObject {
                 nextBuffer.append(data)
             }
 
-            // 限制单次请求最大 2MB，防止异常内存占用
-            if nextBuffer.count > 2 * 1024 * 1024 {
+            if nextBuffer.count > 4 * 1024 * 1024 {
                 self.sendResponse(connection: connection, status: "413 Payload Too Large", contentType: "text/plain; charset=utf-8", body: Data("请求体过大".utf8))
                 return
             }
@@ -124,34 +123,57 @@ final class LocalServer: ObservableObject {
         return 0
     }
 
+    private func parseQueryParams(_ rawPath: String) -> [String: String] {
+        guard let qIndex = rawPath.firstIndex(of: "?") else { return [:] }
+        let query = String(rawPath[rawPath.index(after: qIndex)...])
+        var map: [String: String] = [:]
+        for pair in query.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 {
+                let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
+                let v = String(kv[1]).removingPercentEncoding ?? String(kv[1])
+                map[k] = v
+            }
+        }
+        return map
+    }
+
     private func routeRequest(connection: NWConnection, headerText: String, bodyData: Data) {
         let firstLine = headerText.components(separatedBy: "\r\n").first ?? ""
         let parts = firstLine.split(separator: " ")
         let method = parts.count > 0 ? String(parts[0]).uppercased() : "GET"
         let rawPath = parts.count > 1 ? String(parts[1]) : "/"
         let path = rawPath.split(separator: "?").first.map(String.init) ?? "/"
+        let query = parseQueryParams(rawPath)
 
         if method == "OPTIONS" {
             sendResponse(connection: connection, status: "204 No Content", contentType: "text/plain", body: Data())
             return
         }
 
+        let jsonBody = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
+
         switch (method, path) {
         case ("GET", "/"):
-            sendResponse(connection: connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(Self.dashboardHTML.utf8))
+            sendResponse(connection: connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(Self.studioHTML.utf8))
         case ("GET", "/api/status"):
             sendJSON(connection: connection, object: controller.buildStatusDictionary())
         case ("GET", "/api/logs"):
-            let logs = LogStore.shared.snapshot(limit: 200).map {
+            let limit = Int(query["limit"] ?? "250") ?? 250
+            let logs = LogStore.shared.snapshot(limit: max(10, min(500, limit))).map {
                 ["id": $0.id, "timestamp": $0.timestamp, "level": $0.level, "message": $0.message]
             }
             sendJSON(connection: connection, object: ["ok": true, "logs": logs])
+        case ("POST", "/api/logs/clear"):
+            LogStore.shared.clear()
+            sendJSON(connection: connection, object: ["ok": true])
+
+        // 探针与激活握手路由（100% 向下兼容激活器）
         case ("POST", "/api/probe/ddi"):
             let res = controller.runDDIScan()
             sendJSON(connection: connection, object: ["ok": true, "items": res])
         case ("POST", "/api/probe/xctest"):
-            let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
-            let uuid = obj?["sessionUUID"] as? String
+            let uuid = jsonBody?["sessionUUID"] as? String
             let res = controller.runXCTestLoadProbe(sessionUUID: uuid)
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/probe/session"):
@@ -161,53 +183,135 @@ final class LocalServer: ObservableObject {
             let res = controller.runEnableAutomationMode()
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/probe/methods"):
-            let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
-            let clsName = (obj?["className"] as? String) ?? "XCAXClient_iOS"
+            let clsName = (jsonBody?["className"] as? String) ?? "XCAXClient_iOS"
             let res = SelfRunnerBridge.inspectMethods(className: clsName)
             sendJSON(connection: connection, object: res)
+
+        // 实时画面、节点树、OCR 与取色
         case ("GET", "/api/nodes"):
-            let res = controller.runDumpForegroundNodes(maxDepth: 24, maxNodes: 300, includeSpringBoard: true)
+            let maxDepth = Int(query["maxDepth"] ?? "28") ?? 28
+            let maxNodes = Int(query["maxNodes"] ?? "600") ?? 600
+            let includeSB = (query["sb"] ?? "1") != "0"
+            let res = SelfRunnerBridge.dumpForegroundNodes(maxDepth: maxDepth, maxNodes: maxNodes, includeSpringBoard: includeSB)
             sendJSON(connection: connection, object: res)
         case ("GET", "/api/screenshot"):
+            let q = Double(query["q"] ?? "0.62") ?? 0.62
             do {
-                let data = try SelfRunnerBridge.captureScreenshotJPEG(quality: 0.7)
+                let data = try SelfRunnerBridge.captureScreenshotJPEG(quality: q)
                 sendResponse(connection: connection, status: "200 OK", contentType: "image/jpeg", body: data)
             } catch {
-                sendJSON(connection: connection, status: "500 Internal Server Error", object: ["ok": false, "error": error.localizedDescription])
+                sendJSON(connection: connection, status: "503 Service Unavailable", object: ["ok": false, "error": error.localizedDescription])
             }
+        case ("POST", "/api/ocr"):
+            var region: NodeRect?
+            if let arr = jsonBody?["region"] as? [NSNumber], arr.count >= 4 {
+                region = NodeRect(x: arr[0].doubleValue, y: arr[1].doubleValue, width: arr[2].doubleValue, height: arr[3].doubleValue)
+            }
+            let t0 = Date()
+            let items = VisionEngine.recognizeText(regionPt: region).map { $0.toDictionary() }
+            let costMs = Int(Date().timeIntervalSince(t0) * 1000)
+            sendJSON(connection: connection, object: ["ok": true, "costMs": costMs, "count": items.count, "items": items])
+        case ("POST", "/api/color"):
+            let x = (jsonBody?["x"] as? NSNumber)?.doubleValue ?? 0
+            let y = (jsonBody?["y"] as? NSNumber)?.doubleValue ?? 0
+            let hex = VisionEngine.getColorAtPt(x: x, y: y)
+            sendJSON(connection: connection, object: ["ok": !hex.isEmpty, "x": x, "y": y, "hex": hex])
+
+        // 远程触控、输入与应用控制
         case ("POST", "/api/action/tap"):
-            let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
-            let x = (obj?["x"] as? Double) ?? 220.0
-            let y = (obj?["y"] as? Double) ?? 480.0
-            let ms = (obj?["durationMs"] as? Int) ?? 40
+            let x = (jsonBody?["x"] as? NSNumber)?.doubleValue ?? 200.0
+            let y = (jsonBody?["y"] as? NSNumber)?.doubleValue ?? 400.0
+            let ms = (jsonBody?["durationMs"] as? NSNumber)?.intValue ?? 40
             let res = controller.runSynthesizeTap(x: x, y: y, durationMs: ms)
             sendJSON(connection: connection, object: res)
+        case ("POST", "/api/action/swipe"):
+            let x1 = (jsonBody?["x1"] as? NSNumber)?.doubleValue ?? 200.0
+            let y1 = (jsonBody?["y1"] as? NSNumber)?.doubleValue ?? 600.0
+            let x2 = (jsonBody?["x2"] as? NSNumber)?.doubleValue ?? 200.0
+            let y2 = (jsonBody?["y2"] as? NSNumber)?.doubleValue ?? 250.0
+            let ms = (jsonBody?["durationMs"] as? NSNumber)?.intValue ?? 320
+            let res = controller.runSynthesizeSwipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: ms)
+            sendJSON(connection: connection, object: res)
+        case ("POST", "/api/action/text"):
+            let text = (jsonBody?["text"] as? String) ?? ""
+            let res = SelfRunnerBridge.synthesizeInputText(text)
+            sendJSON(connection: connection, object: res)
+        case ("POST", "/api/action/semantic-click"):
+            let uid = (jsonBody?["uid"] as? String) ?? ""
+            let res = SelfRunnerBridge.performSemanticClick(nodeUID: uid)
+            sendJSON(connection: connection, object: res)
         case ("POST", "/api/action/key"):
-            let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
-            let key = (obj?["key"] as? String) ?? "home"
+            let key = (jsonBody?["key"] as? String) ?? "home"
             let res = SelfRunnerBridge.pressHardwareButton(named: key)
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/app/launch"):
-            let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
-            let bid = (obj?["bundleId"] as? String) ?? "com.apple.Preferences"
+            let bid = (jsonBody?["bundleId"] as? String) ?? "com.apple.Preferences"
             let res = SelfRunnerBridge.launchApplication(bundleID: bid)
             sendJSON(connection: connection, object: res)
+        case ("POST", "/api/app/terminate"):
+            let bid = (jsonBody?["bundleId"] as? String) ?? ""
+            let res = SelfRunnerBridge.terminateApplication(bundleID: bid)
+            sendJSON(connection: connection, object: res)
+        case ("POST", "/api/app/open-url"):
+            let url = (jsonBody?["url"] as? String) ?? ""
+            let res = SelfRunnerBridge.openURL(url)
+            sendJSON(connection: connection, object: res)
+
+        // 脚本仓库管理与热推运行
+        case ("GET", "/api/scripts"):
+            let list = controller.scriptStore.scripts.map { $0.toDictionary() }
+            sendJSON(connection: connection, object: ["ok": true, "scripts": list, "selectedId": controller.scriptStore.selectedScriptId])
+        case ("POST", "/api/scripts/save"):
+            let id = jsonBody?["id"] as? String
+            let name = (jsonBody?["name"] as? String) ?? "script.js"
+            let code = (jsonBody?["code"] as? String) ?? ""
+            let saved = controller.scriptStore.upsertScript(id: id, name: name, code: code)
+            sendJSON(connection: connection, object: ["ok": true, "script": saved.toDictionary()])
+        case ("POST", "/api/scripts/delete"):
+            if let id = jsonBody?["id"] as? String {
+                controller.scriptStore.deleteScript(id: id)
+            }
+            sendJSON(connection: connection, object: ["ok": true])
         case ("POST", "/api/js/run"):
-            let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
-            let code = (obj?["code"] as? String) ?? String(data: bodyData, encoding: .utf8) ?? ""
-            let name = (obj?["name"] as? String) ?? "remote.js"
-            let started = controller.jsRuntime.run(code: code, name: name)
+            let code = (jsonBody?["code"] as? String) ?? String(data: bodyData, encoding: .utf8) ?? ""
+            let name = (jsonBody?["name"] as? String) ?? "studio.js"
+            let started = controller.runScript(code: code, name: name)
             sendJSON(connection: connection, object: ["ok": started])
         case ("POST", "/api/js/stop"):
-            controller.jsRuntime.stop()
+            controller.stopAllExecution()
             sendJSON(connection: connection, object: ["ok": true])
+
+        // 后台保活、画中画与免电脑自配对控制
+        case ("POST", "/api/keepalive/toggle"):
+            let next = (jsonBody?["enabled"] as? Bool) ?? !controller.keepAliveManager.isBackgroundAudioActive
+            controller.keepAliveManager.setBackgroundAudioEnabled(next)
+            sendJSON(connection: connection, object: ["ok": true, "keepAliveActive": next])
+        case ("POST", "/api/pip/toggle"):
+            DispatchQueue.main.async { self.controller.keepAliveManager.togglePiP() }
+            sendJSON(connection: connection, object: ["ok": true])
+        case ("GET", "/api/pair/status"):
+            sendJSON(connection: connection, object: controller.pairingController.statusDictionary())
+        case ("POST", "/api/pair/start"):
+            controller.pairingController.startSixDigitPairing()
+            sendJSON(connection: connection, object: ["ok": true])
+        case ("POST", "/api/pair/activate"):
+            if let ep = jsonBody?["endpoint"] as? String, !ep.isEmpty {
+                controller.pairingController.manualEndpoint = ep
+            }
+            controller.pairingController.startOnDeviceSelfActivation()
+            sendJSON(connection: connection, object: ["ok": true])
+        case ("POST", "/api/pair/import"):
+            let kind = query["kind"] ?? "rp"
+            let ok = controller.pairingController.importPairingFile(data: bodyData, kind: kind)
+            sendJSON(connection: connection, object: ["ok": ok])
+
         default:
             sendJSON(connection: connection, status: "404 Not Found", object: ["ok": false, "error": "未知路由: \(method) \(path)"])
         }
     }
 
     private func sendJSON(connection: NWConnection, status: String = "200 OK", object: Any) {
-        let data = (try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted])) ?? Data("{}".utf8)
+        let data = (try? JSONSerialization.data(withJSONObject: object, options: [])) ?? Data("{}".utf8)
         sendResponse(connection: connection, status: status, contentType: "application/json; charset=utf-8", body: data)
     }
 
@@ -216,6 +320,7 @@ final class LocalServer: ObservableObject {
             "HTTP/1.1 \(status)",
             "Content-Type: \(contentType)",
             "Content-Length: \(body.count)",
+            "Cache-Control: no-store",
             "Access-Control-Allow-Origin: *",
             "Access-Control-Allow-Methods: GET, POST, OPTIONS",
             "Access-Control-Allow-Headers: Content-Type",
@@ -231,103 +336,612 @@ final class LocalServer: ObservableObject {
         })
     }
 
-    // 内置轻量中文暗色 Web 调试面板（可直接在电脑浏览器或手机 Safari PWA 打开）
-    private static let dashboardHTML = #"""
+    // MARK: - 内置电脑端专业级三栏可视化 Web Studio (零 CDN 依赖，局域网离线秒开)
+    private static let studioHTML = #"""
 <!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>iAutoJS Stage 1 控制台</title>
+  <title>iAutoJS Studio v0.2.0 — 原生节点拾取与自动化工作台</title>
   <style>
-    :root { --bg:#0d1117; --card:#161b22; --bd:#30363d; --tx:#e6edf3; --sub:#8b949e; --acc:#2f81f7; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
+    :root {
+      --bg:#0b0f14; --panel:#131922; --panel2:#0e131a; --bd:#263040;
+      --tx:#e6edf3; --sub:#8b98a9; --acc:#2f81f7; --ok:#3fb950; --warn:#d29922; --err:#f85149;
+    }
     * { box-sizing:border-box; }
-    body { margin:0; padding:16px; background:var(--bg); color:var(--tx); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
-    .wrap { max-width:960px; margin:0 auto; display:grid; gap:14px; }
-    .card { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:14px; }
-    h1 { margin:0 0 6px; font-size:18px; }
-    h2 { margin:0 0 10px; font-size:14px; color:var(--sub); }
-    .btns { display:flex; flex-wrap:wrap; gap:8px; }
-    button { background:var(--acc); color:#fff; border:none; border-radius:6px; padding:8px 12px; cursor:pointer; font-weight:600; }
-    button.sec { background:#21262d; border:1px solid var(--bd); }
+    body { margin:0; background:var(--bg); color:var(--tx); font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif; height:100vh; display:flex; flex-direction:column; overflow:hidden; }
+    header { height:46px; background:var(--panel); border-bottom:1px solid var(--bd); padding:0 14px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-shrink:0; }
+    .brand { display:flex; align-items:center; gap:10px; font-weight:700; font-size:15px; }
+    .badge { font-size:11px; padding:2px 8px; border-radius:99px; background:#1f2937; color:var(--sub); font-weight:600; }
+    .badge.ok { background:rgba(63,185,80,.16); color:var(--ok); border:1px solid rgba(63,185,80,.35); }
+    .badge.err { background:rgba(248,81,73,.16); color:var(--err); border:1px solid rgba(248,81,73,.35); }
+    .top-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+    button, select, input { font:inherit; color:var(--tx); }
+    button { background:var(--acc); border:none; border-radius:6px; padding:5px 10px; cursor:pointer; font-weight:600; font-size:12px; }
+    button:hover { filter:brightness(1.08); }
+    button.sec { background:#1c2432; border:1px solid var(--bd); }
+    button.ok { background:#238636; }
     button.danger { background:var(--err); }
-    textarea { width:100%; min-height:150px; background:#090c10; color:#c9d1d9; border:1px solid var(--bd); border-radius:6px; padding:10px; font:13px/1.5 Consolas,Menlo,monospace; }
-    pre { margin:0; max-height:280px; overflow:auto; background:#090c10; border:1px solid var(--bd); border-radius:6px; padding:10px; font:12px/1.45 Consolas,Menlo,monospace; white-space:pre-wrap; word-break:break-all; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:8px; }
-    .kv { background:#090c10; border:1px solid var(--bd); border-radius:6px; padding:8px; }
-    .kv b { display:block; font-size:11px; color:var(--sub); }
+    button.active { outline:2px solid #58a6ff; background:#1f3a68; }
+    select, input[type="text"] { background:var(--panel2); border:1px solid var(--bd); border-radius:6px; padding:4px 8px; font-size:12px; }
+
+    .workspace { flex:1; display:grid; grid-template-columns: 350px 380px 1fr; gap:1px; background:var(--bd); min-height:0; }
+    .col { background:var(--panel); display:flex; flex-direction:column; min-height:0; overflow:hidden; }
+    .col-hd { padding:8px 10px; background:var(--panel2); border-bottom:1px solid var(--bd); display:flex; align-items:center; justify-content:space-between; gap:6px; flex-shrink:0; font-weight:600; font-size:12px; }
+    .toolbar { padding:6px 10px; border-bottom:1px solid var(--bd); display:flex; flex-wrap:wrap; gap:5px; align-items:center; flex-shrink:0; }
+
+    /* 左栏：真机投屏与节点高亮画布 */
+    .screen-stage { flex:1; background:#070a0e; display:flex; align-items:center; justify-content:center; padding:8px; position:relative; min-height:0; overflow:hidden; }
+    .canvas-box { position:relative; display:inline-block; max-height:100%; max-width:100%; line-height:0; border:1px solid var(--bd); border-radius:10px; overflow:hidden; box-shadow:0 8px 24px rgba(0,0,0,.5); }
+    #screenImg { display:block; max-height:calc(100vh - 210px); max-width:330px; width:auto; height:auto; user-select:none; -webkit-user-drag:none; }
+    #overlayCanvas { position:absolute; left:0; top:0; width:100%; height:100%; cursor:crosshair; }
+    .coord-bar { padding:6px 10px; border-top:1px solid var(--bd); background:var(--panel2); font-family:Consolas,Menlo,monospace; font-size:11px; color:var(--sub); display:flex; justify-content:space-between; align-items:center; flex-shrink:0; }
+    .color-chip { display:inline-block; width:11px; height:11px; border-radius:3px; border:1px solid #fff; vertical-align:middle; margin-right:4px; }
+
+    /* 中栏：原生节点树与选择器生成 */
+    .tree-list { flex:1; overflow:auto; padding:6px; font-family:Consolas,Menlo,monospace; font-size:11.5px; }
+    .tree-row { padding:3px 6px; border-radius:4px; cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:#c9d1d9; }
+    .tree-row:hover { background:#1d2635; }
+    .tree-row.sel { background:#1f3d73; color:#fff; font-weight:600; }
+    .tree-type { color:#79c0ff; }
+    .tree-txt { color:#a5d6ff; }
+    .tree-id { color:#d2a8ff; }
+    .inspector { height:255px; border-top:1px solid var(--bd); background:var(--panel2); padding:8px 10px; overflow:auto; flex-shrink:0; display:flex; flex-direction:column; gap:6px; }
+    .code-gen { background:#080b10; border:1px solid var(--bd); border-radius:6px; padding:6px 8px; font-family:Consolas,Menlo,monospace; font-size:11.5px; color:#7ee787; word-break:break-all; }
+    .kv-table { display:grid; grid-template-columns:72px 1fr; gap:3px 6px; font-size:11.5px; }
+    .kv-table b { color:var(--sub); font-weight:500; }
+
+    /* 右栏：脚本编辑器与实时日志 */
+    .editor-wrap { flex:1; display:flex; flex-direction:column; min-height:0; }
+    #codeEditor { flex:1; width:100%; background:#080b10; color:#e6edf3; border:none; outline:none; padding:12px; font:13px/1.55 Consolas,Menlo,"JetBrains Mono",monospace; resize:none; tab-size:2; }
+    .log-panel { height:225px; border-top:1px solid var(--bd); display:flex; flex-direction:column; background:#07090d; flex-shrink:0; }
+    #logBox { flex:1; margin:0; padding:8px 10px; overflow:auto; font:11.5px/1.48 Consolas,Menlo,monospace; white-space:pre-wrap; word-break:break-all; }
+    .log-JS { color:#58a6ff; } .log-WARN { color:#e3b341; } .log-ERROR { color:#ff7b72; } .log-INFO { color:#c9d1d9; }
+
+    @media (max-width: 1080px) {
+      body { overflow:auto; height:auto; }
+      .workspace { grid-template-columns:1fr; height:auto; }
+      #screenImg { max-height:480px; }
+      .tree-list { max-height:320px; }
+      #codeEditor { min-height:280px; }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="card">
-      <h1>iAutoJS Stage 1 本地调试控制台</h1>
-      <div class="grid" id="statusGrid">加载状态中...</div>
+  <header>
+    <div class="brand">
+      <span>⚡ iAutoJS Studio</span>
+      <span class="badge" id="verBadge">v0.2.0</span>
+      <span class="badge" id="drvBadge">检测驱动中...</span>
+      <span class="badge" id="devBadge">--</span>
     </div>
-    <div class="card">
-      <h2>底层权限与 Self-Runner 探针</h2>
-      <div class="btns">
-        <button onclick="callApi('/api/probe/ddi')">1. 扫描 DDI 路径</button>
-        <button onclick="callApi('/api/probe/xctest')">2. 测试 dlopen XCTest</button>
-        <button class="sec" onclick="callApi('/api/probe/session')">3. 探测 DaemonSession</button>
-        <button class="sec" onclick="refreshStatus()">刷新状态</button>
+    <div class="top-actions">
+      <button class="sec" id="btnKeepAlive" onclick="toggleKeepAlive()">后台保活: 关</button>
+      <button class="sec" onclick="togglePiP()">画中画浮窗</button>
+      <button class="sec" onclick="selfActivate()">本机免电脑自激活</button>
+      <button class="sec" onclick="promptLaunchApp()">启动指定App</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- 左栏：实时屏幕与鼠标交互 -->
+    <div class="col">
+      <div class="col-hd">
+        <span>📱 真机画面与交互</span>
+        <label style="font-weight:400;color:var(--sub);cursor:pointer;">
+          <input type="checkbox" id="chkLive" onchange="toggleLiveStream()" /> 实时流
+        </label>
       </div>
-      <pre id="probeOut" style="margin-top:10px;">点击上方按钮查看 JSON 探测结果...</pre>
-    </div>
-    <div class="card">
-      <h2>热推送 JS 脚本 (JavaScriptCore)</h2>
-      <textarea id="code">log("来自 Web 控制台的热更新脚本！");
-log("iOS:", device.systemVersion, "PID:", device.pid, "分辨率(pt):", device.width + "x" + device.height);
-const btn = node().type("Button").textContains("允许").findOne(200);
-log("节点查询结果:", btn ? btn.text : "无匹配（未激活属正常）");</textarea>
-      <div class="btns" style="margin-top:8px;">
-        <button onclick="runJs()">运行脚本</button>
-        <button class="danger" onclick="stopJs()">停止脚本</button>
+      <div class="toolbar">
+        <button id="modeInspect" class="sec active" onclick="setMode('inspect')">🎯 拾取节点</button>
+        <button id="modeControl" class="sec" onclick="setMode('control')">👆 反向控屏</button>
+        <button id="modeColor" class="sec" onclick="setMode('color')">🎨 吸管取色</button>
+        <button onclick="refreshSnapshotAndTree()">刷新快照+节点</button>
+      </div>
+      <div class="screen-stage">
+        <div class="canvas-box">
+          <img id="screenImg" alt="点击『刷新快照+节点』获取真机实时画面" onload="syncCanvasSize()" />
+          <canvas id="overlayCanvas"></canvas>
+        </div>
+      </div>
+      <div class="toolbar" style="border-top:1px solid var(--bd);border-bottom:none;justify-content:space-between;">
+        <div style="display:flex;gap:4px;">
+          <button class="sec" onclick="pressKey('home')">Home键</button>
+          <button class="sec" onclick="pressKey('volumeUp')">音量+</button>
+          <button class="sec" onclick="pressKey('lock')">锁屏</button>
+        </div>
+        <div style="display:flex;gap:4px;flex:1;justify-content:flex-end;">
+          <input type="text" id="quickText" placeholder="输入文字发送到手机..." style="width:135px;" onkeydown="if(event.key==='Enter')sendQuickText()" />
+          <button class="sec" onclick="sendQuickText()">发送</button>
+        </div>
+      </div>
+      <div class="coord-bar">
+        <span id="coordInfo">坐标: (--, --) pt</span>
+        <span id="colorInfo"></span>
       </div>
     </div>
-    <div class="card">
-      <h2>实时日志（每 2 秒自动刷新）</h2>
-      <pre id="logOut">加载中...</pre>
+
+    <!-- 中栏：原生节点树与一键代码生成 -->
+    <div class="col">
+      <div class="col-hd">
+        <span>🌲 原生无障碍节点树 (<span id="nodeCount">0</span>)</span>
+        <button class="sec" onclick="runFullOCR()" style="padding:3px 8px;">Vision OCR</button>
+      </div>
+      <div class="toolbar">
+        <input type="text" id="treeFilter" placeholder="搜索节点文本 / type / identifier..." style="flex:1;" oninput="renderTree()" />
+        <label style="font-size:11px;color:var(--sub);"><input type="checkbox" id="chkVisOnly" checked onchange="renderTree()" />仅可见</label>
+      </div>
+      <div class="tree-list" id="treeList">点击左侧『刷新快照+节点』拉取当前前台 App 原生节点树...</div>
+      <div class="inspector">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <b style="font-size:12px;">选中节点属性 & 智能选择器</b>
+          <div style="display:flex;gap:4px;">
+            <button class="sec" style="padding:2px 7px;" onclick="copySelector()">复制代码</button>
+            <button style="padding:2px 7px;" onclick="insertSelectorToEditor()">插入脚本</button>
+            <button class="ok" style="padding:2px 7px;" onclick="testClickSelectedNode()">测试点击</button>
+          </div>
+        </div>
+        <div class="code-gen" id="selectorBox">// 在左侧画面点击控件或在上方列表选择节点</div>
+        <div class="kv-table" id="nodeDetailGrid"></div>
+      </div>
+    </div>
+
+    <!-- 右栏：多脚本管理、代码编辑器与实时日志 -->
+    <div class="col">
+      <div class="col-hd">
+        <div style="display:flex;align-items:center;gap:6px;flex:1;">
+          <span>📜 脚本:</span>
+          <select id="scriptSelect" onchange="onSelectScript()" style="max-width:210px;"></select>
+          <button class="sec" onclick="newScript()">新建</button>
+          <button class="sec" onclick="saveCurrentScript()">保存</button>
+          <button class="sec" onclick="deleteCurrentScript()">删除</button>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button class="ok" onclick="runEditorCode()">▶ 运行 (Ctrl+Enter)</button>
+          <button class="danger" onclick="stopJs()">■ 停止</button>
+        </div>
+      </div>
+      <div class="editor-wrap">
+        <textarea id="codeEditor" spellcheck="false" placeholder="在此编写 iAutoJS 自动化脚本..."></textarea>
+      </div>
+      <div class="log-panel">
+        <div class="col-hd" style="padding:5px 10px;">
+          <span>🖥 实时日志控制台</span>
+          <div style="display:flex;gap:6px;">
+            <button class="sec" style="padding:2px 8px;" onclick="clearLogs()">清空日志</button>
+          </div>
+        </div>
+        <div id="logBox">连接中...</div>
+      </div>
     </div>
   </div>
+
   <script>
-    async function refreshStatus() {
-      const r = await fetch('/api/status').then(x => x.json());
-      const p = r.provisioning || {};
-      const items = [
-        ['系统版本', 'iOS ' + r.systemVersion],
-        ['进程 PID', r.pid],
-        ['逻辑分辨率(pt)', r.widthPt + ' x ' + r.heightPt + ' (@' + r.scale + 'x)'],
-        ['get-task-allow', p.parsed ? String(p.getTaskAllow) : '未解析'],
-        ['VPN 扩展权限', p.parsed ? String(p.hasNetworkExtension) : '未解析'],
-        ['驱动状态', r.driverName]
-      ];
-      document.getElementById('statusGrid').innerHTML = items.map(
-        ([k, v]) => `<div class="kv"><b>${k}</b><span>${v}</span></div>`
-      ).join('');
+    let deviceStatus = { widthPt: 440, heightPt: 956, scale: 3 };
+    let allNodes = [];
+    let selectedNode = null;
+    let hoveredNode = null;
+    let ocrItems = [];
+    let interactMode = 'inspect'; // inspect | control | color
+    let liveTimer = null;
+    let scriptsList = [];
+    let currentScriptId = '';
+    let dragStart = null;
+
+    function setMode(m) {
+      interactMode = m;
+      ['Inspect','Control','Color'].forEach(k => {
+        document.getElementById('mode' + k).classList.toggle('active', k.toLowerCase() === m);
+      });
     }
-    async function callApi(url) {
-      document.getElementById('probeOut').textContent = '执行中...';
-      const r = await fetch(url, { method:'POST' }).then(x => x.json());
-      document.getElementById('probeOut').textContent = JSON.stringify(r, null, 2);
-      refreshLogs();
-    }
-    async function runJs() {
-      const code = document.getElementById('code').value;
-      await fetch('/api/js/run', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ name:'web.js', code }) });
-      setTimeout(refreshLogs, 200);
-    }
-    async function stopJs() {
-      await fetch('/api/js/stop', { method:'POST' });
-      setTimeout(refreshLogs, 200);
-    }
-    async function refreshLogs() {
+
+    async function fetchStatus() {
       try {
-        const r = await fetch('/api/logs').then(x => x.json());
-        document.getElementById('logOut').textContent = (r.logs || []).map(x => `[${x.timestamp}] [${x.level}] ${x.message}`).join('\n');
+        const r = await fetch('/api/status').then(x => x.json());
+        deviceStatus = r;
+        document.getElementById('verBadge').textContent = 'v' + (r.appVersion || '0.2.0');
+        const drv = document.getElementById('drvBadge');
+        drv.textContent = r.driverActive ? ('已激活 · ' + (r.foregroundApp || '就绪')) : '驱动未激活';
+        drv.className = 'badge ' + (r.driverActive ? 'ok' : 'err');
+        document.getElementById('devBadge').textContent = `iOS ${r.systemVersion} | ${r.widthPt}x${r.heightPt}pt | PID:${r.pid}`;
+        const kaBtn = document.getElementById('btnKeepAlive');
+        kaBtn.textContent = '后台保活: ' + (r.keepAliveActive ? '开' : '关');
+        kaBtn.classList.toggle('active', !!r.keepAliveActive);
       } catch (e) {}
     }
-    refreshStatus(); refreshLogs(); setInterval(refreshLogs, 2000);
+
+    function syncCanvasSize() {
+      const img = document.getElementById('screenImg');
+      const cvs = document.getElementById('overlayCanvas');
+      cvs.width = img.clientWidth || 1;
+      cvs.height = img.clientHeight || 1;
+      drawOverlay();
+    }
+    window.addEventListener('resize', syncCanvasSize);
+
+    function refreshScreenshotOnly() {
+      return new Promise((resolve) => {
+        const img = document.getElementById('screenImg');
+        img.onload = () => { syncCanvasSize(); resolve(); };
+        img.onerror = () => resolve();
+        img.src = '/api/screenshot?q=0.62&t=' + Date.now();
+      });
+    }
+
+    async function refreshSnapshotAndTree() {
+      ocrItems = [];
+      await Promise.all([refreshScreenshotOnly(), fetchNodes()]);
+    }
+
+    async function fetchNodes() {
+      try {
+        const r = await fetch('/api/nodes?maxDepth=30&maxNodes=650').then(x => x.json());
+        allNodes = r.nodes || [];
+        document.getElementById('nodeCount').textContent = allNodes.length + (r.costMs ? ` · ${r.costMs}ms` : '');
+        renderTree();
+        drawOverlay();
+      } catch (e) {}
+    }
+
+    function toggleLiveStream() {
+      const on = document.getElementById('chkLive').checked;
+      if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+      if (on) {
+        let busy = false;
+        liveTimer = setInterval(async () => {
+          if (busy) return;
+          busy = true;
+          await refreshScreenshotOnly();
+          busy = false;
+        }, 550);
+      }
+    }
+
+    function clientToDevicePt(evt) {
+      const cvs = document.getElementById('overlayCanvas');
+      const rect = cvs.getBoundingClientRect();
+      if (!rect.width || !rect.height) return { x: 0, y: 0 };
+      const rx = (evt.clientX - rect.left) / rect.width;
+      const ry = (evt.clientY - rect.top) / rect.height;
+      return {
+        x: Math.max(0, Math.min(deviceStatus.widthPt, rx * deviceStatus.widthPt)),
+        y: Math.max(0, Math.min(deviceStatus.heightPt, ry * deviceStatus.heightPt))
+      };
+    }
+
+    function hitTestSmallestNode(pt) {
+      let best = null;
+      let bestArea = Infinity;
+      for (const n of allNodes) {
+        if (!n.visible || n.width <= 0 || n.height <= 0) continue;
+        if (pt.x >= n.x && pt.x <= n.x + n.width && pt.y >= n.y && pt.y <= n.y + n.height) {
+          const area = n.width * n.height;
+          if (area <= bestArea) {
+            bestArea = area;
+            best = n;
+          }
+        }
+      }
+      return best;
+    }
+
+    function drawOverlay() {
+      const cvs = document.getElementById('overlayCanvas');
+      const ctx = cvs.getContext('2d');
+      ctx.clearRect(0, 0, cvs.width, cvs.height);
+      if (!deviceStatus.widthPt || !deviceStatus.heightPt) return;
+      const sx = cvs.width / deviceStatus.widthPt;
+      const sy = cvs.height / deviceStatus.heightPt;
+
+      // 绘制 OCR 识别框
+      for (const item of ocrItems) {
+        const b = item.bounds;
+        ctx.strokeStyle = 'rgba(210,153,34,0.85)';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(b.x * sx, b.y * sy, b.width * sx, b.height * sy);
+      }
+
+      if (hoveredNode && hoveredNode !== selectedNode) {
+        ctx.strokeStyle = 'rgba(88,166,255,0.85)';
+        ctx.fillStyle = 'rgba(88,166,255,0.12)';
+        ctx.lineWidth = 1.5;
+        ctx.fillRect(hoveredNode.x * sx, hoveredNode.y * sy, hoveredNode.width * sx, hoveredNode.height * sy);
+        ctx.strokeRect(hoveredNode.x * sx, hoveredNode.y * sy, hoveredNode.width * sx, hoveredNode.height * sy);
+      }
+
+      if (selectedNode) {
+        ctx.strokeStyle = '#3fb950';
+        ctx.fillStyle = 'rgba(63,185,80,0.18)';
+        ctx.lineWidth = 2;
+        ctx.fillRect(selectedNode.x * sx, selectedNode.y * sy, selectedNode.width * sx, selectedNode.height * sy);
+        ctx.strokeRect(selectedNode.x * sx, selectedNode.y * sy, selectedNode.width * sx, selectedNode.height * sy);
+      }
+    }
+
+    const cvsEl = document.getElementById('overlayCanvas');
+    cvsEl.addEventListener('mousemove', (e) => {
+      const pt = clientToDevicePt(e);
+      document.getElementById('coordInfo').textContent = `坐标: (${Math.round(pt.x)}, ${Math.round(pt.y)}) pt`;
+      if (interactMode === 'inspect') {
+        const hit = hitTestSmallestNode(pt);
+        if (hit !== hoveredNode) { hoveredNode = hit; drawOverlay(); }
+      }
+    });
+
+    cvsEl.addEventListener('mousedown', (e) => {
+      dragStart = { pt: clientToDevicePt(e), time: Date.now() };
+    });
+
+    cvsEl.addEventListener('mouseup', async (e) => {
+      const pt = clientToDevicePt(e);
+      if (interactMode === 'inspect') {
+        const hit = hitTestSmallestNode(pt);
+        if (hit) selectNode(hit, true);
+      } else if (interactMode === 'color') {
+        const r = await fetch('/api/color', {
+          method: 'POST', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ x: Math.round(pt.x), y: Math.round(pt.y) })
+        }).then(x => x.json());
+        if (r.hex) {
+          document.getElementById('colorInfo').innerHTML = `<span class="color-chip" style="background:${r.hex}"></span>${r.hex}`;
+          document.getElementById('selectorBox').textContent = `images.matchColor(${Math.round(pt.x)}, ${Math.round(pt.y)}, "${r.hex}", 0.92)`;
+        }
+      } else if (interactMode === 'control' && dragStart) {
+        const dx = pt.x - dragStart.pt.x;
+        const dy = pt.y - dragStart.pt.y;
+        const dist = Math.hypot(dx, dy);
+        const dt = Math.max(40, Date.now() - dragStart.time);
+        if (dist > 18) {
+          await fetch('/api/action/swipe', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({ x1: Math.round(dragStart.pt.x), y1: Math.round(dragStart.pt.y), x2: Math.round(pt.x), y2: Math.round(pt.y), durationMs: Math.min(800, Math.max(220, dt)) })
+          });
+        } else {
+          await fetch('/api/action/tap', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({ x: Math.round(pt.x), y: Math.round(pt.y), durationMs: dt > 450 ? dt : 40 })
+          });
+        }
+        setTimeout(refreshScreenshotOnly, 350);
+      }
+      dragStart = null;
+    });
+
+    function buildSmartSelector(n) {
+      let chain = `node().type(${JSON.stringify(n.type)})`;
+      const txt = n.label || n.title || n.value || '';
+      if (n.identifier) {
+        chain += `.id(${JSON.stringify(n.identifier)})`;
+      } else if (txt && txt.length <= 28) {
+        chain += `.text(${JSON.stringify(txt)})`;
+      } else if (txt) {
+        chain += `.textContains(${JSON.stringify(txt.slice(0, 12))})`;
+      }
+      return chain + `.findOne(3000)?.click(2);`;
+    }
+
+    function selectNode(n, scrollIntoTree) {
+      selectedNode = n;
+      drawOverlay();
+      document.getElementById('selectorBox').textContent = buildSmartSelector(n);
+      const rows = [
+        ['UID / 进程', `${n.uid} · ${n.process || ''}`],
+        ['类型 (type)', n.type],
+        ['标识符 (id)', n.identifier || '-'],
+        ['标签 (label)', n.label || '-'],
+        ['标题 / 值', `${n.title || '-'} / ${n.value || '-'}`],
+        ['逻辑坐标', `x:${Math.round(n.x)}, y:${Math.round(n.y)}, w:${Math.round(n.width)}, h:${Math.round(n.height)}`],
+        ['状态', `visible:${n.visible} | enabled:${n.enabled} | depth:${n.depth}`]
+      ];
+      document.getElementById('nodeDetailGrid').innerHTML = rows.map(([k,v]) => `<b>${k}</b><span>${escapeHtml(String(v))}</span>`).join('');
+      document.querySelectorAll('.tree-row').forEach(el => {
+        const hit = el.dataset.uid === n.uid;
+        el.classList.toggle('sel', hit);
+        if (hit && scrollIntoTree) el.scrollIntoView({ block: 'nearest' });
+      });
+    }
+
+    function renderTree() {
+      const kw = (document.getElementById('treeFilter').value || '').trim().toLowerCase();
+      const visOnly = document.getElementById('chkVisOnly').checked;
+      const box = document.getElementById('treeList');
+      const filtered = allNodes.filter(n => {
+        if (visOnly && !n.visible) return false;
+        if (!kw) return true;
+        const blob = `${n.type} ${n.identifier} ${n.label} ${n.title} ${n.value} ${n.process}`.toLowerCase();
+        return blob.includes(kw);
+      });
+      if (!filtered.length) {
+        box.innerHTML = '<div style="padding:10px;color:var(--sub);">无匹配节点</div>';
+        return;
+      }
+      box.innerHTML = filtered.map(n => {
+        const pad = Math.min(18, n.depth || 0) * 10;
+        const txt = n.label || n.title || n.value || '';
+        const selCls = (selectedNode && selectedNode.uid === n.uid) ? ' sel' : '';
+        return `<div class="tree-row${selCls}" data-uid="${n.uid}" style="padding-left:${6+pad}px" onclick="onTreeRowClick('${n.uid}')">`
+          + `<span class="tree-type">[${escapeHtml(n.type)}]</span> `
+          + (txt ? `<span class="tree-txt">"${escapeHtml(txt.slice(0,36))}"</span> ` : '')
+          + (n.identifier ? `<span class="tree-id">#${escapeHtml(n.identifier)}</span>` : '')
+          + `</div>`;
+      }).join('');
+    }
+
+    function onTreeRowClick(uid) {
+      const hit = allNodes.find(x => x.uid === uid);
+      if (hit) selectNode(hit, false);
+    }
+
+    function copySelector() {
+      const code = document.getElementById('selectorBox').textContent;
+      navigator.clipboard?.writeText(code);
+    }
+
+    function insertSelectorToEditor() {
+      const code = document.getElementById('selectorBox').textContent;
+      if (!code || code.startsWith('//')) return;
+      const ta = document.getElementById('codeEditor');
+      const start = ta.selectionStart || ta.value.length;
+      const end = ta.selectionEnd || ta.value.length;
+      ta.value = ta.value.slice(0, start) + code + '\n' + ta.value.slice(end);
+      ta.focus();
+    }
+
+    async function testClickSelectedNode() {
+      if (!selectedNode) return;
+      const cx = Math.round(selectedNode.x + selectedNode.width / 2);
+      const cy = Math.round(selectedNode.y + selectedNode.height / 2);
+      await fetch('/api/action/tap', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ x: cx, y: cy, durationMs: 40 })
+      });
+      setTimeout(refreshSnapshotAndTree, 500);
+    }
+
+    async function runFullOCR() {
+      const r = await fetch('/api/ocr', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' }).then(x => x.json());
+      ocrItems = r.items || [];
+      drawOverlay();
+      if (ocrItems.length > 0) {
+        const first = ocrItems[0];
+        document.getElementById('selectorBox').textContent = `ocr.clickText(${JSON.stringify(first.text)}, 3000); // 共识别 ${ocrItems.length} 处 (${r.costMs}ms)`;
+      }
+    }
+
+    async function pressKey(key) {
+      await fetch('/api/action/key', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ key }) });
+      setTimeout(refreshScreenshotOnly, 400);
+    }
+
+    async function sendQuickText() {
+      const inp = document.getElementById('quickText');
+      if (!inp.value) return;
+      await fetch('/api/action/text', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ text: inp.value }) });
+      inp.value = '';
+      setTimeout(refreshScreenshotOnly, 350);
+    }
+
+    async function loadScripts() {
+      const r = await fetch('/api/scripts').then(x => x.json());
+      scriptsList = r.scripts || [];
+      const sel = document.getElementById('scriptSelect');
+      sel.innerHTML = scriptsList.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
+      if (scriptsList.length > 0) {
+        currentScriptId = r.selectedId || scriptsList[0].id;
+        sel.value = currentScriptId;
+        const cur = scriptsList.find(x => x.id === currentScriptId) || scriptsList[0];
+        document.getElementById('codeEditor').value = cur.code;
+      }
+    }
+
+    function onSelectScript() {
+      currentScriptId = document.getElementById('scriptSelect').value;
+      const cur = scriptsList.find(x => x.id === currentScriptId);
+      if (cur) document.getElementById('codeEditor').value = cur.code;
+    }
+
+    async function newScript() {
+      const name = prompt('请输入新脚本文件名:', `任务_${scriptsList.length + 1}.js`);
+      if (!name) return;
+      const r = await fetch('/api/scripts/save', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ name, code: '// 新建自动化脚本\nlog("开始运行:", device.model);\n' })
+      }).then(x => x.json());
+      await loadScripts();
+      if (r.script) {
+        currentScriptId = r.script.id;
+        document.getElementById('scriptSelect').value = currentScriptId;
+        onSelectScript();
+      }
+    }
+
+    async function saveCurrentScript() {
+      const cur = scriptsList.find(x => x.id === currentScriptId);
+      const name = cur ? cur.name : 'main.js';
+      const code = document.getElementById('codeEditor').value;
+      await fetch('/api/scripts/save', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ id: currentScriptId, name, code })
+      });
+      await loadScripts();
+    }
+
+    async function deleteCurrentScript() {
+      if (!currentScriptId || !confirm('确认删除当前脚本？')) return;
+      await fetch('/api/scripts/delete', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ id: currentScriptId })
+      });
+      await loadScripts();
+    }
+
+    async function runEditorCode() {
+      const cur = scriptsList.find(x => x.id === currentScriptId);
+      const name = cur ? cur.name : 'studio.js';
+      const code = document.getElementById('codeEditor').value;
+      await fetch('/api/js/run', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ name, code })
+      });
+      setTimeout(fetchLogs, 200);
+    }
+
+    async function stopJs() {
+      await fetch('/api/js/stop', { method:'POST' });
+      setTimeout(fetchLogs, 200);
+    }
+
+    async function toggleKeepAlive() {
+      await fetch('/api/keepalive/toggle', { method:'POST', body:'{}' });
+      fetchStatus();
+    }
+
+    async function togglePiP() {
+      await fetch('/api/pip/toggle', { method:'POST' });
+    }
+
+    async function selfActivate() {
+      await fetch('/api/pair/activate', { method:'POST', body:'{}' });
+      setTimeout(fetchLogs, 400);
+    }
+
+    async function promptLaunchApp() {
+      const bid = prompt('输入要跨进程启动的 Bundle ID (例如系统设置 com.apple.Preferences):', 'com.apple.Preferences');
+      if (!bid) return;
+      await fetch('/api/app/launch', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ bundleId: bid }) });
+      setTimeout(refreshSnapshotAndTree, 1000);
+    }
+
+    async function clearLogs() {
+      await fetch('/api/logs/clear', { method:'POST' });
+      fetchLogs();
+    }
+
+    async function fetchLogs() {
+      try {
+        const r = await fetch('/api/logs?limit=180').then(x => x.json());
+        const box = document.getElementById('logBox');
+        const atBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 40;
+        box.innerHTML = (r.logs || []).map(x =>
+          `<div class="log-${x.level}">[${escapeHtml(x.timestamp)}] [${x.level}] ${escapeHtml(x.message)}</div>`
+        ).join('');
+        if (atBottom) box.scrollTop = box.scrollHeight;
+      } catch (e) {}
+    }
+
+    function escapeHtml(s) {
+      return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runEditorCode(); }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveCurrentScript(); }
+    });
+
+    fetchStatus(); loadScripts(); fetchLogs();
+    setInterval(fetchLogs, 1500);
+    setInterval(fetchStatus, 3000);
   </script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 //
 //  AppController.swift
-//  iAutoJS 应用核心协调器（统一管理诊断探测、Self-Runner 驱动、JS 引擎与本地 Web 服务）
+//  iAutoJS v0.2.0 应用核心协调器（统一管理驱动、JS 运行时、脚本库、保活/PiP、免电脑自激活与本地 Web IDE）
 //
 
 import Combine
@@ -12,19 +12,52 @@ final class AppController: ObservableObject {
     @Published private(set) var lastReportJSON: String = ""
     @Published private(set) var wifiIP: String = "127.0.0.1"
     @Published private(set) var driverName: String = "InactiveProbeDriver (未激活)"
+    @Published var autoKeepAliveWhenRunning: Bool = true
+    @Published var loopIntervalSeconds: Int = 0
+    @Published private(set) var isLoopingEnabled: Bool = false
 
     let jsRuntime = JSRuntime(driver: InactiveProbeDriver())
+    let scriptStore = ScriptStore()
+    let keepAliveManager = KeepAlivePiPManager()
+    let pairingController = SelfPairingController()
     private(set) var localServer: LocalServer!
+
+    private var loopTimer: DispatchSourceTimer?
+    private var cancellables = Set<AnyCancellable>()
 
     init() {
         self.localServer = LocalServer(controller: self, port: 8900)
+        self.pairingController.attach(appController: self)
+
+        // 绑定 JSRuntime 与画中画悬浮窗状态联动
+        self.jsRuntime.onPiPStatusUpdate = { [weak self] banner in
+            self?.keepAliveManager.updateStatusBanner(banner)
+        }
+        self.keepAliveManager.isScriptRunningProvider = { [weak self] in
+            self?.jsRuntime.isRunning ?? false
+        }
+        self.keepAliveManager.onStopScriptRequested = { [weak self] in
+            self?.stopAllExecution()
+        }
+
+        // 转发子模块状态变更以驱动顶层视图刷新
+        jsRuntime.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
         refreshDeviceState()
         localServer.start()
+    }
+
+    deinit {
+        loopTimer?.cancel()
     }
 
     func refreshDeviceState() {
         let prov = SelfRunnerBridge.inspectEmbeddedProvisioning()
         let ip = SelfRunnerBridge.localWiFiIPAddress()
+        pairingController.refreshPairingFileStatus()
         DispatchQueue.main.async {
             self.provisioningInfo = prov
             self.wifiIP = ip
@@ -32,7 +65,7 @@ final class AppController: ObservableObject {
         }
         let gta = (prov["getTaskAllow"] as? Bool) ?? false
         let parsed = (prov["parsed"] as? Bool) ?? false
-        LogStore.shared.info("应用状态已刷新 | PID=\(SelfRunnerBridge.currentProcessID()) | iOS=\(UIDevice.current.systemVersion) | get-task-allow=\(parsed ? String(gta) : "未解析")")
+        LogStore.shared.info("状态已刷新 | PID=\(SelfRunnerBridge.currentProcessID()) | iOS=\(UIDevice.current.systemVersion) | IP=\(ip) | get-task-allow=\(parsed ? String(gta) : "未解析")")
     }
 
     func buildStatusDictionary() -> [String: Any] {
@@ -46,7 +79,7 @@ final class AppController: ObservableObject {
         if Thread.isMainThread { read() } else { DispatchQueue.main.sync(execute: read) }
 
         return [
-            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.1",
+            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0",
             "bundleId": Bundle.main.bundleIdentifier ?? "",
             "pid": Int(SelfRunnerBridge.currentProcessID()),
             "model": model,
@@ -61,9 +94,62 @@ final class AppController: ObservableObject {
             "driverName": jsRuntime.driver.name,
             "driverActive": jsRuntime.driver.isActive,
             "jsRunning": jsRuntime.isRunning,
+            "activeScriptName": jsRuntime.activeScriptName,
+            "keepAliveActive": keepAliveManager.isBackgroundAudioActive,
+            "pipActive": keepAliveManager.isPiPActive,
+            "pipStatus": keepAliveManager.statusBanner,
+            "foregroundApp": SelfRunnerBridge.foregroundApplicationSummary(),
+            "pairing": pairingController.statusDictionary(),
             "provisioning": SelfRunnerBridge.inspectEmbeddedProvisioning()
         ]
     }
+
+    // MARK: - 脚本运行与定时循环调度
+
+    @discardableResult
+    func runScript(code: String, name: String) -> Bool {
+        if autoKeepAliveWhenRunning && !keepAliveManager.isBackgroundAudioActive {
+            keepAliveManager.setBackgroundAudioEnabled(true)
+        }
+        return jsRuntime.run(code: code, name: name)
+    }
+
+    func startLoopingSelectedScript(intervalSeconds: Int) {
+        stopLoopTimerOnly()
+        let sec = max(5, intervalSeconds)
+        DispatchQueue.main.async {
+            self.loopIntervalSeconds = sec
+            self.isLoopingEnabled = true
+        }
+        if !keepAliveManager.isBackgroundAudioActive {
+            keepAliveManager.setBackgroundAudioEnabled(true)
+        }
+        LogStore.shared.info("已开启定时循环任务：每 \(sec) 秒自动检查并运行当前选中脚本")
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 0.2, repeating: .seconds(sec))
+        timer.setEventHandler { [weak self] in
+            guard let self = self, !self.jsRuntime.isRunning else { return }
+            if let script = self.scriptStore.selectedScript {
+                _ = self.runScript(code: script.code, name: script.name)
+            }
+        }
+        timer.resume()
+        loopTimer = timer
+    }
+
+    private func stopLoopTimerOnly() {
+        loopTimer?.cancel()
+        loopTimer = nil
+        DispatchQueue.main.async { self.isLoopingEnabled = false }
+    }
+
+    func stopAllExecution() {
+        stopLoopTimerOnly()
+        jsRuntime.stop()
+    }
+
+    // MARK: - 引擎激活与底层探针
 
     @discardableResult
     func runDDIScan() -> [[String: Any]] {
@@ -71,35 +157,24 @@ final class AppController: ObservableObject {
         let items = SelfRunnerBridge.scanDeveloperDiskPaths()
         let foundCount = items.filter { ($0["exists"] as? Bool) == true }.count
         LogStore.shared.info("DDI 扫描完成：命中 \(foundCount) / \(items.count) 项")
-        for item in items where (item["exists"] as? Bool) == true {
-            let path = item["path"] as? String ?? ""
-            LogStore.shared.info("  [存在] \(path)")
-        }
         updateLastReport(["action": "ddi_scan", "items": items])
         return items
     }
 
     @discardableResult
     func runXCTestLoadProbe(sessionUUID: String? = nil) -> [String: Any] {
-        LogStore.shared.info("开始测试 Self-Runner dlopen(XCTest) | uuid=\(sessionUUID ?? "自动生成")")
+        LogStore.shared.info("正在进程内加载 XCTest & XCUIAutomation | uuid=\(sessionUUID ?? "自动生成")")
         let result = SelfRunnerBridge.probeSelfRunnerLoad(sessionUUID: sessionUUID)
         let loaded = (result["loadedCount"] as? Int) ?? 0
-        LogStore.shared.info("dlopen 完成：成功加载 \(loaded) 个库/框架")
+        LogStore.shared.info("dlopen 完成：成功加载 \(loaded) 个开发者框架")
         if let classes = result["classes"] as? [String: Bool] {
             let loadedClasses = classes.filter { $0.value }.map { $0.key }.sorted()
-            LogStore.shared.info("命中核心私有类 (\(loadedClasses.count)): \(loadedClasses.joined(separator: ", "))")
-            // 一旦核心节点与触控类已加载，切换 JS 引擎至 SelfRunnerDriver
+            LogStore.shared.info("就绪核心类 (\(loadedClasses.count)): \(loadedClasses.joined(separator: ", "))")
             if classes["XCAXClient_iOS"] == true || classes["XCTRunnerDaemonSession"] == true {
                 jsRuntime.driver = SelfRunnerDriver()
                 DispatchQueue.main.async { self.driverName = self.jsRuntime.driver.name }
-                LogStore.shared.info("已切换驱动至: \(jsRuntime.driver.name)")
-            }
-        }
-        if let logs = result["loadLogs"] as? [[String: Any]] {
-            for entry in logs where (entry["loaded"] as? Bool) == false {
-                let path = entry["path"] as? String ?? ""
-                let err = entry["error"] as? String ?? ""
-                LogStore.shared.warn("  [未加载] \(path) -> \(err.prefix(160))")
+                keepAliveManager.updateStatusBanner("驱动已激活")
+                LogStore.shared.info("已切换自动化驱动至: \(jsRuntime.driver.name)")
             }
         }
         updateLastReport(["action": "xctest_probe", "result": result])
@@ -108,12 +183,12 @@ final class AppController: ObservableObject {
 
     @discardableResult
     func runDaemonSessionProbe() -> [String: Any] {
-        LogStore.shared.info("开始探测 XCTRunnerDaemonSession.sharedSession...")
+        LogStore.shared.info("正在执行 XCTRunnerDaemonSession 握手...")
         let result = SelfRunnerBridge.probeDaemonSessionHandshake()
         let ok = (result["ok"] as? Bool) ?? false
         let msg = (result["message"] as? String) ?? ""
         if ok {
-            LogStore.shared.info("DaemonSession 探测成功: \(msg)")
+            LogStore.shared.info("DaemonSession 握手就绪: \(msg)")
         } else {
             LogStore.shared.warn("DaemonSession 探测未通过: \(msg)")
         }
@@ -128,17 +203,16 @@ final class AppController: ObservableObject {
         let ok = (result["ok"] as? Bool) ?? false
         let err = (result["error"] as? String) ?? (result["message"] as? String) ?? ""
         if ok {
-            LogStore.shared.info("自动化模式开启成功！")
+            LogStore.shared.info("系统自动化模式已就绪！")
         } else {
-            LogStore.shared.warn("自动化模式开启返回 false: \(err)")
+            LogStore.shared.warn("enableAutomation 返回 false: \(err)")
         }
         updateLastReport(["action": "enable_automation", "result": result])
         return result
     }
 
     @discardableResult
-    func runDumpForegroundNodes(maxDepth: Int = 24, maxNodes: Int = 300, includeSpringBoard: Bool = true) -> [String: Any] {
-        LogStore.shared.info("正在通过 XCAXClient_iOS 拉取前台原生节点树...")
+    func runDumpForegroundNodes(maxDepth: Int = 28, maxNodes: Int = 600, includeSpringBoard: Bool = true) -> [String: Any] {
         let result = SelfRunnerBridge.dumpForegroundNodes(
             maxDepth: maxDepth,
             maxNodes: maxNodes,
@@ -148,43 +222,46 @@ final class AppController: ObservableObject {
         let count = (result["nodeCount"] as? Int) ?? 0
         let cost = (result["costMs"] as? Int) ?? 0
         if ok {
-            LogStore.shared.info("原生节点树抓取成功：共 \(count) 个节点，耗时 \(cost) ms")
+            LogStore.shared.info("原生节点树快照：\(count) 个节点，耗时 \(cost) ms")
         } else {
             let msg = (result["message"] as? String) ?? ((result["errors"] as? [String])?.joined(separator: "; ") ?? "空节点")
-            LogStore.shared.warn("原生节点树抓取未命中 (\(cost) ms): \(msg)")
+            LogStore.shared.warn("节点树抓取失败 (\(cost) ms): \(msg)")
         }
-        updateLastReport(["action": "dump_nodes", "nodeCount": count, "costMs": cost])
         return result
     }
 
     @discardableResult
     func runSynthesizeTap(x: Double, y: Double, durationMs: Int = 40) -> [String: Any] {
-        LogStore.shared.info("合成物理点击 (\(Int(x)), \(Int(y))) duration=\(durationMs)ms")
-        let result = SelfRunnerBridge.synthesizeTap(x: x, y: y, durationMs: durationMs)
-        let ok = (result["ok"] as? Bool) ?? false
-        if ok {
-            LogStore.shared.info("物理点击合成成功！")
-        } else {
-            let err = (result["error"] as? String) ?? (result["message"] as? String) ?? ""
-            LogStore.shared.warn("物理点击合成失败: \(err)")
+        SelfRunnerBridge.synthesizeTap(x: x, y: y, durationMs: durationMs)
+    }
+
+    @discardableResult
+    func runSynthesizeSwipe(x1: Double, y1: Double, x2: Double, y2: Double, durationMs: Int = 320) -> [String: Any] {
+        SelfRunnerBridge.synthesizeSwipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: durationMs)
+    }
+
+    func runQuickOCRPreview() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let t0 = Date()
+            let items = VisionEngine.recognizeText(regionPt: nil)
+            let cost = Int(Date().timeIntervalSince(t0) * 1000)
+            LogStore.shared.info("Vision 全屏 OCR 完成：共识别 \(items.count) 条文本，耗时 \(cost) ms")
+            for item in items.prefix(10) {
+                LogStore.shared.info("  [OCR] \"\(item.text)\" (\(Int(item.confidence * 100))%) @ (\(Int(item.bounds.centerX)), \(Int(item.bounds.centerY)))")
+            }
+            self.updateLastReport([
+                "action": "vision_ocr",
+                "costMs": cost,
+                "count": items.count,
+                "items": items.map { $0.toDictionary() }
+            ])
         }
-        return result
     }
 
     func runBuiltinJSSelfTest() {
-        let code = """
-        log("===== iAutoJS JavaScriptCore 自检 =====");
-        log("型号:", device.model, "iOS:", device.systemVersion);
-        log("分辨率(pt):", device.width + "x" + device.height, "物理(px):", device.pixelWidth + "x" + device.pixelHeight);
-        log("PID:", device.pid, "驱动已激活:", device.driverActive);
-        const all = node().includeOffscreen().maxDepth(12).findAll();
-        log("当前原生节点数:", all.length);
-        if (all.length > 0) {
-          log("首个节点:", all[0].type, all[0].text, JSON.stringify(all[0].bounds));
+        if let first = scriptStore.scripts.first {
+            _ = runScript(code: first.code, name: first.name)
         }
-        log("===== 自检完成 =====");
-        """
-        jsRuntime.run(code: code, name: "selftest.js")
     }
 
     func exportFullDiagnosticJSON() -> String {

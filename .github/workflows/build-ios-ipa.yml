@@ -23,21 +23,38 @@ on:
 
 jobs:
   build-unsigned-ipa:
-    name: 编译 iAutoJS-unsigned.ipa (arm64)
+    name: 编译 iAutoJS-unsigned.ipa v0.2.0 (Rust + Swift/ObjC arm64)
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: 检出仓库代码
         uses: actions/checkout@v4
 
-      - name: 检查 Xcode 环境
+      - name: 检查 Xcode 与 Rust / CMake 环境
         run: |
           echo "=== 已安装的 Xcode 列表 ==="
           ls -d /Applications/Xcode*.app || true
           echo "=== 当前默认 Xcode ==="
           xcodebuild -version
           swift --version
+          rustc --version
+          cargo --version
+          rustup target add aarch64-apple-ios
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+
+      - name: 缓存 Rust 依赖与编译产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core-rust
+
+      - name: 编译 Rust idevice FFI 并打包 IAutoDeviceFFI.xcframework
+        run: |
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          bash core-rust/build-xcframework.sh
+          ls -la ios/Frameworks/IAutoDeviceFFI.xcframework
 
       - name: 安装 XcodeGen
         run: |
@@ -85,6 +102,7 @@ jobs:
           rm -rf build_ipa
           mkdir -p build_ipa/Payload
           cp -R "$APP_PATH" build_ipa/Payload/
+          find build_ipa/Payload -name '.DS_Store' -delete
           cd build_ipa
           zip -qry ../iAutoJS-unsigned.ipa Payload
           ls -lh ../iAutoJS-unsigned.ipa

@@ -1,0 +1,591 @@
+//
+//  SelfPairingController.swift
+//  iAutoJS 免电脑 6 位码自配对 (iOS 27+) 与免 VPN 纯软件隧道本机自激活控制器
+//
+
+import Combine
+import Darwin
+import Foundation
+import IAutoDeviceFFI
+import Network
+import UIKit
+import UserNotifications
+
+/// 触发并确认 iOS 本地网络权限的轻量 Bonjour 回环探针
+final class LocalNetworkPermissionProbe {
+    private var browser: NWBrowser?
+    private var listener: NWListener?
+    private let lock = NSLock()
+    private var completed = false
+    private let probeType = "_iautoprobe._tcp"
+
+    func requestPermission(timeout: TimeInterval = 25.0, completion: @escaping (Bool) -> Void) {
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+
+        let finish: (Bool) -> Void = { [weak self] ok in
+            guard let self = self else { return }
+            self.lock.lock()
+            let already = self.completed
+            self.completed = true
+            self.lock.unlock()
+            guard !already else { return }
+
+            self.browser?.cancel()
+            self.browser = nil
+            self.listener?.cancel()
+            self.listener = nil
+            DispatchQueue.main.async { completion(ok) }
+        }
+
+        let nwListener = try? NWListener(using: params)
+        nwListener?.service = NWListener.Service(name: "iAutoJSProbe", type: probeType)
+        nwListener?.newConnectionHandler = { $0.cancel() }
+        nwListener?.stateUpdateHandler = { state in
+            if case .failed = state { finish(false) }
+        }
+        self.listener = nwListener
+
+        let nwBrowser = NWBrowser(for: .bonjour(type: probeType, domain: nil), using: params)
+        nwBrowser.stateUpdateHandler = { state in
+            if case .failed = state { finish(false) }
+        }
+        nwBrowser.browseResultsChangedHandler = { results, _ in
+            if !results.isEmpty { finish(true) }
+        }
+        self.browser = nwBrowser
+
+        nwListener?.start(queue: .main)
+        nwBrowser.start(queue: .main)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+            finish(false)
+        }
+    }
+}
+
+/// 解析本机或同局域网广播的 _remoted._tcp / _remotepairing._tcp 服务地址与端口
+final class RemotedBonjourResolver: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+    struct Endpoint {
+        let host: String
+        let port: UInt16
+        let scopeId: UInt32
+        let serviceType: String
+    }
+
+    private var browsers: [NetServiceBrowser] = []
+    private var resolvingServices: [NetService] = []
+    private var finishBlock: ((Endpoint?) -> Void)?
+    private var finished = false
+
+    func discover(preferLocalIPv4: String, timeout: TimeInterval = 5.0, completion: @escaping (Endpoint?) -> Void) {
+        DispatchQueue.main.async {
+            self.finished = false
+            self.finishBlock = completion
+            self.browsers.removeAll()
+            self.resolvingServices.removeAll()
+
+            for type in ["_remoted._tcp.", "_remotepairing._tcp."] {
+                let b = NetServiceBrowser()
+                b.delegate = self
+                b.includesPeerToPeer = true
+                b.searchForServices(ofType: type, inDomain: "local.")
+                self.browsers.append(b)
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                self?.complete(with: nil)
+            }
+        }
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        service.delegate = self
+        service.includesPeerToPeer = true
+        resolvingServices.append(service)
+        service.resolve(withTimeout: 3.5)
+    }
+
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        guard !finished, sender.port > 0 else { return }
+        let defaultScope = if_nametoindex("en0")
+        var chosenHost: String?
+        var chosenScope: UInt32 = defaultScope
+
+        if let addrs = sender.addresses {
+            for data in addrs {
+                data.withUnsafeBytes { rawBuf in
+                    guard let base = rawBuf.baseAddress else { return }
+                    let family = base.assumingMemoryBound(to: sockaddr.self).pointee.sa_family
+                    if family == sa_family_t(AF_INET6) {
+                        let sin6 = base.assumingMemoryBound(to: sockaddr_in6.self).pointee
+                        var addr6 = sin6.sin6_addr
+                        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                        if inet_ntop(AF_INET6, &addr6, &buf, socklen_t(buf.count)) != nil {
+                            let ipStr = String(cString: buf)
+                            if !ipStr.isEmpty && ipStr != "::1" {
+                                chosenHost = ipStr
+                                if sin6.sin6_scope_id != 0 {
+                                    chosenScope = sin6.sin6_scope_id
+                                }
+                            }
+                        }
+                    } else if family == sa_family_t(AF_INET) && chosenHost == nil {
+                        let sin4 = base.assumingMemoryBound(to: sockaddr_in.self).pointee
+                        var addr4 = sin4.sin_addr
+                        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                        if inet_ntop(AF_INET, &addr4, &buf, socklen_t(buf.count)) != nil {
+                            let ipStr = String(cString: buf)
+                            if !ipStr.isEmpty {
+                                chosenHost = ipStr
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if chosenHost == nil, let hostName = sender.hostName, !hostName.isEmpty {
+            chosenHost = hostName.hasSuffix(".") ? String(hostName.dropLast()) : hostName
+        }
+
+        if let host = chosenHost {
+            complete(with: Endpoint(
+                host: host,
+                port: UInt16(sender.port),
+                scopeId: chosenScope,
+                serviceType: sender.type
+            ))
+        }
+    }
+
+    private func complete(with endpoint: Endpoint?) {
+        guard !finished else { return }
+        finished = true
+        for b in browsers { b.stop() }
+        for s in resolvingServices { s.stop() }
+        browsers.removeAll()
+        resolvingServices.removeAll()
+        let cb = finishBlock
+        finishBlock = nil
+        cb?(endpoint)
+    }
+}
+
+/// 免电脑自配对与本机自激活核心管理器
+final class SelfPairingController: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case waitingForSettings
+        case pinCodeReady(String)
+        case activating(String)
+        case paired(String)
+        case activated(String)
+        case failed(String)
+    }
+
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var hasRpPairingFile: Bool = false
+    @Published private(set) var hasLockdownPairingFile: Bool = false
+    @Published var manualEndpoint: String = ""
+
+    private weak var appController: AppController?
+    private var netService: NetService?
+    private var permissionProbe: LocalNetworkPermissionProbe?
+    private var bonjourResolver: RemotedBonjourResolver?
+    private var busy = false
+
+    init(appController: AppController? = nil) {
+        self.appController = appController
+        refreshPairingFileStatus()
+    }
+
+    func attach(appController: AppController) {
+        self.appController = appController
+        refreshPairingFileStatus()
+    }
+
+    static var pairingDirectoryURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("pairing", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static var rpPairingFilePath: String {
+        pairingDirectoryURL.appendingPathComponent("rp_pairing_file.plist").path
+    }
+
+    static var lockdownPairingFilePath: String {
+        pairingDirectoryURL.appendingPathComponent("lockdown_pairing.plist").path
+    }
+
+    func refreshPairingFileStatus() {
+        let fm = FileManager.default
+        let rpExists = fm.fileExistsAtPath(Self.rpPairingFilePath)
+        let ldExists = fm.fileExistsAtPath(Self.lockdownPairingFilePath)
+        DispatchQueue.main.async {
+            self.hasRpPairingFile = rpExists
+            self.hasLockdownPairingFile = ldExists
+        }
+    }
+
+    /// 导入外部配对文件数据 ("rp" 或 "lockdown")
+    @discardableResult
+    func importPairingFile(data: Data, kind: String) -> Bool {
+        let path = (kind == "lockdown") ? Self.lockdownPairingFilePath : Self.rpPairingFilePath
+        do {
+            try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+            refreshPairingFileStatus()
+            LogStore.shared.info("已成功导入配对文件 (\(kind)): \(path) (\(data.count) 字节)")
+            return true
+        } catch {
+            LogStore.shared.error("保存配对文件失败: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// 启动 iOS 27+ 免电脑 6 位码无线自配对
+    func startSixDigitPairing() {
+        guard !busy else { return }
+        busy = true
+        DispatchQueue.main.async { self.phase = .waitingForSettings }
+
+        // 请求通知权限，以便用户在『设置 › 开发者』页面时直接在顶部横幅看到 6 位配对码
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+
+        // 开启无声后台保活，确保切到系统设置页面时监听 socket 不被冻结
+        appController?.keepAliveManager.setBackgroundAudioEnabled(true)
+
+        let probe = LocalNetworkPermissionProbe()
+        self.permissionProbe = probe
+        LogStore.shared.info("正在请求本地网络权限并启动 iOS 27 6 位码自配对广播...")
+
+        probe.requestPermission(timeout: 20.0) { [weak self] granted in
+            guard let self = self else { return }
+            self.permissionProbe = nil
+            if !granted {
+                self.busy = false
+                let msg = "未获得本地网络权限，请在『设置 › 隐私与安全性 › 本地网络』中允许 iAutoJS"
+                LogStore.shared.error(msg)
+                DispatchQueue.main.async { self.phase = .failed(msg) }
+                return
+            }
+            self.launchRustPairHost()
+        }
+    }
+
+    private func launchRustPairHost() {
+        let outPath = Self.rpPairingFilePath
+        let retainedCtx = Unmanaged.passRetained(self).toOpaque()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var res = IAutoFFIResult()
+            let rc = "0.0.0.0".withCString { bindC in
+                "iAutoJS".withCString { nameC in
+                    "Mac17,7".withCString { modelC in
+                        outPath.withCString { outC in
+                            iauto_pair_run_host(
+                                bindC,
+                                0,
+                                nameC,
+                                modelC,
+                                outC,
+                                pairReadyTrampoline,
+                                pairPinTrampoline,
+                                retainedCtx,
+                                &res
+                            )
+                        }
+                    }
+                }
+            }
+
+            let devName = Self.readCStr(res.device_name)
+            let errText = Self.readCStr(res.error)
+            iauto_result_free(&res)
+            Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
+
+            DispatchQueue.main.async {
+                self.stopBonjourAdvertising()
+                self.busy = false
+                self.refreshPairingFileStatus()
+                if rc == 0 {
+                    let summary = devName.isEmpty ? "本机配对凭证已生成" : "\(devName) 配对成功"
+                    LogStore.shared.info("6 位码免电脑自配对成功！\(summary) -> \(outPath)")
+                    self.phase = .paired(summary)
+                    self.pushLocalNotification(
+                        id: "iauto.pair.done",
+                        title: "iAutoJS 配对成功",
+                        body: "已保存免电脑自激活凭证，现在可随时点击『一键本机自激活』！"
+                    )
+                } else {
+                    let msg = errText.isEmpty ? "配对未完成 (code=\(rc))" : errText
+                    LogStore.shared.warn("6 位码自配对结束: \(msg)")
+                    self.phase = .failed(msg)
+                }
+            }
+        }
+    }
+
+    /// 执行免电脑、免 VPN 本机自激活（优先走 RemotePairing 纯软件 CDTunnel，其次走传统 Lockdown）
+    func startOnDeviceSelfActivation() {
+        guard !busy else { return }
+        refreshPairingFileStatus()
+
+        if FileManager.default.fileExistsAtPath(Self.rpPairingFilePath) {
+            busy = true
+            DispatchQueue.main.async { self.phase = .activating("正在扫描本机 RemotePairing 服务...") }
+            LogStore.shared.info("开始免电脑本机自激活 (纯软件 CDTunnel，无需 VPN 扩展权限)...")
+
+            // 若用户手动填了 host:port，则直接使用
+            if let manual = parseManualEndpoint(manualEndpoint) {
+                runRpSelfActivation(host: manual.0, port: manual.1, scopeId: if_nametoindex("en0"))
+                return
+            }
+
+            let resolver = RemotedBonjourResolver()
+            self.bonjourResolver = resolver
+            resolver.discover(preferLocalIPv4: SelfRunnerBridge.localWiFiIPAddress(), timeout: 5.0) { [weak self] ep in
+                guard let self = self else { return }
+                self.bonjourResolver = nil
+                guard let ep = ep else {
+                    self.busy = false
+                    let msg = "未在局域网发现本机 _remoted._tcp 服务（请确认已连接 Wi-Fi 且开发者模式已开启）"
+                    LogStore.shared.warn(msg)
+                    DispatchQueue.main.async { self.phase = .failed(msg) }
+                    return
+                }
+                LogStore.shared.info("已发现本机服务 \(ep.serviceType) -> [\(ep.host)]:\(ep.port) (scope=\(ep.scopeId))")
+                DispatchQueue.main.async {
+                    self.phase = .activating("正在建立纯软件隧道并授权 PID...")
+                }
+                self.runRpSelfActivation(host: ep.host, port: ep.port, scopeId: ep.scopeId)
+            }
+            return
+        }
+
+        if FileManager.default.fileExistsAtPath(Self.lockdownPairingFilePath) {
+            busy = true
+            DispatchQueue.main.async { self.phase = .activating("正在通过 Lockdown 授权本机 PID...") }
+            runLockdownSelfActivation()
+            return
+        }
+
+        let msg = "尚未生成本机配对文件，请先点击『iOS 27 免电脑 6 位码配对』（或用电脑一键激活器激活）"
+        LogStore.shared.warn(msg)
+        DispatchQueue.main.async { self.phase = .failed(msg) }
+    }
+
+    private func runRpSelfActivation(host: String, port: UInt16, scopeId: UInt32) {
+        let pairPath = Self.rpPairingFilePath
+        let pid = UInt32(SelfRunnerBridge.currentProcessID())
+        let retainedCtx = Unmanaged.passRetained(self).toOpaque()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var res = IAutoFFIResult()
+            let rc = host.withCString { hostC in
+                pairPath.withCString { pathC in
+                    iauto_self_activate_rp(
+                        hostC,
+                        port,
+                        scopeId,
+                        pathC,
+                        pid,
+                        authorizedTrampoline,
+                        retainedCtx,
+                        &res
+                    )
+                }
+            }
+
+            let uuid = Self.readCStr(res.session_uuid)
+            let svcCount = res.rsd_service_count
+            let errText = Self.readCStr(res.error)
+            iauto_result_free(&res)
+            Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
+
+            DispatchQueue.main.async {
+                self.busy = false
+                if rc == 0 {
+                    let msg = "免电脑自激活成功 (RSD服务:\(svcCount), Session:\(uuid.prefix(8)))"
+                    LogStore.shared.info(msg)
+                    self.phase = .activated(msg)
+                } else {
+                    let msg = errText.isEmpty ? "本机自激活失败 (code=\(rc))" : errText
+                    LogStore.shared.error("本机自激活失败: \(msg)")
+                    self.phase = .failed(msg)
+                }
+            }
+        }
+    }
+
+    private func runLockdownSelfActivation() {
+        let pairPath = Self.lockdownPairingFilePath
+        let pid = UInt32(SelfRunnerBridge.currentProcessID())
+        let major = UInt8(Int(UIDevice.current.systemVersion.split(separator: ".").first ?? "16") ?? 16)
+        let host = parseManualEndpoint(manualEndpoint)?.0 ?? "127.0.0.1"
+        let port = parseManualEndpoint(manualEndpoint)?.1 ?? 62078
+        let retainedCtx = Unmanaged.passRetained(self).toOpaque()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var res = IAutoFFIResult()
+            let rc = host.withCString { hostC in
+                pairPath.withCString { pathC in
+                    iauto_self_activate_lockdown(
+                        hostC,
+                        port,
+                        pathC,
+                        pid,
+                        major,
+                        authorizedTrampoline,
+                        retainedCtx,
+                        &res
+                    )
+                }
+            }
+            let uuid = Self.readCStr(res.session_uuid)
+            let errText = Self.readCStr(res.error)
+            iauto_result_free(&res)
+            Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
+
+            DispatchQueue.main.async {
+                self.busy = false
+                if rc == 0 {
+                    let msg = "Lockdown 自激活成功 (Session:\(uuid.prefix(8)))"
+                    LogStore.shared.info(msg)
+                    self.phase = .activated(msg)
+                } else {
+                    let msg = errText.isEmpty ? "Lockdown 自激活失败" : errText
+                    LogStore.shared.error(msg)
+                    self.phase = .failed(msg)
+                }
+            }
+        }
+    }
+
+    // MARK: - Rust C 回调处理
+
+    fileprivate func handleReadyToAdvertise(serviceId: String, port: Int32, txt: [String: Data]) {
+        stopBonjourAdvertising()
+        let svc = NetService(
+            domain: "",
+            type: "_remotepairing-pairable-host._tcp.",
+            name: serviceId,
+            port: port
+        )
+        svc.includesPeerToPeer = true
+        svc.setTXTRecord(NetService.data(fromTXTRecord: txt))
+        svc.publish()
+        self.netService = svc
+        LogStore.shared.info("已发布配对广播 (\(serviceId.prefix(8)):\(port))，请前往『设置 › 开发者』点击 iAutoJS")
+    }
+
+    fileprivate func handlePinChallenge(_ pin: String) {
+        LogStore.shared.info("收到系统配对请求！6 位配对码: 【 \(pin) 】")
+        phase = .pinCodeReady(pin)
+        pushLocalNotification(
+            id: "iauto.pair.pin",
+            title: "iAutoJS 6位配对码：\(pin)",
+            body: "请在当前系统弹窗中直接输入 \(pin) 完成本机免电脑配对。"
+        )
+    }
+
+    /// 在 Rust testmanagerd DTX 会话存活期间同步执行进程内 dlopen 与 DaemonSession 握手
+    fileprivate func handleAuthorizedInProcess(sessionUUID: String) {
+        LogStore.shared.info("testmanagerd 已授权本机 PID！立即在进程内执行 XCTest 加载与握手 (UUID=\(sessionUUID))...")
+        _ = appController?.runXCTestLoadProbe(sessionUUID: sessionUUID)
+        _ = appController?.runDaemonSessionProbe()
+    }
+
+    private func stopBonjourAdvertising() {
+        netService?.stop()
+        netService = nil
+    }
+
+    private func parseManualEndpoint(_ raw: String) -> (String, UInt16)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let lastColon = trimmed.lastIndex(of: ":") {
+            var hostPart = String(trimmed[..<lastColon])
+            let portPart = String(trimmed[trimmed.index(after: lastColon)...])
+            if hostPart.hasPrefix("[") && hostPart.hasSuffix("]") {
+                hostPart = String(hostPart.dropFirst().dropLast())
+            }
+            if let p = UInt16(portPart), !hostPart.isEmpty {
+                return (hostPart, p)
+            }
+        }
+        return nil
+    }
+
+    private func pushLocalNotification(id: String, title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    func statusDictionary() -> [String: Any] {
+        let phaseText: String
+        var currentPin = ""
+        switch phase {
+        case .idle: phaseText = "idle"
+        case .waitingForSettings: phaseText = "waitingForSettings"
+        case .pinCodeReady(let pin):
+            phaseText = "pinCodeReady"
+            currentPin = pin
+        case .activating(let step): phaseText = "activating: \(step)"
+        case .paired(let msg): phaseText = "paired: \(msg)"
+        case .activated(let msg): phaseText = "activated: \(msg)"
+        case .failed(let err): phaseText = "failed: \(err)"
+        }
+        return [
+            "phase": phaseText,
+            "pin": currentPin,
+            "busy": busy,
+            "hasRpPairingFile": hasRpPairingFile,
+            "hasLockdownPairingFile": hasLockdownPairingFile,
+            "rpPath": Self.rpPairingFilePath
+        ]
+    }
+
+    fileprivate static func readCStr(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
+        guard let ptr = ptr else { return "" }
+        return String(cString: ptr)
+    }
+}
+
+private let pairReadyTrampoline: IAutoPairReadyCb = { ctx, serviceID, port, keys, vals, count in
+    guard let ctx = ctx, let serviceID = serviceID else { return }
+    let controller = Unmanaged<SelfPairingController>.fromOpaque(ctx).takeUnretainedValue()
+    let sid = String(cString: serviceID)
+    var txt: [String: Data] = [:]
+    if let keys = keys, let vals = vals {
+        for i in 0..<Int(count) {
+            guard let k = keys[i], let v = vals[i] else { continue }
+            txt[String(cString: k)] = Data(String(cString: v).utf8)
+        }
+    }
+    DispatchQueue.main.async {
+        controller.handleReadyToAdvertise(serviceId: sid, port: Int32(port), txt: txt)
+    }
+}
+
+private let pairPinTrampoline: IAutoPairPinCb = { pin, ctx in
+    guard let ctx = ctx, let pin = pin else { return }
+    let controller = Unmanaged<SelfPairingController>.fromOpaque(ctx).takeUnretainedValue()
+    let pinStr = String(cString: pin)
+    DispatchQueue.main.async {
+        controller.handlePinChallenge(pinStr)
+    }
+}
+
+private let authorizedTrampoline: IAutoAuthorizedCb = { uuidPtr, ctx in
+    guard let ctx = ctx, let uuidPtr = uuidPtr else { return }
+    let controller = Unmanaged<SelfPairingController>.fromOpaque(ctx).takeUnretainedValue()
+    let uuid = String(cString: uuidPtr)
+    controller.handleAuthorizedInProcess(sessionUUID: uuid)
+}

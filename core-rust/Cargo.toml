@@ -1,0 +1,27 @@
+[package]
+name = "iauto_idevice_ffi"
+version = "0.2.0"
+edition = "2021"
+description = "iAutoJS 跨版本协议与 iOS 27 免电脑 6 位码自激活 Rust C-FFI 静态库"
+
+[lib]
+name = "iauto_idevice_ffi"
+crate-type = ["staticlib"]
+
+[dependencies]
+idevice = { git = "https://github.com/jkcoxson/idevice.git", rev = "7bd551c16c6dd2e058740d85a2d9399a51a776e9", default-features = false, features = [
+  "remote_pairing",
+  "rsd",
+  "dvt",
+  "tunnel_tcp_stack",
+  "pair",
+  "tcp",
+  "aws-lc",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "fs", "time", "io-util"] }
+plist = "1.8"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
