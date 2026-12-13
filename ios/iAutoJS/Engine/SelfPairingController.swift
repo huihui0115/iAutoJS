@@ -462,9 +462,14 @@ final class SelfPairingController: ObservableObject {
         let major = UInt8(clamping: DeviceMetricsCache.shared.snapshot.iosMajorVersion)
         let manual = parseManualEndpoint(manualEndpoint)
         let wifiIP = SelfRunnerBridge.localWiFiIPAddress()
-        let candidates: [(String, UInt16)] = manual != nil
-            ? [manual!]
-            : (wifiIP != "127.0.0.1" ? [("127.0.0.1", 62078), (wifiIP, 62078)] : [("127.0.0.1", 62078)])
+        let candidates: [(String, UInt16)]
+        if let manualEp = manual {
+            candidates = [manualEp]
+        } else if wifiIP != "127.0.0.1" {
+            candidates = [("127.0.0.1", UInt16(62078)), (wifiIP, UInt16(62078))]
+        } else {
+            candidates = [("127.0.0.1", UInt16(62078))]
+        }
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
 
         DispatchQueue.global(qos: .userInitiated).async {
