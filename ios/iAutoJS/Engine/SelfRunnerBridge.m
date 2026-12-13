@@ -116,9 +116,8 @@
 /// 按依赖拓扑顺序返回需要预加载的开发者动态库与框架路径（兼容 iOS 15 - 27）
 + (NSArray<NSString *> *)orderedCandidateLibraries {
     return @[
-        // 1. iOS 17 - 27 底层支撑 dylib（必须在 XCTestCore 之前加载，解决 @rpath/lib_TestingInterop.dylib）
+        // 1. iOS 17 - 27 底层支撑 dylib（注意：绝对不能加载 libXCTestBundleInject.dylib，其构造函数会主动 exit()）
         @"/System/Developer/usr/lib/lib_TestingInterop.dylib",
-        @"/System/Developer/usr/lib/libXCTestBundleInject.dylib",
         @"/System/Developer/usr/lib/libXCTestSwiftSupport.dylib",
         @"/System/Developer/Library/PrivateFrameworks/DTXConnectionServices.framework/DTXConnectionServices",
         @"/System/Developer/Library/PrivateFrameworks/XCTAutomationSupport.framework/XCTAutomationSupport",
