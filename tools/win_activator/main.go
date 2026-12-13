@@ -83,11 +83,12 @@ func main() {
 	for {
 		fmt.Println()
 		fmt.Println("╔══════════════════════════════════════════════════════════╗")
-		fmt.Println("║        iAutoJS v0.4.0 Windows 一键激活与调试助手         ║")
+		fmt.Println("║     iAutoJS v0.5.0 Windows 一键激活与脚本包服务器助手    ║")
 		fmt.Println("╠══════════════════════════════════════════════════════════╣")
-		fmt.Println("║  [1] ⚡ 一键激活手机脱机自动化 (完成后即可直接拔线脱机)  ║")
+		fmt.Println("║  [1] ⚡ 一键激活手机脱机驱动 (自动写入杀后台重开自激活)  ║")
 		fmt.Println("║  [2] 💻 一键激活 + 打开电脑可视化 Web Studio (USB零延迟) ║")
-		fmt.Println("║  [3] 🔍 运行 Stage 0 完整真机底层协议体检报告            ║")
+		fmt.Println("║  [3] 📦 启动本机脚本包编号下载 & 云控测试服务器 (:9100)  ║")
+		fmt.Println("║  [4] 🔍 运行 Stage 0 完整真机底层协议体检报告            ║")
 		fmt.Println("║  [0] 退出程序                                            ║")
 		fmt.Println("╚══════════════════════════════════════════════════════════╝")
 		fmt.Print("请输入选项编号 (直接按回车默认执行 [1]): ")
@@ -104,6 +105,15 @@ func main() {
 		case "2":
 			runPythonActivator(root, "--open-studio")
 		case "3":
+			py := locatePython(root)
+			srv := filepath.Join(root, "tools", "cloud_server_demo.py")
+			cmd := exec.Command(py, srv)
+			cmd.Dir = root
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			cmd.Stdin = os.Stdin
+			_ = cmd.Run()
+		case "4":
 			py := locatePython(root)
 			probe := filepath.Join(root, "tools", "stage0_probe", "probe.py")
 			cmd := exec.Command(py, probe, "--mount")

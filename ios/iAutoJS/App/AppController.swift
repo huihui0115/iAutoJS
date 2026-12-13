@@ -1,13 +1,15 @@
 //
 //  AppController.swift
-//  iAutoJS v0.4.0 应用核心协调器（统一管理驱动、隔离式 JS 运行时、四重保活、内存自愈、免电脑自激活、本地 Web Studio 与自建云控底座）
+//  iAutoJS v0.5.0 应用核心协调器
+//  （冷启动全自动无感自激活、加密脚本包运行、跨 App 手机弹窗 Toast、四重保活、内存自愈、本地 Web Studio 与自建云控底座）
 //
 
 import Combine
 import Foundation
 import UIKit
+import UserNotifications
 
-final class AppController: ObservableObject {
+final class AppController: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     @Published private(set) var provisioningInfo: [String: Any] = [:]
     @Published private(set) var lastReportJSON: String = ""
     @Published private(set) var wifiIP: String = "127.0.0.1"
@@ -15,9 +17,11 @@ final class AppController: ObservableObject {
     @Published var autoKeepAliveWhenRunning: Bool = true
     @Published var loopIntervalSeconds: Int = 0
     @Published private(set) var isLoopingEnabled: Bool = false
+    @Published var inAppToastText: String? = nil
 
     let jsRuntime = JSRuntime(driver: InactiveProbeDriver())
     let scriptStore = ScriptStore()
+    let packageStore = PackageStore()
     let keepAliveManager = KeepAlivePiPManager()
     let pairingController = SelfPairingController()
     let cloudAgent = CloudAgent()
@@ -25,12 +29,17 @@ final class AppController: ObservableObject {
     private(set) var localServer: LocalServer!
 
     private var loopTimer: DispatchSourceTimer?
+    private var toastDismissWorkItem: DispatchWorkItem?
+    private var notificationAuthRequested = false
     private var cancellables = Set<AnyCancellable>()
 
-    init() {
+    override init() {
+        super.init()
         // 确保主线程设备指标缓存在第一时间初始化
         _ = DeviceMetricsCache.shared
         _ = MemoryAndDeviceMonitor.shared
+
+        UNUserNotificationCenter.current().delegate = self
 
         self.localServer = LocalServer(controller: self, port: 8900)
         self.jsRuntime.scriptStore = self.scriptStore
@@ -39,9 +48,12 @@ final class AppController: ObservableObject {
         self.pairingController.attach(appController: self)
         self.cloudAgent.attach(appController: self)
 
-        // 绑定 JSRuntime 与画中画悬浮窗状态联动
+        // 绑定 JSRuntime 画中画状态与手机弹窗 Toast 回调
         self.jsRuntime.onPiPStatusUpdate = { [weak self] banner in
             self?.keepAliveManager.updateStatusBanner(banner)
+        }
+        self.jsRuntime.onToastRequest = { [weak self] msg, banner, durationMs in
+            self?.showToast(message: msg, banner: banner, durationMs: durationMs)
         }
         self.keepAliveManager.isScriptRunningProvider = { [weak self] in
             self?.jsRuntime.isRunning ?? false
@@ -56,6 +68,11 @@ final class AppController: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
+        packageStore.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
         cloudAgent.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
@@ -63,11 +80,83 @@ final class AppController: ObservableObject {
 
         refreshDeviceState()
         localServer.start()
+
+        // 杀后台重进 App 全自动无感自激活（检测到已保存的配对凭证时 0.85s 后自动后台静默激活驱动）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
+            self?.attemptAutoSelfActivationOnLaunch()
+        }
     }
 
     deinit {
         loopTimer?.cancel()
     }
+
+    /// 冷启动检测到本机已有配对凭证时，自动静默执行本机自激活，无需用户再次点激活按钮
+    func attemptAutoSelfActivationOnLaunch() {
+        pairingController.refreshPairingFileStatus()
+        guard !jsRuntime.driver.isActive, pairingController.hasAnyPairingCredential else { return }
+        LogStore.shared.info("检测到本机已存激活配对凭证，正在后台静默自动激活原生节点驱动...")
+        pairingController.startOnDeviceSelfActivation(silentAuto: true)
+    }
+
+    // MARK: - 手机弹窗 Toast（应用内底部安卓风气泡 + 跨 App 顶部原生胶囊横幅通知）
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        if notification.request.identifier == "iauto.live.toast" {
+            // 在 iAutoJS 自己的前台界面已展示底部安卓风悬浮胶囊，不重复叠顶部通知
+            completionHandler([])
+        } else {
+            completionHandler([.banner, .list, .sound])
+        }
+    }
+
+    func showToast(message: String, banner: Bool = true, durationMs: Int = 2500) {
+        let sec = max(1.0, Double(durationMs) / 1000.0)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.toastDismissWorkItem?.cancel()
+            self.inAppToastText = message
+
+            let work = DispatchWorkItem { [weak self] in
+                self?.inAppToastText = nil
+            }
+            self.toastDismissWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + sec, execute: work)
+
+            let isBackground = (UIApplication.shared.applicationState != .active)
+            if banner && isBackground {
+                self.deliverTopBannerToast(message: message, clearAfterSec: max(2.2, sec))
+            } else if banner && !self.notificationAuthRequested {
+                // 首次在前台调用 toast 时预申请一次横幅通知权限，确保切入 TikTok 后台后可弹出顶部胶囊
+                self.notificationAuthRequested = true
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+            }
+        }
+    }
+
+    private func deliverTopBannerToast(message: String, clearAfterSec: Double) {
+        let center = UNUserNotificationCenter.current()
+        if !notificationAuthRequested {
+            notificationAuthRequested = true
+            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+        let content = UNMutableNotificationContent()
+        content.title = "iAutoJS"
+        content.body = message
+        let req = UNNotificationRequest(identifier: "iauto.live.toast", content: content, trigger: nil)
+        center.add(req, withCompletionHandler: nil)
+
+        // 自动清理通知中心记录，绝不在下拉通知栏堆积历史气泡
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + clearAfterSec + 0.8) {
+            center.removeDeliveredNotifications(withIdentifiers: ["iauto.live.toast"])
+        }
+    }
+
+    // MARK: - 设备状态与全量快照
 
     func refreshDeviceState() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -86,7 +175,7 @@ final class AppController: ObservableObject {
             }
             let gta = (prov["getTaskAllow"] as? Bool) ?? false
             let parsed = (prov["parsed"] as? Bool) ?? false
-            LogStore.shared.info("状态已刷新 | PID=\(SelfRunnerBridge.currentProcessID()) | \(snap.hardwareMachine) iOS \(snap.systemVersion) | RAM=\(Int(snap.totalRAMMB))MB | IP=\(ip) | get-task-allow=\(parsed ? String(gta) : "未解析")")
+            LogStore.shared.info("状态已刷新 | PID=\(SelfRunnerBridge.currentProcessID()) | \(snap.humanModelName) (\(snap.hardwareMachine)) iOS \(snap.systemVersion) | RAM=\(Int(snap.totalRAMMB))MB | IP=\(ip) | get-task-allow=\(parsed ? String(gta) : "未解析")")
         }
     }
 
@@ -95,15 +184,19 @@ final class AppController: ObservableObject {
         let snap = DeviceMetricsCache.shared.snapshot
         let mapper = CoordinateMapper(screenWidthPt: snap.widthPt, screenHeightPt: snap.heightPt, scale: snap.scale)
         let drv = jsRuntime.driver
+        let vpnInfo = SelfRunnerBridge.detectVPNStatus()
 
         return [
-            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0",
+            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0",
             "bundleId": Bundle.main.bundleIdentifier ?? "",
             "pid": Int(SelfRunnerBridge.currentProcessID()),
             "model": snap.model,
+            "modelName": snap.humanModelName,
             "machine": snap.hardwareMachine,
+            "hasHomeButton": snap.hasPhysicalHomeButton,
             "systemVersion": snap.systemVersion,
             "totalRAMMB": snap.totalRAMMB,
+            "freeDiskMB": SelfRunnerBridge.freeDiskSpaceMB(),
             "isLowMemoryDevice": snap.isLowMemoryDevice,
             "widthPt": mapper.screenWidthPt,
             "heightPt": mapper.screenHeightPt,
@@ -112,15 +205,19 @@ final class AppController: ObservableObject {
             "pixelHeight": mapper.pixelHeight,
             "wifiIP": SelfRunnerBridge.localWiFiIPAddress(),
             "httpPort": Int(localServer.port),
+            "vpn": vpnInfo,
             "driverName": drv.name,
             "driverActive": drv.isActive,
             "jsRunning": jsRuntime.isRunning,
             "activeScriptName": jsRuntime.activeScriptName,
+            "installedPackages": packageStore.packages.map { $0.toDictionary() },
+            "packageServerURL": packageStore.packageServerBaseURL,
             "keepAliveActive": keepAliveManager.isBackgroundAudioActive,
             "locationKeepAliveActive": keepAliveManager.isLocationKeepAliveActive,
             "pipActive": keepAliveManager.isPiPActive,
             "pipStatus": keepAliveManager.statusBanner,
             "foregroundApp": SelfRunnerBridge.foregroundApplicationSummary(),
+            "foregroundAppInfo": SelfRunnerBridge.foregroundApplicationInfo(),
             "health": MemoryAndDeviceMonitor.shared.healthDictionary(),
             "cloud": cloudAgent.statusDictionary(),
             "pairing": pairingController.statusDictionary(),
@@ -128,17 +225,92 @@ final class AppController: ObservableObject {
         ]
     }
 
-    // MARK: - 脚本运行与定时循环调度
+    // MARK: - 单脚本、已安装加密脚本包、局域网开发工程直发运行与定时调度
 
     @discardableResult
-    func runScript(code: String, name: String, completion: ((Bool, String?) -> Void)? = nil) -> Bool {
+    func runScript(
+        code: String,
+        name: String,
+        packageContext: JSExecutionPackageContext? = nil,
+        completion: ((Bool, String?) -> Void)? = nil
+    ) -> Bool {
         if autoKeepAliveWhenRunning && !keepAliveManager.isBackgroundAudioActive {
             keepAliveManager.setBackgroundAudioEnabled(true)
         }
-        return jsRuntime.run(code: code, name: name, completion: completion)
+        return jsRuntime.run(code: code, name: name, packageContext: packageContext, completion: completion)
     }
 
-    func startLoopingSelectedScript(intervalSeconds: Int) {
+    /// 运行手机上已安装（按编号下载）的加密脚本包
+    @discardableResult
+    func runInstalledPackage(
+        code: String,
+        overrideUIConfig: [String: Any]? = nil,
+        completion: ((Bool, String?) -> Void)? = nil
+    ) -> (Bool, String?) {
+        switch packageStore.prepareExecutionContext(forCode: code, overrideUIConfig: overrideUIConfig) {
+        case .success(let prepared):
+            DispatchQueue.main.async {
+                self.packageStore.selectedPackageCode = code
+            }
+            let started = runScript(
+                code: prepared.entrySource,
+                name: prepared.displayName,
+                packageContext: prepared.context,
+                completion: completion
+            )
+            return (started, started ? nil : "已有任务正在运行")
+        case .failure(let err):
+            LogStore.shared.error("启动脚本包 #\(code) 失败: \(err.localizedDescription)")
+            completion?(false, err.localizedDescription)
+            return (false, err.localizedDescription)
+        }
+    }
+
+    /// 供电脑 VS Code 在开发期直接将工程文件夹（多 JS 模块 + images + ui 默认值）发送到手机内存运行（零源码落盘，不可在手机编辑）
+    func runDebugProjectPayload(_ payload: [String: Any]) -> (Bool, String?) {
+        guard let modules = payload["modules"] as? [String: String], !modules.isEmpty else {
+            return (false, "工程内未找到任何 JS 模块文件")
+        }
+        let proj = (payload["project"] as? [String: Any]) ?? payload
+        let codeId = (proj["code"] as? String) ?? "dev"
+        let name = (proj["name"] as? String) ?? "VSCode工程调试"
+        let mainEntry = (proj["main"] as? String) ?? "src/main.js"
+        let uiCfg = (payload["uiConfig"] as? [String: Any]) ?? [:]
+        let imagesMap = (payload["imagesBase64"] as? [String: String]) ?? [:]
+
+        // 将找图小图写入临时缓存目录 Caches/iauto_dev_debug/images/（不落盘任何 JS 代码！）
+        let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let debugPkgDir = cachesDir.appendingPathComponent("iauto_dev_debug", isDirectory: true)
+        let debugImgDir = debugPkgDir.appendingPathComponent("images", isDirectory: true)
+        try? FileManager.default.removeItem(at: debugImgDir)
+        if !imagesMap.isEmpty {
+            try? FileManager.default.createDirectory(at: debugImgDir, withIntermediateDirectories: true)
+            for (imgRel, b64) in imagesMap {
+                let normRel = imgRel.hasPrefix("images/") ? imgRel : "images/\(imgRel)"
+                if let dest = PackageStore.resolveSafeFileInPackage(pkgDir: debugPkgDir, relativePath: normRel),
+                   let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
+                    try? FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? data.write(to: dest, options: .atomic)
+                }
+            }
+        }
+
+        let execCtx = JSExecutionPackageContext(
+            packageCode: codeId,
+            packageDirURL: debugPkgDir,
+            entryModule: mainEntry,
+            inMemoryModules: modules,
+            uiConfig: uiCfg
+        )
+        guard let entrySource = modules[mainEntry] ?? execCtx.resolveModuleCode(mainEntry) else {
+            return (false, "工程中未找到入口模块: \(mainEntry)")
+        }
+
+        let started = runScript(code: entrySource, name: "[调试] \(name)", packageContext: execCtx)
+        return (started, started ? nil : "手机端已有脚本正在运行，请先停止")
+    }
+
+    func startLoopingSelectedPackage(intervalSeconds: Int) {
         stopLoopTimerOnly()
         let sec = max(5, intervalSeconds)
         DispatchQueue.main.async {
@@ -148,13 +320,16 @@ final class AppController: ObservableObject {
         if !keepAliveManager.isBackgroundAudioActive {
             keepAliveManager.setBackgroundAudioEnabled(true)
         }
-        LogStore.shared.info("已开启定时循环任务：每 \(sec) 秒自动检查并运行当前选中脚本")
+        LogStore.shared.info("已开启定时循环任务：每 \(sec) 秒自动检查并运行当前选中的脚本包")
 
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + 0.2, repeating: .seconds(sec))
         timer.setEventHandler { [weak self] in
             guard let self = self, !self.jsRuntime.isRunning else { return }
-            if let script = self.scriptStore.selectedScript {
+            let targetCode = self.packageStore.selectedPackageCode
+            if !targetCode.isEmpty {
+                _ = self.runInstalledPackage(code: targetCode)
+            } else if let script = self.scriptStore.selectedScript {
                 _ = self.runScript(code: script.code, name: script.name)
             }
         }
@@ -287,12 +462,6 @@ final class AppController: ObservableObject {
                 "count": items.count,
                 "items": items.map { $0.toDictionary() }
             ])
-        }
-    }
-
-    func runBuiltinJSSelfTest() {
-        if let first = scriptStore.scripts.first {
-            _ = runScript(code: first.code, name: first.name)
         }
     }
 

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v0.4.0 电脑端核心通信与编排客户端 (供 CLI / MCP Server / VS Code 插件共同调用)
+iAutoJS v0.5.0 电脑端核心通信与编排客户端 (供 CLI / MCP Server / VS Code 插件共同调用)
 支持：
 1. Wi-Fi 无线直连 & USB 自动端口转发双通道真实 HTTP 存活探测与无感切换；
-2. 本地 require('./...') / require('../...') 模块依赖 + findImage/clickImage 小图模板自动同步；
-3. AI 高密度原生无障碍节点树摘要压缩。
+2. 多文件工程局域网直发手机内存运行 (`/api/project/debug-run`) 与加密脚本包安装 (`/api/packages/install`)；
+3. 本地 require('./...') / require('../...') 模块依赖 + findImage/clickImage/clickImageRandom 小图模板自动同步；
+4. AI 高密度原生无障碍节点树摘要压缩。
 """
 
 import base64
@@ -285,7 +286,7 @@ class IAutoClient:
 
         req_pattern = re.compile(r"""require\(\s*['"]((?:\./|\.\./)[^'"]+)['"]\s*\)""")
         img_pattern = re.compile(
-            r"""(?:findImage|findAllImages|existsImage|waitImage|clickImage)\(\s*['"]([^'"]+)['"]"""
+            r"""(?:findImage|findAllImages|existsImage|waitImage|clickImage|clickImageRandom)\(\s*['"]([^'"]+)['"]"""
         )
 
         def _try_sync_template(img_ref: str, caller_dir: Path) -> None:
@@ -394,6 +395,31 @@ class IAutoClient:
         if region and len(region) >= 4:
             payload["region"] = region[:4]
         return self.request_json("POST", "/api/vision/find-image", payload)
+
+    # ---------------- v0.5.0 多文件工程直发调试与加密脚本包接口 ----------------
+
+    def run_debug_project(self, payload: Dict[str, Any], clear_logs_first: bool = False) -> Dict[str, Any]:
+        if clear_logs_first:
+            self.request_json("POST", "/api/logs/clear")
+        return self.request_json("POST", "/api/project/debug-run", payload, timeout=30)
+
+    def install_package_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self.request_json("POST", "/api/packages/install", payload, timeout=35)
+
+    def list_installed_packages(self) -> Dict[str, Any]:
+        return self.request_json("GET", "/api/packages", timeout=10)
+
+    def run_installed_package(self, code: str, ui_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"code": code}
+        if ui_config is not None:
+            body["uiConfig"] = ui_config
+        return self.request_json("POST", "/api/packages/run", body, timeout=15)
+
+    def download_package_on_device(self, code: str, server_url: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"code": code}
+        if server_url:
+            body["serverURL"] = server_url
+        return self.request_json("POST", "/api/packages/download", body, timeout=45)
 
 
 def format_compact_ui_tree(raw_nodes: List[Dict[str, Any]], max_items: int = 140) -> List[str]:

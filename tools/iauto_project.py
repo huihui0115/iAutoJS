@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+iAutoJS v0.5.0 多文件脚本工程脚手架、局域网直发载荷组装与 IAPKG1 加密脚本包打包器
+打包后的脚本文件夹 build/<编号>/ 可直接放到任意 HTTP 服务器或本机 server_packages/<编号>/ 下，
+供手机端 iAutoJS 输入编号一键下载运行（手机端无明文 JS，且不可查看或编辑打包脚本源码）。
+"""
+
+import base64
+import datetime
+import hashlib
+import json
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+TYPES_DTS_PATH = PROJECT_ROOT / "types" / "iauto.d.ts"
+DEFAULT_SERVER_PACKAGES_DIR = PROJECT_ROOT / "server_packages"
+
+BUNDLE_MAGIC = b"IAPKG1"
+MASTER_SEED = "IAUTOJS_PKG_V1_KEY_2026"
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def sanitize_package_code(raw_code: str) -> str:
+    clean = str(raw_code or "").strip()
+    if not clean or len(clean) > 48 or not re.match(r"^[A-Za-z0-9_-]+$", clean):
+        raise ValueError(f"无效的脚本包编号 '{raw_code}'（仅允许字母、数字、下划线或连字符，如 1001）")
+    return clean
+
+
+def strip_js_comments_safe(code: str) -> str:
+    """安全剥离 JS 注释（完整保留字符串与正则/模板字面量内容），减小打包体积并提高逆向门槛"""
+    pattern = re.compile(
+        r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(/\*[\s\S]*?\*/|//[^\r\n]*)"""
+    )
+    stripped = pattern.sub(lambda m: m.group(1) if m.group(1) else "", code)
+    lines = [ln.rstrip() for ln in stripped.splitlines()]
+    compact = "\n".join(ln for ln in lines if ln.strip())
+    return compact + "\n"
+
+
+def xor_stream_transform(payload: bytes, code: str) -> bytes:
+    """与 iOS 端 PackageStore.swift 100% 字节级对称的 SHA256-CTR 流变换"""
+    total = len(payload)
+    if total == 0:
+        return b""
+    out = bytearray(total)
+    offset = 0
+    block_idx = 0
+    while offset < total:
+        seed = f"{MASTER_SEED}:{code}:{block_idx}".encode("utf-8")
+        key_block = hashlib.sha256(seed).digest()
+        chunk = min(32, total - offset)
+        for i in range(chunk):
+            out[offset + i] = payload[offset + i] ^ key_block[i]
+        offset += chunk
+        block_idx += 1
+    return bytes(out)
+
+
+def encrypt_bundle_iaenc(main_entry: str, modules: Dict[str, str], code: str) -> bytes:
+    safe_code = sanitize_package_code(code)
+    body_obj = {
+        "format": 1,
+        "main": main_entry,
+        "modules": modules,
+    }
+    plain_bytes = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return BUNDLE_MAGIC + xor_stream_transform(plain_bytes, safe_code)
+
+
+def decrypt_bundle_iaenc(data: bytes, code: str) -> Tuple[str, Dict[str, str]]:
+    safe_code = sanitize_package_code(code)
+    if len(data) <= len(BUNDLE_MAGIC) or data[: len(BUNDLE_MAGIC)] != BUNDLE_MAGIC:
+        raise ValueError("无效的 bundle.iaenc 文件头")
+    plain_bytes = xor_stream_transform(data[len(BUNDLE_MAGIC) :], safe_code)
+    obj = json.loads(plain_bytes.decode("utf-8"))
+    modules = obj.get("modules")
+    if not isinstance(modules, dict) or not modules:
+        raise ValueError("bundle.iaenc 解密失败或包编号不匹配")
+    return str(obj.get("main") or "src/main.js"), modules
+
+
+def init_project_folder(
+    folder_path: Path,
+    code: str = "1001",
+    name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    载入或初始化一个脚本工程文件夹：
+    若文件夹为空或缺少标准目录结构，自动创建：
+    - project.json  (工程配置与服务器下载编号)
+    - src/          (多 JS 代码模块目录：main.js + tasks/ + utils/)
+    - images/       (找图小图 PNG 存放目录)
+    - ui/ui.json    (手机端可视化参数设置界面定义)
+    - jsconfig.json (VS Code 全量 API 中文智能提示关联)
+    已存在的文件绝不覆盖！
+    """
+    folder = Path(folder_path).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    safe_code = sanitize_package_code(code)
+    proj_name = (name or folder.name or f"脚本工程_{safe_code}").strip()
+
+    created_files: List[str] = []
+
+    src_dir = folder / "src"
+    tasks_dir = src_dir / "tasks"
+    utils_dir = src_dir / "utils"
+    images_dir = folder / "images"
+    ui_dir = folder / "ui"
+
+    for d in (src_dir, tasks_dir, utils_dir, images_dir, ui_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    proj_json_path = folder / "project.json"
+    if not proj_json_path.exists():
+        proj_meta = {
+            "code": safe_code,
+            "name": proj_name,
+            "version": "1.0.0",
+            "description": "多文件模块化 iOS 自动化脚本工程",
+            "main": "src/main.js",
+        }
+        proj_json_path.write_text(json.dumps(proj_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        created_files.append("project.json")
+
+    ui_json_path = ui_dir / "ui.json"
+    if not ui_json_path.exists() and not (folder / "ui.json").exists():
+        default_ui = {
+            "title": f"{proj_name} 参数设置",
+            "subtitle": "修改下方参数后点击『保存配置并立即启动』即可生效",
+            "items": [
+                {
+                    "type": "select",
+                    "key": "country",
+                    "label": "目标代理国家",
+                    "options": ["US", "GB", "JP", "DE", "SG"],
+                    "default": "US",
+                },
+                {
+                    "type": "number",
+                    "key": "maxCount",
+                    "label": "刷视频总条数",
+                    "default": 25,
+                    "min": 1,
+                    "max": 500,
+                },
+                {
+                    "type": "number",
+                    "key": "likeRate",
+                    "label": "随机点赞概率 (0~1)",
+                    "default": 0.15,
+                },
+                {
+                    "type": "switch",
+                    "key": "autoVpn",
+                    "label": "未开 VPN 时自动连接 VPN",
+                    "default": True,
+                },
+                {
+                    "type": "switch",
+                    "key": "launchTikTok",
+                    "label": "自检完成后自动启动 TikTok",
+                    "default": False,
+                },
+                {
+                    "type": "text",
+                    "key": "keyword",
+                    "label": "搜索关键词",
+                    "default": "fitness",
+                    "placeholder": "留空则直接刷推荐流",
+                },
+                {
+                    "type": "textarea",
+                    "key": "commentTpl",
+                    "label": "随机评论 Spintax 话术",
+                    "default": "{Awesome|Great|Nice} {video|clip}! {🔥|❤️|👏}",
+                },
+            ],
+        }
+        ui_json_path.write_text(json.dumps(default_ui, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        created_files.append("ui/ui.json")
+
+    # 若工程中还没有任何 .js 文件，自动生成清晰的多文件拆分模板
+    existing_js = [p for p in folder.rglob("*.js") if "build" not in p.parts and "node_modules" not in p.parts]
+    if not existing_js:
+        main_js = src_dir / "main.js"
+        env_js = utils_dir / "env.js"
+        task_js = tasks_dir / "warmup.js"
+
+        main_js.write_text(
+            """// 主入口文件：负责读取手机 UI 界面参数并串联各个业务子模块
+const { prepareDeviceEnv } = require("./utils/env");
+const { runWarmupTask } = require("./tasks/warmup");
+
+// 1. 读取用户在手机参数界面 (ui/ui.json) 填写的配置
+const cfg = ui.getConfig();
+toast("脚本已启动 · 机型: " + getDeviceModel());
+log("[Main] 当前运行配置:", JSON.stringify(cfg));
+
+// 2. 执行环境、保活与 VPN 检查
+prepareDeviceEnv(cfg);
+
+// 3. 执行主业务模块
+runWarmupTask(cfg);
+""",
+            encoding="utf-8",
+        )
+
+        env_js.write_text(
+            """// 环境检查与防杀后台子模块 (src/utils/env.js)
+exports.prepareDeviceEnv = function (cfg) {
+  // 开启苹果 7 双重防杀后台保活
+  keepAlive({ audio: true, location: true });
+  setOcrLang(["en-US"]);
+  setOcrMode("fast");
+
+  log("[Env] 手机型号:", getDeviceModel(), "| 剩余空间:", device.freeDiskMB(), "MB");
+  log("[Env] 当前前台包名:", currentApp(), "| VPN 状态:", isVpnActive());
+
+  if (cfg.autoVpn && !isVpnActive()) {
+    toast("检测到 VPN 未连接，正在自动开启 VPN...");
+    vpnOn();
+  }
+};
+""",
+            encoding="utf-8",
+        )
+
+        task_js.write_text(
+            """// 核心自动化业务子模块 (src/tasks/warmup.js)
+exports.runWarmupTask = function (cfg) {
+  tiktok.autoGuard();
+
+  // 启动一个后台子线程并发执行状态监控或素材预准备
+  const bgWorker = threads.start(function () {
+    threads.setShared("workerStartedAt", Date.now());
+    log("[子线程] 后台并发工作线程已就绪");
+  });
+  if (bgWorker) bgWorker.join(1500);
+
+  if (!cfg.launchTikTok) {
+    toast("多模块工程调通！(可在 UI 参数中开启自动启动 TikTok)");
+    return;
+  }
+
+  ensureCountry(cfg.country || "US");
+  startApp("tiktok", 3500);
+
+  const total = Math.max(1, Number(cfg.maxCount || 20));
+  for (let i = 1; i <= total && !isStopped(); i++) {
+    toast("正在刷第 " + i + "/" + total + " 条视频");
+    tiktok.watch(6, 14);
+    if (chance(Number(cfg.likeRate || 0.15))) {
+      tiktok.like();
+    }
+    tiktok.next();
+
+    // 检测 30 秒内页面是否有变化，防黑屏卡死
+    if (!waitPageChange(30000)) {
+      toast("页面 30 秒无变化，正在重启 TikTok！");
+      restartApp("tiktok", 3500);
+    }
+  }
+  toast("全部任务执行完成！");
+};
+""",
+            encoding="utf-8",
+        )
+        created_files.extend(["src/main.js", "src/utils/env.js", "src/tasks/warmup.js"])
+
+    img_readme = images_dir / "README.txt"
+    if not any(images_dir.iterdir()):
+        img_readme.write_text(
+            "将找图用的 .png 小图放入此 images/ 文件夹中。\n"
+            "在任意 JS 代码中可直接写：\n"
+            "  clickImageRandom('like_btn.png', 3000);\n"
+            "打包脚本时，此目录下的图片会自动随包封装。\n",
+            encoding="utf-8",
+        )
+        created_files.append("images/README.txt")
+
+    jsconfig_path = folder / "jsconfig.json"
+    if not jsconfig_path.exists():
+        dts_posix = TYPES_DTS_PATH.as_posix()
+        jscfg = {
+            "compilerOptions": {
+                "target": "ES2021",
+                "module": "commonjs",
+                "checkJs": False,
+                "allowJs": True,
+            },
+            "include": ["src/**/*.js", "*.js", dts_posix],
+            "exclude": ["build", "node_modules"],
+        }
+        jsconfig_path.write_text(json.dumps(jscfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        created_files.append("jsconfig.json")
+
+    proj_data = json.loads(proj_json_path.read_text(encoding="utf-8"))
+    return {
+        "folder": str(folder),
+        "project": proj_data,
+        "createdFiles": created_files,
+    }
+
+
+def _collect_project_assets(folder_path: Path) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, str], Dict[str, Path]]:
+    folder = Path(folder_path).resolve()
+    proj_file = folder / "project.json"
+    if not proj_file.is_file():
+        raise FileNotFoundError(f"未找到工程配置文件: {proj_file}（请先载入或初始化工程文件夹）")
+
+    proj = json.loads(proj_file.read_text(encoding="utf-8"))
+    code = sanitize_package_code(proj.get("code", "1001"))
+    proj["code"] = code
+    main_rel = str(proj.get("main") or "src/main.js").replace("\\", "/").lstrip("./")
+    proj["main"] = main_rel
+
+    # 读取 ui/ui.json 或根目录 ui.json
+    ui_obj: Dict[str, Any] = {"title": proj.get("name", f"脚本 #{code}"), "items": []}
+    for ui_cand in (folder / "ui" / "ui.json", folder / "ui.json"):
+        if ui_cand.is_file():
+            ui_obj = json.loads(ui_cand.read_text(encoding="utf-8"))
+            break
+
+    # 收集工程内所有 .js 模块（排除 build / dist / node_modules / .git）
+    excluded_roots = {"build", "dist", "node_modules", ".git", ".iauto", ".vscode"}
+    modules: Dict[str, str] = {}
+    for js_file in sorted(folder.rglob("*.js")):
+        rel_parts = js_file.relative_to(folder).parts
+        if any(p in excluded_roots for p in rel_parts):
+            continue
+        rel_posix = js_file.relative_to(folder).as_posix()
+        modules[rel_posix] = js_file.read_text(encoding="utf-8")
+
+    if not modules:
+        raise ValueError(f"工程文件夹 {folder} 中没有任何 .js 代码文件")
+    if main_rel not in modules:
+        if f"src/{main_rel}" in modules:
+            proj["main"] = f"src/{main_rel}"
+        else:
+            raise FileNotFoundError(f"工程未找到入口 JS 文件 '{main_rel}'（现有模块: {list(modules.keys())}）")
+
+    # 收集 images/ 下的所有图片资源
+    image_files: Dict[str, Path] = {}
+    images_dir = folder / "images"
+    if images_dir.is_dir():
+        for img_p in sorted(images_dir.rglob("*")):
+            if img_p.is_file() and img_p.suffix.lower() in IMAGE_EXTENSIONS:
+                rel_img = "images/" + img_p.relative_to(images_dir).as_posix()
+                image_files[rel_img] = img_p
+
+    return proj, ui_obj, modules, image_files
+
+
+def extract_default_ui_config(ui_obj: Dict[str, Any]) -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {}
+    for item in ui_obj.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        ftype = str(item.get("type") or "text").lower()
+        key = str(item.get("key") or "").strip()
+        if not key or ftype == "label":
+            continue
+        if "default" in item:
+            cfg[key] = item["default"]
+        elif ftype == "switch":
+            cfg[key] = False
+        elif ftype == "number":
+            cfg[key] = 0
+        elif ftype == "select":
+            opts = item.get("options") or []
+            cfg[key] = opts[0] if opts else ""
+        else:
+            cfg[key] = ""
+    return cfg
+
+
+def build_debug_payload(folder_path: Path) -> Dict[str, Any]:
+    """组装开发期局域网/USB 直发手机内存运行的载荷（多 JS + images + ui 默认参数）"""
+    folder = Path(folder_path).resolve()
+    proj, ui_obj, modules, image_files = _collect_project_assets(folder)
+    ui_cfg = extract_default_ui_config(ui_obj)
+
+    # 若工程根目录有 debug_config.json 可覆盖本地调试参数
+    dbg_cfg_file = folder / "debug_config.json"
+    if dbg_cfg_file.is_file():
+        try:
+            ui_cfg.update(json.loads(dbg_cfg_file.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+
+    images_b64: Dict[str, str] = {}
+    for rel_img, img_p in image_files.items():
+        images_b64[rel_img] = base64.b64encode(img_p.read_bytes()).decode("ascii")
+
+    return {
+        "project": proj,
+        "modules": modules,
+        "imagesBase64": images_b64,
+        "uiConfig": ui_cfg,
+    }
+
+
+def pack_project_folder(
+    folder_path: Path,
+    out_root: Optional[Path] = None,
+    sync_to_local_server: bool = True,
+) -> Dict[str, Any]:
+    """
+    将多文件工程打包为可放到服务器供手机输编号下载的加密脚本文件夹：
+      <folder>/build/<编号>/
+        ├── manifest.json
+        ├── ui.json
+        ├── bundle.iaenc   (所有 JS 模块剥离注释后合并并经 IAPKG1 SHA256 流加密，无明文源码)
+        └── images/...
+    """
+    folder = Path(folder_path).resolve()
+    proj, ui_obj, raw_modules, image_files = _collect_project_assets(folder)
+    code = proj["code"]
+    main_entry = proj["main"]
+
+    compact_modules = {k: strip_js_comments_safe(v) for k, v in raw_modules.items()}
+    encrypted_bytes = encrypt_bundle_iaenc(main_entry=main_entry, modules=compact_modules, code=code)
+
+    # 原地自校验解密，确保 100% 无损一致
+    dec_main, dec_mods = decrypt_bundle_iaenc(encrypted_bytes, code=code)
+    if dec_main != main_entry or set(dec_mods.keys()) != set(compact_modules.keys()):
+        raise RuntimeError("bundle.iaenc 打包自校验未通过")
+
+    target_root = Path(out_root).resolve() if out_root else (folder / "build")
+    pkg_out_dir = target_root / code
+    if pkg_out_dir.exists():
+        shutil.rmtree(pkg_out_dir)
+    pkg_out_dir.mkdir(parents=True, exist_ok=True)
+
+    file_list: List[str] = ["ui.json", "bundle.iaenc"]
+    (pkg_out_dir / "bundle.iaenc").write_bytes(encrypted_bytes)
+    (pkg_out_dir / "ui.json").write_text(json.dumps(ui_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    for rel_img, src_img_path in image_files.items():
+        dest_img = pkg_out_dir / rel_img
+        dest_img.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_img_path, dest_img)
+        file_list.append(rel_img)
+
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    manifest = {
+        "formatVersion": 1,
+        "code": code,
+        "name": str(proj.get("name") or f"脚本 #{code}"),
+        "version": str(proj.get("version") or "1.0.0"),
+        "description": str(proj.get("description") or ""),
+        "main": main_entry,
+        "files": file_list,
+        "updatedAt": now_str,
+    }
+    (pkg_out_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+    server_copy_dir = ""
+    if sync_to_local_server:
+        DEFAULT_SERVER_PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
+        srv_dest = DEFAULT_SERVER_PACKAGES_DIR / code
+        if srv_dest.resolve() != pkg_out_dir.resolve():
+            if srv_dest.exists():
+                shutil.rmtree(srv_dest)
+            shutil.copytree(pkg_out_dir, srv_dest)
+        server_copy_dir = str(srv_dest)
+
+    return {
+        "ok": True,
+        "code": code,
+        "name": manifest["name"],
+        "version": manifest["version"],
+        "moduleCount": len(compact_modules),
+        "imageCount": len(image_files),
+        "bundleBytes": len(encrypted_bytes),
+        "outputDir": str(pkg_out_dir),
+        "serverCopyDir": server_copy_dir,
+        "manifest": manifest,
+    }
+
+
+def build_install_payload_from_dir(folder_or_packed_dir: Path) -> Dict[str, Any]:
+    """从工程文件夹（自动先打包）或已打包的 build/<编号>/ 文件夹构造手机局域网安装载荷"""
+    target = Path(folder_or_packed_dir).resolve()
+    if (target / "project.json").is_file() and not (target / "bundle.iaenc").is_file():
+        pack_res = pack_project_folder(target)
+        packed_dir = Path(pack_res["outputDir"])
+    elif (target / "manifest.json").is_file() and (target / "bundle.iaenc").is_file():
+        packed_dir = target
+    else:
+        raise FileNotFoundError(f"目录 {target} 既不是有效脚本工程（缺 project.json）也不是已打包脚本文件夹（缺 bundle.iaenc）")
+
+    manifest = json.loads((packed_dir / "manifest.json").read_text(encoding="utf-8"))
+    code = sanitize_package_code(manifest["code"])
+    bundle_b64 = base64.b64encode((packed_dir / "bundle.iaenc").read_bytes()).decode("ascii")
+    ui_text = (packed_dir / "ui.json").read_text(encoding="utf-8") if (packed_dir / "ui.json").is_file() else "{}"
+
+    images_b64: Dict[str, str] = {}
+    img_root = packed_dir / "images"
+    if img_root.is_dir():
+        for p in sorted(img_root.rglob("*")):
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS:
+                rel = "images/" + p.relative_to(img_root).as_posix()
+                images_b64[rel] = base64.b64encode(p.read_bytes()).decode("ascii")
+
+    return {
+        "code": code,
+        "manifest": manifest,
+        "uiJsonText": ui_text,
+        "bundleBase64": bundle_b64,
+        "imagesBase64": images_b64,
+    }

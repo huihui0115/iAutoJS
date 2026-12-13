@@ -1,0 +1,7 @@
+{
+  "code": "1001",
+  "name": "TikTok自动养号工程",
+  "version": "1.0.0",
+  "description": "多文件模块化 iOS 自动化脚本工程",
+  "main": "src/main.js"
+}

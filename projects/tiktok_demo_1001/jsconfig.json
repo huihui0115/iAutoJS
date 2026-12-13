@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2021",
+    "module": "commonjs",
+    "checkJs": false,
+    "allowJs": true
+  },
+  "include": [
+    "src/**/*.js",
+    "*.js",
+    "F:/ios自动化/types/iauto.d.ts"
+  ],
+  "exclude": [
+    "build",
+    "node_modules"
+  ]
+}

@@ -18,7 +18,11 @@ import UIKit
     func setClipboard(_ text: String) -> Bool
     func vibrate()
     func saveToAlbum(_ source: String) -> Bool
+    func saveImageToAlbum(_ source: String) -> Bool
+    func saveVideoToAlbum() -> Bool
     func cleanAlbum() -> Int
+    func clearAllPhotos() -> Int
+    func modifyFileMD5(_ path: String) -> String
     func totp(_ secret: String) -> String
     func totpRemaining() -> Int
 }
@@ -60,10 +64,28 @@ import UIKit
 
     /// 支持将网络 URL (http/https 视频或图片)、Documents/data 沙盒相对路径、或 data:image Base64 存入系统相册，并记录 assetId 供后续 cleanAlbum 精准清理
     func saveToAlbum(_ source: String) -> Bool {
+        saveMediaToAlbumInternal(source: source, forceKind: nil, timeoutSec: 60)
+    }
+
+    func saveImageToAlbum(_ source: String) -> Bool {
+        saveMediaToAlbumInternal(source: source, forceKind: "image", timeoutSec: 45)
+    }
+
+    /// JS 调用: sys.saveVideoToAlbum(source, timeoutSec?)
+    func saveVideoToAlbum() -> Bool {
+        let args = (JSContext.currentArguments() as? [JSValue]) ?? []
+        guard let first = args.first, let src = first.toString() else { return false }
+        let timeoutSec = (args.count >= 2 && !args[1].isUndefined && !args[1].isNull)
+            ? max(10, Int(args[1].toInt32()))
+            : 90
+        return saveMediaToAlbumInternal(source: src, forceKind: "video", timeoutSec: timeoutSec)
+    }
+
+    private func saveMediaToAlbumInternal(source: String, forceKind: String?, timeoutSec: Int) -> Bool {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
-        // 1. 确认相册权限（使用 readWrite 以便后续支持 cleanAlbum 清理脚本导入的旧视频）
+        // 1. 确认相册权限
         let authSem = DispatchSemaphore(value: 0)
         var authorized = false
         if #available(iOS 14, *) {
@@ -79,7 +101,7 @@ import UIKit
         }
         _ = authSem.wait(timeout: .now() + 15.0)
         guard authorized else {
-            LogStore.shared.error("saveToAlbum 失败：未获得系统相册写入权限")
+            LogStore.shared.error("写入相册失败：未获得系统相册权限")
             return false
         }
 
@@ -96,7 +118,8 @@ import UIKit
             guard let remoteURL = URL(string: trimmed) else { return false }
             let dlSem = DispatchSemaphore(value: 0)
             var downloadedURL: URL?
-            let ext = remoteURL.pathExtension.isEmpty ? "mp4" : remoteURL.pathExtension
+            let defaultExt = (forceKind == "image") ? "jpg" : "mp4"
+            let ext = remoteURL.pathExtension.isEmpty ? defaultExt : remoteURL.pathExtension
             let dest = FileManager.default.temporaryDirectory.appendingPathComponent("iauto_\(UUID().uuidString).\(ext)")
 
             let task = URLSession.shared.downloadTask(with: remoteURL) { tmpURL, _, err in
@@ -107,11 +130,11 @@ import UIKit
                 dlSem.signal()
             }
             task.resume()
-            if dlSem.wait(timeout: .now() + 60.0) == .timedOut {
+            if dlSem.wait(timeout: .now() + Double(timeoutSec)) == .timedOut {
                 task.cancel()
             }
             guard let dl = downloadedURL else {
-                LogStore.shared.error("saveToAlbum 下载远程媒体失败或超时: \(trimmed)")
+                LogStore.shared.error("下载远程媒体入相册失败或超时: \(trimmed)")
                 return false
             }
             tempCleanupURL = dl
@@ -128,9 +151,23 @@ import UIKit
                 return false
             }
         } else {
-            guard let localURL = JSFileSystemBridge.resolveSafeDataURL(trimmed),
-                  FileManager.default.fileExists(atPath: localURL.path) else {
-                LogStore.shared.error("saveToAlbum 未找到本地文件: \(trimmed)")
+            // 同时查找当前脚本包 images/ 目录与沙盒 Documents/data/ 目录
+            var resolvedLocal: URL?
+            if let pkgImgDir = VisionEngine.activePackageImagesDirectory {
+                let cand1 = pkgImgDir.appendingPathComponent(trimmed).standardizedFileURL
+                let cand2 = pkgImgDir.deletingLastPathComponent().appendingPathComponent(trimmed).standardizedFileURL
+                if FileManager.default.fileExists(atPath: cand1.path) {
+                    resolvedLocal = cand1
+                } else if FileManager.default.fileExists(atPath: cand2.path) {
+                    resolvedLocal = cand2
+                }
+            }
+            if resolvedLocal == nil, let dataURL = JSFileSystemBridge.resolveSafeDataURL(trimmed),
+               FileManager.default.fileExists(atPath: dataURL.path) {
+                resolvedLocal = dataURL
+            }
+            guard let localURL = resolvedLocal else {
+                LogStore.shared.error("存入相册未找到本地文件: \(trimmed)")
                 return false
             }
             targetFileURL = localURL
@@ -138,7 +175,12 @@ import UIKit
 
         // 3. 写入 PHPhotoLibrary 并记录 localIdentifier
         let extLower = targetFileURL.pathExtension.lowercased()
-        let isVideo = ["mp4", "mov", "m4v"].contains(extLower)
+        let isVideo: Bool
+        if let fk = forceKind {
+            isVideo = (fk == "video")
+        } else {
+            isVideo = ["mp4", "mov", "m4v"].contains(extLower)
+        }
         let saveSem = DispatchSemaphore(value: 0)
         var saveOk = false
         var createdLocalId: String?
@@ -155,7 +197,7 @@ import UIKit
             }
             saveSem.signal()
         })
-        _ = saveSem.wait(timeout: .now() + 20.0)
+        _ = saveSem.wait(timeout: .now() + 25.0)
         if saveOk, let assetId = createdLocalId, !assetId.isEmpty {
             Self.recordImportedAssetId(assetId)
         }
@@ -209,6 +251,111 @@ import UIKit
             return countToRemove
         }
         return 0
+    }
+
+    /// 删除系统相册中的【全部照片与视频】，并在后台联动原生节点自动点击 iOS SpringBoard 弹出的『删除 / Delete』确认框！
+    func clearAllPhotos() -> Int {
+        let authSem = DispatchSemaphore(value: 0)
+        var authorized = false
+        if #available(iOS 14, *) {
+            PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
+                authorized = (status == .authorized || status == .limited)
+                authSem.signal()
+            }
+        } else {
+            PHPhotoLibrary.requestAuthorization { status in
+                authorized = (status == .authorized)
+                authSem.signal()
+            }
+        }
+        _ = authSem.wait(timeout: .now() + 15.0)
+        guard authorized else {
+            LogStore.shared.error("clearAllPhotos 失败：未获得系统相册读写权限")
+            return 0
+        }
+
+        let allAssets = PHAsset.fetchAssets(with: nil)
+        let totalCount = allAssets.count
+        guard totalCount > 0 else { return 0 }
+
+        // 启动后台临时猎手：自动点掉 iOS 系统弹出的 "允许删除 N 张照片吗？ -> [删除 / Delete]" 弹窗
+        let stopWatcherLock = NSLock()
+        var watcherActive = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            for _ in 0..<45 {
+                Thread.sleep(forTimeInterval: 0.35)
+                stopWatcherLock.lock()
+                let alive = watcherActive
+                stopWatcherLock.unlock()
+                if !alive { break }
+
+                let snap = SelfRunnerBridge.dumpForegroundNodes(maxDepth: 12, maxNodes: 250, maxChildren: 40, includeSpringBoard: true)
+                guard let rawNodes = snap["nodes"] as? [[String: Any]] else { continue }
+                for item in rawNodes {
+                    let nType = (item["type"] as? String) ?? ""
+                    guard nType == "Button" else { continue }
+                    let label = ((item["label"] as? String) ?? (item["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let lower = label.lowercased()
+                    let isConfirmDelete = (label.contains("删除") || lower == "delete" || lower.hasPrefix("delete ")) &&
+                                          !label.contains("不") && !lower.contains("don't") && !lower.contains("cancel")
+                    if isConfirmDelete {
+                        let x = ((item["x"] as? Double) ?? 0) + ((item["width"] as? Double) ?? 0) * 0.5
+                        let y = ((item["y"] as? Double) ?? 0) + ((item["height"] as? Double) ?? 0) * 0.5
+                        if x > 0 && y > 0 {
+                            _ = SelfRunnerBridge.synthesizeTap(x: x, y: y, durationMs: 45)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        let delSem = DispatchSemaphore(value: 0)
+        var delOk = false
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.deleteAssets(allAssets as NSFastEnumeration)
+        }, completionHandler: { ok, err in
+            delOk = ok
+            if let err = err {
+                LogStore.shared.warn("clearAllPhotos 未完成: \(err.localizedDescription)")
+            }
+            delSem.signal()
+        })
+        _ = delSem.wait(timeout: .now() + 25.0)
+
+        stopWatcherLock.lock()
+        watcherActive = false
+        stopWatcherLock.unlock()
+
+        if delOk {
+            Self.saveRecordedAssetIds([])
+            LogStore.shared.info("已清空系统相册全部内容，共删除 \(totalCount) 项媒体文件")
+            return totalCount
+        }
+        return 0
+    }
+
+    /// 向媒体文件尾部安全追加 8 字节随机盐以改变文件 MD5（矩阵搬运防重复检测），返回新 MD5 十六进制串
+    func modifyFileMD5(_ path: String) -> String {
+        guard let url = JSFileSystemBridge.resolveSafeDataURL(path),
+              FileManager.default.fileExists(atPath: url.path) else {
+            LogStore.shared.warn("modifyFileMD5 未找到文件: \(path)")
+            return ""
+        }
+        do {
+            var randomSalt = [UInt8](repeating: 0, count: 8)
+            for i in 0..<8 { randomSalt[i] = UInt8.random(in: 0...255) }
+            let handle = try FileHandle(forWritingTo: url)
+            handle.seekToEndOfFile()
+            handle.write(Data(randomSalt))
+            try handle.close()
+
+            let data = try Data(contentsOf: url)
+            return JSCryptoBridge.md5Hex(of: data)
+        } catch {
+            LogStore.shared.error("modifyFileMD5 失败: \(error.localizedDescription)")
+            return ""
+        }
     }
 
     private static func recordImportedAssetId(_ id: String) {
@@ -509,5 +656,62 @@ import UIKit
             }
         }
         return nil
+    }
+}
+
+// MARK: - 3. 原生加密哈希与编码桥接 (crypto: MD5 / SHA256 / HMAC-SHA256 / Base64)
+
+@objc protocol JSCryptoExport: JSExport {
+    func md5(_ text: String) -> String
+    func sha256(_ text: String) -> String
+    func hmacSHA256() -> String
+    func base64Encode(_ text: String) -> String
+    func base64Decode(_ b64: String) -> String
+}
+
+@objc final class JSCryptoBridge: NSObject, JSCryptoExport {
+    static func md5Hex(of data: Data) -> String {
+        var digest = [UInt8](repeating: 0, count: Int(CC_MD5_DIGEST_LENGTH))
+        data.withUnsafeBytes { ptr in
+            _ = CC_MD5(ptr.baseAddress, CC_LONG(data.count), &digest)
+        }
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func md5(_ text: String) -> String {
+        Self.md5Hex(of: Data(text.utf8))
+    }
+
+    func sha256(_ text: String) -> String {
+        let data = Data(text.utf8)
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        data.withUnsafeBytes { ptr in
+            _ = CC_SHA256(ptr.baseAddress, CC_LONG(data.count), &digest)
+        }
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// JS 调用: crypto.hmacSHA256(message, secretKey)
+    func hmacSHA256() -> String {
+        let args = (JSContext.currentArguments() as? [JSValue]) ?? []
+        guard args.count >= 2 else { return "" }
+        let msg = Data((args[0].toString() ?? "").utf8)
+        let key = Data((args[1].toString() ?? "").utf8)
+        var mac = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        key.withUnsafeBytes { kPtr in
+            msg.withUnsafeBytes { mPtr in
+                CCHmac(CCHmacAlgorithm(kCCHmacAlgSHA256), kPtr.baseAddress, key.count, mPtr.baseAddress, msg.count, &mac)
+            }
+        }
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func base64Encode(_ text: String) -> String {
+        Data(text.utf8).base64EncodedString()
+    }
+
+    func base64Decode(_ b64: String) -> String {
+        guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
     }
 }

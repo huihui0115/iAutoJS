@@ -1,6 +1,6 @@
-# AGENTS.md — iAutoJS v0.4.0 AI Automation Coding Protocol (Codex / DeepSeek / Claude / Universal Agents)
+# AGENTS.md — iAutoJS v0.5.0 AI Automation Coding Protocol (Codex / DeepSeek / Claude / Universal Agents)
 
-You are writing and testing **iOS JavaScript automation scripts** on the **iAutoJS v0.4.0** self-hosted native framework (jailbreak-free, TrollStore-free, single ~3.2MB IPA, supporting iPhone 6s Plus / iPhone 7 on iOS 15.x up to iPhone 16 Pro Max on iOS 27+).
+You are writing and testing **iOS JavaScript automation projects** on the **iAutoJS v0.5.0** self-hosted native framework (jailbreak-free, TrollStore-free, single ~3.2MB IPA, auto self-activation on relaunch, supporting iPhone 6s Plus / iPhone 7 on iOS 15.x up to iPhone 16 Pro Max on iOS 27+).
 
 ## 1. Golden Workflow: Inspect First, Never Guess UI Selectors!
 
@@ -12,12 +12,13 @@ Whenever the user asks you to write, modify, or debug an automation script for T
 2. **Test Single Steps Interactively**:
    - Via MCP tool: call `iauto_eval` with a one-liner like `openApp("tiktok")`, `clickId("profile_tab")`, or `clickImage("like.png")`.
    - Or via terminal CLI: run `.\iauto.cmd eval "click('Profile')"` followed by `.\iauto.cmd inspect` to verify the page transition.
-3. **Write Clean, Concise Scripts in `scripts/`**:
-   - Read `types/iauto.d.ts` and `docs/API_CHEATSHEET.md` for exact function signatures.
-   - Do **NOT** write verbose WDA/Appium/Auto.js/KuaiJS boilerplate. There is **ZERO manual memory release** (`releaseNode` / `image.release` do NOT exist and are unnecessary).
-4. **Verify & Deploy**:
-   - Run on device and check logs: MCP `iauto_run_script` or CLI `.\iauto.cmd run scripts/<name>.js --clear-logs --wait 15` (automatically syncs local `require()` modules and PNG templates).
-   - Once verified, save to the phone's offline library: MCP `iauto_deploy_script` or CLI `.\iauto.cmd deploy scripts/<name>.js`.
+3. **Multi-File Modular Projects & Encrypted Packaging**:
+   - Load or initialize a project folder: `.\iauto.cmd project init <folder> --code 1001` (auto-creates `project.json`, `src/main.js`, `images/`, `ui/ui.json`, `jsconfig.json`).
+   - Read `types/iauto.d.ts` and `docs/API_MANUAL.html` for exact function signatures. Read user UI parameters via `const cfg = ui.getConfig();`.
+   - Do **NOT** write verbose WDA/Appium/Auto.js/KuaiJS boilerplate. There is **ZERO manual memory release**.
+4. **Verify & Pack for Server Download**:
+   - Send entire project over LAN/USB to phone to run: `.\iauto.cmd project run <folder> --clear-logs --wait 15`.
+   - Pack encrypted folder `build/<code_id>/` (contains `bundle.iaenc` + `ui.json` + `images/`, source protected & non-editable on phone): `.\iauto.cmd project pack <folder>`.
 
 ---
 
@@ -40,11 +41,11 @@ Whenever the user asks you to write, modify, or debug an automation script for T
 
 ## 3. Core Concise English API Quick Reference
 
-- **Snapshot & Tuning**: `withSnapshot(() => ...)`, `setTreeOptions({ maxDepth, maxChildren })`, `keepAlive({ audio: true, location: true })`, `setPowerSave(true)`, `device.health()`, `gc()`
-- **Clicks**: `click(target, timeoutMs?)`, `clickExact(text)`, `clickId(id)`, `clickAt(target, index)`, `clickIf(target)`, `clickAny([...])`, `smartClick(text)`, `longClick(target, ms?)`, `doubleTap()`
+- **Snapshot, Anti-Freeze & Device**: `withSnapshot(() => ...)`, `waitPageChange(30000)`, `capturePageFingerprint()`, `hasPageChangedSince(fp)`, `getDeviceModel()`, `device.freeDiskMB()`, `keepAlive({ audio: true, location: true })`, `setPowerSave(true)`, `setBrightness(0~1)`, `muteDevice()`, `device.health()`, `gc()`
+- **Clicks & Anti-Risk Random Bounds**: `clickRandom(target, ms?, pad?)`, `clickImageRandom("icon.png", ms?, opts?)`, `click(target, timeoutMs?)`, `clickExact(text)`, `clickId(id)`, `clickAt(target, index)`, `clickIf(target)`, `clickAny([...])`, `smartClick(text)`, `longClick(target, ms?)`, `doubleTap()`
 - **Spatial Relative**: `clickRightOf(anchor, filter?)`, `clickLeftOf(...)`, `clickBelow(...)`, `clickAbove(...)`, `readBelow(anchor)`, `readRightOf(anchor)`
-- **Template Matching & Vision**: `clickImage("icon.png", ms?, opts?)`, `findImage("icon.png", opts?)`, `findAllImages(...)`, `waitImage(...)`, `screenshot(path?, region?)`, `setOcrMode("fast" | "accurate")`, `ocrAll({ region, color: "#FFFFFF" })`, `ocrClick(...)`
-- **Waits & Reads**: `wait(target, ms?)`, `waitId(id, ms?)`, `waitAny([...], ms?)`, `waitGone(target, ms?)`, `exists(target)`, `findAllTexts(selector?)`, `readText(target)`
-- **Swipes & Input**: `nextVideo()`, `prevVideo()`, `swipeUp()`, `swipeDown()`, `swipeLeft()`, `swipeRight()`, `back()`, `scrollClick(target, maxSwipes?)`, `input(target, text)`, `paste(target, text)`, `clearInput(target?)`
-- **Apps, Album & TikTok**: `openApp("tiktok" | "shadowrocket" | "settings" | bundleId)`, `killApp(...)`, `restartApp(...)`, `openLink(url)`, `tiktok.jumpProfile(user)`, `tiktok.jumpVideo(id)`, `tiktok.jumpTag(tag)`, `saveToAlbum(src)`, `cleanAlbum(keepLastN?)`, `totpFresh(secret)`
-- **Network, Files & Cloud**: `checkIP()`, `ensureCountry("US")`, `fs.popLine("accounts.txt")`, `fs.addUnique("visited.txt", id)`, `fs.appendCSV("report.csv", [...])`, `defineConfig({...})`, `requestHuman("captcha")`, `reportCloud(event, data)`, `runFlow([...], opts)`
+- **Template Matching, QR & Vision**: `clickImage("icon.png", ms?, opts?)`, `findImage("icon.png", opts?)`, `findAllImages(...)`, `waitImage(...)`, `scanQRCode(region?)`, `screenshot(path?, region?)`, `setOcrMode("fast" | "accurate")`, `ocrAll({ region, color: "#FFFFFF" })`, `ocrClick(...)`
+- **Waits, Delays & Timers**: `sleep(ms)`, `delay(ms)`, `sleepSec(sec)`, `sleepRandom(min, max)`, `timer()`, `waitUntil("HH:mm")`, `wait(target, ms?)`, `waitId(id, ms?)`, `waitAny([...], ms?)`, `waitGone(target, ms?)`, `exists(target)`, `findAllTexts(selector?)`, `readText(target)`
+- **Swipes, Sliders & Input**: `swipePath([[x,y],...], ms?)`, `dragSlider(x, y, dist, ms?)`, `nextVideo()`, `prevVideo()`, `swipeUp()`, `swipeDown()`, `swipeLeft()`, `swipeRight()`, `back()`, `scrollClick(target, maxSwipes?)`, `input(target, text)`, `paste(target, text)`, `clearInput(target?)`
+- **Apps, VPN, Toast & Album**: `startApp("tiktok")`, `stopApp("tiktok")`, `restartApp(...)`, `clearRecentApps(maxCount?)`, `currentApp()`, `isVpnActive()`, `vpnOn({ returnApp })`, `vpnOff()`, `resetCellularIP(6)`, `toast(msg, opts?)`, `saveImageToAlbum(src)`, `saveVideoToAlbum(src)`, `clearAllPhotos()`, `cleanAlbum(keepLastN?)`, `modifyFileMD5(path)`, `totpFresh(secret)`
+- **UI Config, Multi-Threading, Crypto & Cloud**: `ui.getConfig()`, `threads.start(fn)`, `threads.setShared(k, v)`, `threads.getShared(k, def?)`, `threads.stopAll()`, `http.download(url, savePath)`, `crypto.md5(str)`, `crypto.sha256(str)`, `checkIP()`, `ensureCountry("US")`, `fs.popLine("accounts.txt")`, `requestHuman("captcha")`, `reportCloud(event, data)`, `runFlow([...], opts)`

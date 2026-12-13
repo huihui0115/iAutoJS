@@ -1,8 +1,8 @@
 {
   "name": "iautojs-studio",
-  "displayName": "iAutoJS Studio (iOS Automation)",
-  "description": "One-click run, stop, live console, UI node & Accelerate template matching for self-hosted iAutoJS v0.4.0 iOS framework.",
-  "version": "0.4.0",
+  "displayName": "iAutoJS SDK (iOS 自动化工程工作台)",
+  "description": "iAutoJS v0.5.0 多文件工程管理工作台：选择文件夹载入/自动生成代码+图片+UI脚手架、局域网/USB发送工程到手机运行、加密打包服务器编号文件夹与开发手册速查。",
+  "version": "0.5.0",
   "publisher": "iautojs",
   "engines": {
     "vscode": "^1.75.0"
@@ -12,53 +12,136 @@
     "Snippets"
   ],
   "activationEvents": [
+    "onStartupFinished",
     "onLanguage:javascript",
-    "workspaceContains:iauto.cmd",
-    "workspaceContains:types/iauto.d.ts"
+    "onView:iautojs.projectView",
+    "onView:iautojs.buildView",
+    "onView:iautojs.toolsView"
   ],
   "main": "./extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "iautojs-sidebar",
+          "title": "iAutoJS SDK",
+          "icon": "icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "iautojs-sidebar": [
+        {
+          "id": "iautojs.projectView",
+          "name": "1. 脚本工程 (代码 / 图片 / UI)"
+        },
+        {
+          "id": "iautojs.buildView",
+          "name": "2. 局域网运行 & 脚本打包"
+        },
+        {
+          "id": "iautojs.toolsView",
+          "name": "3. 真机连接 & 开发文档"
+        }
+      ]
+    },
     "commands": [
       {
+        "command": "iautojs.loadProjectFolder",
+        "title": "iAutoJS: 选择文件夹载入工程 (空目录自动初始化)",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "iautojs.runProjectOnPhone",
+        "title": "iAutoJS: 发送工程到手机运行 (局域网/USB)",
+        "icon": "$(play)"
+      },
+      {
         "command": "iautojs.runCurrentFile",
-        "title": "iAutoJS: Run Current Script on iPhone",
+        "title": "iAutoJS: 运行当前工程或脚本 (Alt+R)",
         "icon": "$(play)"
       },
       {
         "command": "iautojs.stopScript",
-        "title": "iAutoJS: Stop Running Script",
+        "title": "iAutoJS: 停止手机运行 (Alt+S)",
         "icon": "$(debug-stop)"
       },
       {
+        "command": "iautojs.packProject",
+        "title": "iAutoJS: 打包加密脚本文件夹 (放服务器按编号下载)",
+        "icon": "$(package)"
+      },
+      {
+        "command": "iautojs.installPackedToPhone",
+        "title": "iAutoJS: 安装加密打包脚本到手机列表",
+        "icon": "$(device-mobile)"
+      },
+      {
+        "command": "iautojs.startLocalServer",
+        "title": "iAutoJS: 启动本机编号下载 & 云控测试服务器 (:9100)",
+        "icon": "$(server)"
+      },
+      {
+        "command": "iautojs.openApiManual",
+        "title": "iAutoJS: 打开 API 函数开发文档",
+        "icon": "$(book)"
+      },
+      {
         "command": "iautojs.inspectUI",
-        "title": "iAutoJS: Capture Screen & Native Nodes",
+        "title": "iAutoJS: 抓取真机截图与原生节点 (Alt+I)",
         "icon": "$(device-camera)"
       },
       {
-        "command": "iautojs.deployScript",
-        "title": "iAutoJS: Deploy Script to Phone Offline Library",
-        "icon": "$(cloud-upload)"
+        "command": "iautojs.openWebStudio",
+        "title": "iAutoJS: 打开可视化 Web 拾取台 (投屏/截小图)",
+        "icon": "$(globe)"
       },
       {
         "command": "iautojs.deviceMenu",
-        "title": "iAutoJS: Device Connection & USB Activator Menu"
+        "title": "iAutoJS: 设备连接与 USB 一键激活菜单",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "iautojs.openFileInEditor",
+        "title": "iAutoJS: 打开工程文件"
+      },
+      {
+        "command": "iautojs.revealFolderInOS",
+        "title": "iAutoJS: 在资源管理器中打开目录"
+      },
+      {
+        "command": "iautojs.refreshSidebar",
+        "title": "刷新面板",
+        "icon": "$(refresh)"
       }
     ],
     "menus": {
-      "editor/title": [
+      "view/title": [
         {
-          "when": "resourceLangId == javascript",
-          "command": "iautojs.runCurrentFile",
+          "command": "iautojs.loadProjectFolder",
+          "when": "view == iautojs.projectView",
           "group": "navigation@1"
         },
         {
-          "when": "resourceLangId == javascript",
+          "command": "iautojs.refreshSidebar",
+          "when": "view == iautojs.projectView",
+          "group": "navigation@2"
+        }
+      ],
+      "editor/title": [
+        {
+          "when": "resourceLangId == javascript || resourceFilename == ui.json || resourceFilename == project.json",
+          "command": "iautojs.runProjectOnPhone",
+          "group": "navigation@1"
+        },
+        {
+          "when": "resourceLangId == javascript || resourceFilename == ui.json || resourceFilename == project.json",
           "command": "iautojs.stopScript",
           "group": "navigation@2"
         },
         {
-          "when": "resourceLangId == javascript",
-          "command": "iautojs.deployScript",
+          "when": "resourceLangId == javascript || resourceFilename == ui.json || resourceFilename == project.json",
+          "command": "iautojs.packProject",
           "group": "navigation@3"
         }
       ]
@@ -67,7 +150,7 @@
       {
         "command": "iautojs.runCurrentFile",
         "key": "alt+r",
-        "when": "editorTextFocus && editorLangId == javascript"
+        "when": "editorTextFocus"
       },
       {
         "command": "iautojs.stopScript",
@@ -87,12 +170,17 @@
       }
     ],
     "configuration": {
-      "title": "iAutoJS Studio",
+      "title": "iAutoJS SDK",
       "properties": {
         "iautojs.frameworkRoot": {
           "type": "string",
           "default": "f:\\ios自动化",
-          "description": "Root path of the iAutoJS framework containing .venv and tools/iauto_cli.py"
+          "description": "iAutoJS 框架根目录路径（包含 .venv、types/iauto.d.ts 与 tools/iauto_cli.py）"
+        },
+        "iautojs.currentProjectFolder": {
+          "type": "string",
+          "default": "",
+          "description": "当前已载入的脚本工程文件夹路径"
         }
       }
     }

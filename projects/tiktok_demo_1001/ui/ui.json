@@ -1,0 +1,58 @@
+{
+  "title": "TikTok自动养号工程 参数设置",
+  "subtitle": "修改下方参数后点击『保存配置并立即启动』即可生效",
+  "items": [
+    {
+      "type": "select",
+      "key": "country",
+      "label": "目标代理国家",
+      "options": [
+        "US",
+        "GB",
+        "JP",
+        "DE",
+        "SG"
+      ],
+      "default": "US"
+    },
+    {
+      "type": "number",
+      "key": "maxCount",
+      "label": "刷视频总条数",
+      "default": 25,
+      "min": 1,
+      "max": 500
+    },
+    {
+      "type": "number",
+      "key": "likeRate",
+      "label": "随机点赞概率 (0~1)",
+      "default": 0.15
+    },
+    {
+      "type": "switch",
+      "key": "autoVpn",
+      "label": "未开 VPN 时自动连接 VPN",
+      "default": true
+    },
+    {
+      "type": "switch",
+      "key": "launchTikTok",
+      "label": "自检完成后自动启动 TikTok",
+      "default": false
+    },
+    {
+      "type": "text",
+      "key": "keyword",
+      "label": "搜索关键词",
+      "default": "fitness",
+      "placeholder": "留空则直接刷推荐流"
+    },
+    {
+      "type": "textarea",
+      "key": "commentTpl",
+      "label": "随机评论 Spintax 话术",
+      "default": "{Awesome|Great|Nice} {video|clip}! {🔥|❤️|👏}"
+    }
+  ]
+}

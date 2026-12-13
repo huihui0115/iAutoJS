@@ -20,6 +20,12 @@ from iauto_client import (
     load_connection_config,
     save_connection_config,
 )
+from iauto_project import (
+    build_debug_payload,
+    build_install_payload_from_dir,
+    init_project_folder,
+    pack_project_folder,
+)
 
 
 def cmd_connect(args: argparse.Namespace) -> int:
@@ -43,8 +49,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
     with IAutoClient() as client:
         st = client.get_status()
         print(
-            f"✓ 连通成功 [{st['_channel']}] -> iAutoJS v{st.get('appVersion', '0.4.0')} | "
-            f"iOS {st.get('systemVersion')} | 驱动激活={st.get('driverActive')}"
+            f"✓ 连通成功 [{st['_channel']}] -> iAutoJS v{st.get('appVersion', '0.5.0')} | "
+            f"{st.get('modelName') or st.get('machine')} iOS {st.get('systemVersion')} | 驱动激活={st.get('driverActive')}"
         )
     return 0
 
@@ -229,6 +235,91 @@ def cmd_template(args: argparse.Namespace) -> int:
     return 0
 
 
+def _stream_logs_until_done(client: IAutoClient, seen_ids: set, wait_sec: int) -> None:
+    if wait_sec <= 0:
+        return
+    deadline = time.time() + wait_sec
+    while time.time() < deadline:
+        time.sleep(0.5)
+        logs = client.get_logs(limit=150)
+        for item in logs:
+            eid = item.get("id")
+            if eid not in seen_ids:
+                seen_ids.add(eid)
+                print(f"[{item.get('timestamp')}] [{item.get('level')}] {item.get('message')}")
+        st = client.get_status()
+        if not st.get("jsRunning"):
+            for item in client.get_logs(limit=50):
+                eid = item.get("id")
+                if eid not in seen_ids:
+                    seen_ids.add(eid)
+                    print(f"[{item.get('timestamp')}] [{item.get('level')}] {item.get('message')}")
+            break
+
+
+def cmd_project(args: argparse.Namespace) -> int:
+    folder = Path(args.folder).resolve()
+    if args.sub == "init":
+        info = init_project_folder(folder, code=args.code, name=args.name or None)
+        proj = info["project"]
+        created = info["createdFiles"]
+        print(f"✓ 已载入/初始化脚本工程: {info['folder']}")
+        print(f"  编号: #{proj.get('code')} | 名称: {proj.get('name')} | 入口: {proj.get('main')}")
+        if created:
+            print(f"  新建脚手架文件 ({len(created)}): {', '.join(created)}")
+        else:
+            print("  检测到已有工程结构，未覆盖任何现有文件。")
+        return 0
+
+    if args.sub == "pack":
+        out_root = Path(args.out).resolve() if args.out else None
+        res = pack_project_folder(folder, out_root=out_root, sync_to_local_server=not args.no_server_sync)
+        print(
+            f"✓ 脚本包打包成功！编号=#{res['code']}《{res['name']}》v{res['version']}\n"
+            f"  合并加密 JS 模块: {res['moduleCount']} 个 | 找图小图: {res['imageCount']} 张 | bundle.iaenc: {res['bundleBytes']} bytes\n"
+            f"  服务器发布文件夹: {res['outputDir']}"
+        )
+        if res["serverCopyDir"]:
+            print(f"  已同步至本机测试服务器目录: {res['serverCopyDir']} (手机输入编号 {res['code']} 即可下载)")
+        return 0
+
+    if args.sub == "run":
+        if not (folder / "project.json").is_file():
+            init_project_folder(folder)
+        payload = build_debug_payload(folder)
+        proj = payload["project"]
+        with IAutoClient(host_override=args.host) as client:
+            seen_ids = set()
+            if not args.clear_logs:
+                for entry in client.get_logs(limit=200):
+                    seen_ids.add(entry.get("id"))
+            res = client.run_debug_project(payload, clear_logs_first=args.clear_logs)
+            if not res.get("ok"):
+                print(f"启动工程失败: {res.get('error', '未知错误')}", file=sys.stderr)
+                return 1
+            print(
+                f"▶ 已发送整个工程至手机运行 ({client.channel}): #{proj['code']}《{proj.get('name')}》 "
+                f"[模块={len(payload['modules'])}, 图片={len(payload['imagesBase64'])}]"
+            )
+            _stream_logs_until_done(client, seen_ids, args.wait)
+        return 0
+
+    if args.sub == "install":
+        payload = build_install_payload_from_dir(folder)
+        with IAutoClient(host_override=args.host) as client:
+            res = client.install_package_payload(payload)
+            if not res.get("ok"):
+                print(f"安装脚本包失败: {res.get('error')}", file=sys.stderr)
+                return 1
+            print(
+                f"✓ 已将加密脚本包 #{payload['code']}《{payload['manifest'].get('name')}》安装到手机！"
+                "（手机端仅可配置 UI 参数与启动，无法查看或编辑代码）"
+            )
+        return 0
+
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="iauto", description="iAutoJS v0.4.0 真机控制、节点探查、高速找图与脚本热推 CLI 工具")
     p.add_argument("--host", default="", help="可选：临时指定手机 Wi-Fi IP 或 'usb'")
@@ -290,6 +381,29 @@ def build_parser() -> argparse.ArgumentParser:
     sp_test.add_argument("name", help="手机 templates/ 下的模板名或本地 .png 文件路径")
     sp_test.add_argument("--threshold", type=float, default=0.82, help="相似度阈值 (0.5~0.99)")
     sp_tpl.set_defaults(func=cmd_template)
+
+    sp_proj = sub.add_parser("project", help="v0.5.0 多文件脚本工程管理：初始化目录、局域网直发手机运行、加密打包与安装")
+    proj_sub = sp_proj.add_subparsers(dest="sub", required=True)
+
+    sp_p_init = proj_sub.add_parser("init", help="选择文件夹载入/初始化标准脚本工程 (src/ + images/ + ui/ + project.json)")
+    sp_p_init.add_argument("folder", help="脚本工程文件夹路径")
+    sp_p_init.add_argument("--code", default="1001", help="脚本编号 (供手机输入编号下载，默认 1001)")
+    sp_p_init.add_argument("--name", default="", help="可选：脚本项目名称")
+
+    sp_p_run = proj_sub.add_parser("run", help="局域网/USB 直接发送整个工程文件夹到手机运行调试")
+    sp_p_run.add_argument("folder", help="脚本工程文件夹路径")
+    sp_p_run.add_argument("--wait", type=int, default=15, help="等待并流式输出手机日志的秒数 (0=立即返回)")
+    sp_p_run.add_argument("--clear-logs", action="store_true", help="运行前清空手机旧日志")
+
+    sp_p_pack = proj_sub.add_parser("pack", help="将工程加密打包为 build/<编号>/ 文件夹 (供放入服务器按编号下载)")
+    sp_p_pack.add_argument("folder", help="脚本工程文件夹路径")
+    sp_p_pack.add_argument("--out", default="", help="可选：自定义打包输出根目录")
+    sp_p_pack.add_argument("--no-server-sync", action="store_true", help="不同步复制到本机 server_packages/ 目录")
+
+    sp_p_inst = proj_sub.add_parser("install", help="将加密打包好的脚本包通过局域网/USB 安装进手机列表")
+    sp_p_inst.add_argument("folder", help="脚本工程文件夹或 build/<编号>/ 文件夹路径")
+
+    sp_proj.set_defaults(func=cmd_project)
 
     return p
 

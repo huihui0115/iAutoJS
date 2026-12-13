@@ -1,7 +1,7 @@
 //
 //  PreludeJS.swift
-//  iAutoJS v0.4.0 生产级全量纯英文极简标准库
-//  （0ms 自动注入，免手动内存释放，覆盖 Accelerate 高速找图、withSnapshot 锁帧、苹果7双重保活与相册清理、云控协同及 TikTok 原生 DeepLink 秒跳套件）
+//  iAutoJS v0.5.0 生产级全量纯英文极简标准库
+//  （0ms 自动注入，免手动内存释放，覆盖加密多文件工程 require/ui.getConfig、真原生多线程 threads.*、VPN 开关与毫秒探测、30s 页面防卡死指纹、防风控范围随机点击、跨 App 手机弹窗 Toast 及 TikTok 全套工具）
 //
 
 import Foundation
@@ -58,12 +58,37 @@ enum PreludeJS {
     return [String(nameOrId).trim()];
   }
 
-  // Attach dynamic health & power-save methods directly onto global `device`
+  // Attach dynamic health, model, disk, brightness & power-save methods onto global `device`
   function deviceHealth() {
     return (typeof __deviceHealth === "function") ? __deviceHealth() : {};
   }
+  function freeDiskMB() {
+    return (typeof __freeDiskMB === "function") ? __freeDiskMB() : 0;
+  }
+  function getDeviceModel() {
+    if (global.device && global.device.modelName) return String(global.device.modelName);
+    const h = deviceHealth();
+    return String(h.modelName || (global.device && global.device.machine) || "iPhone");
+  }
   function setPowerSave(enabled) {
     return (typeof __setPowerSave === "function") ? __setPowerSave(Boolean(enabled)) : false;
+  }
+  function setBrightness(value) {
+    const v = Math.min(1.0, Math.max(0.0, Number(value ?? 0.5)));
+    return (typeof __setBrightness === "function") ? __setBrightness(v) : false;
+  }
+  function getBrightness() {
+    return (typeof __getBrightness === "function") ? __getBrightness() : 0.5;
+  }
+  function keepScreenOn(enabled) {
+    return (typeof __keepScreenOn === "function") ? __keepScreenOn(enabled === undefined ? true : Boolean(enabled)) : false;
+  }
+  function muteDevice() {
+    for (let i = 0; i < 16 && !isStopped(); i++) {
+      gesture.pressKey("volumeDown");
+      sleep(45);
+    }
+    return true;
   }
   function gc() {
     return (typeof __forceGC === "function") ? __forceGC() : {};
@@ -73,12 +98,18 @@ enum PreludeJS {
   }
   if (global.device && typeof global.device === "object") {
     global.device.health = deviceHealth;
+    global.device.freeDiskMB = freeDiskMB;
+    global.device.getModel = getDeviceModel;
     global.device.setPowerSave = setPowerSave;
+    global.device.setBrightness = setBrightness;
+    global.device.getBrightness = getBrightness;
+    global.device.keepScreenOn = keepScreenOn;
+    global.device.mute = muteDevice;
     global.device.gc = gc;
   }
 
   // =========================================================================
-  // 2. Human-like Anti-Detection, Stateless Spintax & Flow Control Utilities
+  // 2. Delays, Timers, Toast Banner, Native Dialogs & Anti-Detection Randomizers
   // =========================================================================
   function randInt(min, max) {
     const a = Math.ceil(Math.min(min, max));
@@ -94,9 +125,50 @@ enum PreludeJS {
     return Math.random() < Number(probability || 0);
   }
 
+  function delay(ms) {
+    sleep(Math.max(0, Math.round(Number(ms || 0))));
+  }
+
+  function sleepSec(seconds) {
+    sleep(Math.max(0, Math.round(Number(seconds || 0) * 1000)));
+  }
+
   function sleepRandom(minMs, maxMs) {
     const hi = (maxMs === undefined) ? Math.round(minMs * 1.35) : maxMs;
     sleep(randInt(minMs, hi));
+  }
+
+  function timer() {
+    let startTs = Date.now();
+    return {
+      elapsedMs: function () { return Date.now() - startTs; },
+      elapsedSec: function () { return Math.floor((Date.now() - startTs) / 1000); },
+      reset: function () { startTs = Date.now(); }
+    };
+  }
+
+  function waitUntil(timeStr) {
+    const parts = String(timeStr || "").trim().split(":");
+    if (parts.length < 2) return false;
+    const hh = Math.min(23, Math.max(0, parseInt(parts[0], 10) || 0));
+    const mm = Math.min(59, Math.max(0, parseInt(parts[1], 10) || 0));
+    const ss = parts.length >= 3 ? Math.min(59, Math.max(0, parseInt(parts[2], 10) || 0)) : 0;
+
+    const now = new Date();
+    const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, ss, 0);
+    if (target.getTime() <= now.getTime()) {
+      target.setDate(target.getDate() + 1);
+    }
+    log(`[waitUntil] Waiting until ${timeStr} (${Math.round((target.getTime() - now.getTime()) / 1000)}s)...`);
+    let tick = 0;
+    while (!isStopped() && Date.now() < target.getTime()) {
+      if (tick++ % 15 === 0) {
+        pip.setStatus("Wait " + timeStr);
+      }
+      const remain = target.getTime() - Date.now();
+      sleep(Math.min(1000, Math.max(50, remain)));
+    }
+    return !isStopped();
   }
 
   function randomChoice(arr) {
@@ -138,6 +210,63 @@ enum PreludeJS {
     log("[Status]", msg);
   }
 
+  /**
+   * Android-like Toast on iOS:
+   * - Inside iAutoJS foreground: floating dark capsule at bottom
+   * - Cross-app background (e.g. inside TikTok): native iOS top capsule notification banner + PiP overlay
+   */
+  function toast(message, options) {
+    const msg = String(message ?? "");
+    if (!msg) return false;
+    let banner = true;
+    let durationMs = 2500;
+    if (typeof options === "number") {
+      durationMs = Math.max(800, options);
+    } else if (options && typeof options === "object") {
+      if (options.banner !== undefined) banner = Boolean(options.banner);
+      if (options.duration !== undefined) durationMs = Math.max(800, Number(options.duration));
+      if (options.durationMs !== undefined) durationMs = Math.max(800, Number(options.durationMs));
+    }
+    log("[Toast]", msg);
+    if (typeof __showToast === "function") {
+      return __showToast(msg, banner, durationMs);
+    }
+    pip.setStatus(msg);
+    return true;
+  }
+
+  function alert(titleOrMsg, maybeMsg) {
+    const title = (maybeMsg === undefined) ? "提示" : String(titleOrMsg ?? "提示");
+    const msg = (maybeMsg === undefined) ? String(titleOrMsg ?? "") : String(maybeMsg ?? "");
+    if (typeof __showDialog === "function") {
+      __showDialog("alert", title, msg, "");
+      return true;
+    }
+    toast(title + ": " + msg);
+    return true;
+  }
+
+  function confirm(titleOrMsg, maybeMsg) {
+    const title = (maybeMsg === undefined) ? "请确认" : String(titleOrMsg ?? "请确认");
+    const msg = (maybeMsg === undefined) ? String(titleOrMsg ?? "") : String(maybeMsg ?? "");
+    if (typeof __showDialog === "function") {
+      const res = __showDialog("confirm", title, msg, "");
+      return Boolean(res && res.confirmed);
+    }
+    return false;
+  }
+
+  function prompt(title, defaultText, message) {
+    const t = String(title ?? "请输入");
+    const def = (defaultText === undefined) ? "" : String(defaultText);
+    const msg = (message === undefined) ? "" : String(message);
+    if (typeof __showDialog === "function") {
+      const res = __showDialog("prompt", t, msg, def);
+      return (res && res.confirmed) ? String(res.text ?? "") : null;
+    }
+    return null;
+  }
+
   function abort(reason) {
     const msg = String(reason || "Aborted");
     pip.setStatus("ABORT: " + msg);
@@ -155,6 +284,27 @@ enum PreludeJS {
     return gesture.tap(x, y, randInt(36, 76));
   }
 
+  /**
+   * Anti-Risk Full-Bounds Random Click:
+   * Uniformly picks a safe random point across the inner area of `bounds` (excluding `paddingRatio` border margin).
+   */
+  function tapRectRandomRange(bounds, paddingRatio) {
+    if (!bounds) return false;
+    const w = Number(bounds.width || 0);
+    const h = Number(bounds.height || 0);
+    const bx = (bounds.x !== undefined) ? Number(bounds.x) : (Number(bounds.centerX || 0) - w * 0.5);
+    const by = (bounds.y !== undefined) ? Number(bounds.y) : (Number(bounds.centerY || 0) - h * 0.5);
+    if (w <= 2 || h <= 2) {
+      return tapPointHuman(bx + w * 0.5, by + h * 0.5, 1.5);
+    }
+    const pad = Math.min(0.45, Math.max(0.05, Number(paddingRatio === undefined ? 0.18 : paddingRatio)));
+    const rx = bx + w * randFloat(pad, 1.0 - pad);
+    const ry = by + h * randFloat(pad, 1.0 - pad);
+    const clampedX = Math.max(1, Math.min(device.width - 1, rx));
+    const clampedY = Math.max(1, Math.min(device.height - 1, ry));
+    return gesture.tap(clampedX, clampedY, randInt(38, 84));
+  }
+
   function tapPointHuman(x, y, jitterPt) {
     const j = (jitterPt === undefined) ? 2.5 : Math.abs(jitterPt);
     const px = Math.max(1, Math.min(device.width - 1, Number(x) + randFloat(-j, j)));
@@ -163,12 +313,8 @@ enum PreludeJS {
   }
 
   // =========================================================================
-  // 3. Snapshot Frame Locking (`withSnapshot`), Tree Tuning & Polymorphic Nodes
+  // 3. Snapshot Frame Locking (`withSnapshot`), Anti-Freeze Page Change Detection & Nodes
   // =========================================================================
-  /**
-   * Freeze both the native AX node tree and screen capture within `fn()`:
-   * Multiple `exists()`, `findImage()`, `matchColor()` calls inside `fn` share ONE snapshot (0 extra IPC)!
-   */
   function withSnapshot(fn) {
     if (typeof fn !== "function") return undefined;
     if (typeof __lockSnapshot === "function") __lockSnapshot();
@@ -289,7 +435,6 @@ enum PreludeJS {
   function readText(target, timeoutMs) {
     const el = wait(target, (timeoutMs === undefined) ? 1500 : timeoutMs);
     if (!el) return "";
-    // For TextField/SearchField prefer actual input value when label is just placeholder/title
     if ((el.type === "TextField" || el.type === "SearchField" || el.type === "TextView") && el.value) {
       return el.value;
     }
@@ -306,6 +451,19 @@ enum PreludeJS {
     const timeoutMs = (typeof b === "number") ? b : 3000;
     const el = wait(a, timeoutMs);
     return el ? tapRectHuman(el.bounds) : false;
+  }
+
+  /**
+   * Click a random point inside the target node's valid bounds (anti-risk detection).
+   */
+  function clickRandom(target, timeoutMs, paddingRatio) {
+    if (isNodeObject(target)) {
+      const pad = (typeof timeoutMs === "number" && timeoutMs > 0 && timeoutMs < 1) ? timeoutMs : paddingRatio;
+      return tapRectRandomRange(target.bounds, pad);
+    }
+    const ms = (typeof timeoutMs === "number") ? timeoutMs : 3000;
+    const el = wait(target, ms);
+    return el ? tapRectRandomRange(el.bounds, paddingRatio) : false;
   }
 
   function clickExact(text, timeoutMs) {
@@ -375,6 +533,82 @@ enum PreludeJS {
     tapPointHuman(tx, ty, 3);
     sleep(randInt(65, 115));
     return tapPointHuman(tx + randFloat(-4, 4), ty + randFloat(-4, 4), 2);
+  }
+
+  // --- Anti-Freeze 30s Page Change Fingerprint (AX Structure + 16x16 Center Perceptual Visual Hash) ---
+  const POPCOUNT_NIBBLE = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+
+  function hammingDistanceHex(hexA, hexB) {
+    if (!hexA || !hexB || hexA.length !== hexB.length) return 0;
+    let dist = 0;
+    for (let i = 0; i < hexA.length; i++) {
+      const a = parseInt(hexA.charAt(i), 16);
+      const b = parseInt(hexB.charAt(i), 16);
+      if (!isNaN(a) && !isNaN(b)) {
+        dist += POPCOUNT_NIBBLE[(a ^ b) & 15];
+      }
+    }
+    return dist;
+  }
+
+  function capturePageFingerprint() {
+    const curBundle = currentApp();
+    const rawNodes = node().maxDepth(16).visible(true).findAll();
+    const parts = [];
+    let count = 0;
+    for (let i = 0; i < rawNodes.length && count < 65; i++) {
+      const n = rawNodes[i];
+      const b = n.bounds || {};
+      // Exclude top 48pt status bar clock / battery / network strength changes
+      if (Number(b.y || 0) < 48 && Number(b.height || 0) < 44) continue;
+      count++;
+      const qx = Math.round(Number(b.x || 0) / 10);
+      const qy = Math.round(Number(b.y || 0) / 10);
+      parts.push(`${n.type}|${n.id}|${n.text}|${n.value}|${qx},${qy}`);
+    }
+    const rawSig = parts.join(";");
+    const nodeHash = (typeof crypto !== "undefined" && crypto.md5) ? crypto.md5(rawSig) : rawSig;
+    const visualHash = (typeof __screenVisualHash === "function") ? __screenVisualHash() : "";
+    return {
+      ts: Date.now(),
+      app: curBundle,
+      nodeCount: count,
+      nodeHash: nodeHash,
+      visualHash: visualHash
+    };
+  }
+
+  function hasPageChangedSince(prevFp) {
+    if (!prevFp || typeof prevFp !== "object") return true;
+    const nowFp = capturePageFingerprint();
+    if (prevFp.app && nowFp.app && prevFp.app !== nowFp.app) {
+      return true;
+    }
+    if (prevFp.nodeHash !== nowFp.nodeHash) {
+      return true;
+    }
+    if (prevFp.visualHash && nowFp.visualHash) {
+      return hammingDistanceHex(prevFp.visualHash, nowFp.visualHash) >= 4;
+    }
+    return false;
+  }
+
+  /**
+   * Monitor page over `timeoutMs` (default 30000ms = 30s):
+   * Returns `true` immediately as soon as the UI tree or visual canvas changes;
+   * Returns `false` if the screen stays completely frozen/unchanged for the entire duration.
+   */
+  function waitPageChange(timeoutMs) {
+    const ms = (timeoutMs === undefined) ? 30000 : Math.max(400, Number(timeoutMs));
+    const baseFp = capturePageFingerprint();
+    const deadline = Date.now() + ms;
+    while (!isStopped() && Date.now() < deadline) {
+      sleep(Math.min(750, Math.max(120, deadline - Date.now())));
+      if (hasPageChangedSince(baseFp)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // --- Spatial Relative Element Lookup (rightOf / leftOf / below / above / near) ---
@@ -449,10 +683,29 @@ enum PreludeJS {
   function readRightOf(anchor, filter) { const n = findRightOf(anchor, filter); return n ? (n.value || n.text || "") : ""; }
 
   // =========================================================================
-  // 4. Swipes, TikTok Video Feed, Clipboard Paste & Input Clear
+  // 4. Swipes, Custom Trajectory Slider Drag (`swipePath`), Feed & Input
   // =========================================================================
   function swipe(x1, y1, x2, y2, durationMs) {
     return gesture.swipe(x1, y1, x2, y2, durationMs || randInt(240, 380));
+  }
+
+  function swipePath(points, durationMs) {
+    if (!Array.isArray(points) || points.length < 2) return false;
+    return gesture.swipePath(points, durationMs || randInt(480, 780));
+  }
+
+  function dragSlider(startX, startY, distanceX, durationMs) {
+    const sx = Number(startX);
+    const sy = Number(startY);
+    const dist = Number(distanceX);
+    const pts = [
+      [sx, sy],
+      [sx + dist * 0.28, sy + randFloat(-2.5, 2.5)],
+      [sx + dist * 0.65, sy + randFloat(-3.0, 3.0)],
+      [sx + dist + randFloat(2.0, 4.5), sy + randFloat(-1.5, 1.5)],
+      [sx + dist, sy + randFloat(-0.8, 0.8)]
+    ];
+    return swipePath(pts, durationMs || randInt(560, 860));
   }
 
   function swipeUp(ratio, durationMs) {
@@ -565,7 +818,7 @@ enum PreludeJS {
   }
 
   // =========================================================================
-  // 5. App Lifecycle, Media Album & Storage Cleanup, 2FA TOTP & Proxy IP Guard
+  // 5. App Control (`startApp`/`stopApp`/`currentApp`/`clearRecentApps`), VPN, Album & IP
   // =========================================================================
   function openApp(nameOrBundleId, waitMs) {
     const candidates = resolveBundles(nameOrBundleId);
@@ -578,6 +831,7 @@ enum PreludeJS {
     }
     return false;
   }
+  const startApp = openApp;
 
   function killApp(nameOrBundleId) {
     const candidates = resolveBundles(nameOrBundleId);
@@ -587,11 +841,100 @@ enum PreludeJS {
     }
     return anyOk;
   }
+  const stopApp = killApp;
 
   function restartApp(nameOrBundleId, waitMs) {
     killApp(nameOrBundleId);
     sleep(600);
     return openApp(nameOrBundleId, (waitMs === undefined) ? 2500 : waitMs);
+  }
+
+  function currentAppInfo() {
+    if (app && typeof app.currentInfo === "function") {
+      const info = app.currentInfo() || {};
+      return {
+        bundleId: String(info.bundleId || ""),
+        name: String(info.name || ""),
+        pid: Number(info.pid || 0)
+      };
+    }
+    return { bundleId: String(app.currentBundleId() || ""), name: "", pid: 0 };
+  }
+
+  function currentApp() {
+    const info = currentAppInfo();
+    return info.bundleId || String(app.currentBundleId() || "");
+  }
+
+  /**
+   * Swipe up in iOS App Switcher to clean recent background apps:
+   * - Automatically double-presses Home button on iPhone 7 / 6s Plus, or bottom-edge hover-drag on Face ID iPhones;
+   * - Automatically detects & skips iAutoJS's own card so the runner never kills itself!
+   */
+  function clearRecentApps(maxCount) {
+    const limit = Math.max(1, Number(maxCount === undefined ? 6 : maxCount));
+    const w = device.width;
+    const h = device.height;
+    const hasHome = Boolean(device && device.hasHomeButton);
+
+    if (hasHome) {
+      gesture.pressKey("home");
+      sleep(85);
+      gesture.pressKey("home");
+    } else {
+      // Bottom-edge drag up + pause to trigger iOS Face ID App Switcher
+      swipePath([
+        [w * 0.5, h - 3],
+        [w * 0.5, h * 0.78],
+        [w * 0.5, h * 0.62],
+        [w * 0.5, h * 0.62]
+      ], 680);
+    }
+    sleep(950);
+
+    let cleared = 0;
+    let skippedSelf = 0;
+    for (let step = 0; step < limit + 2 && cleared < limit && !isStopped(); step++) {
+      const nodes = node().includeSystemAlerts(true).maxDepth(16).findAll();
+      let centerHasSelf = false;
+      let anyCardFound = false;
+
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        const b = n.bounds || {};
+        const txt = `${n.id || ""} ${n.label || ""} ${n.title || ""} ${n.text || ""}`;
+        if (b.width > w * 0.32 && b.height > h * 0.25) {
+          anyCardFound = true;
+        }
+        if (/iAutoJS|com\.iautojs/i.test(txt)) {
+          if (b.centerX >= w * 0.18 && b.centerX <= w * 0.82) {
+            centerHasSelf = true;
+          }
+        }
+      }
+
+      if (!anyCardFound && step > 0) {
+        break;
+      }
+
+      if (centerHasSelf) {
+        skippedSelf++;
+        if (skippedSelf >= 2) break;
+        // Shift switcher carousel sideways so iAutoJS card moves out of center
+        gesture.swipe(w * 0.22, h * 0.52, w * 0.82, h * 0.52, 260);
+        sleep(480);
+        continue;
+      }
+
+      const sx = w * randFloat(0.46, 0.55);
+      gesture.swipe(sx, h * 0.66, sx + randFloat(-10, 10), h * 0.08, randInt(190, 250));
+      cleared++;
+      sleepRandom(380, 560);
+    }
+
+    home();
+    sleep(450);
+    return cleared;
   }
 
   function openLink(url, waitMs) {
@@ -603,8 +946,144 @@ enum PreludeJS {
   function home() { return gesture.pressKey("home"); }
   function lock() { return gesture.pressKey("lock"); }
   function vibrate() { sys.vibrate(); }
+
+  // --- Media Album Split Save (`saveImageToAlbum`, `saveVideoToAlbum`), `clearAllPhotos` & `modifyFileMD5` ---
   function saveToAlbum(source) { return sys.saveToAlbum(String(source ?? "")); }
+  function saveImageToAlbum(source) { return sys.saveImageToAlbum(String(source ?? "")); }
+  function saveVideoToAlbum(source, timeoutSec) {
+    return sys.saveVideoToAlbum(String(source ?? ""), timeoutSec === undefined ? 90 : Number(timeoutSec));
+  }
   function cleanAlbum(keepLastN) { return sys.cleanAlbum(keepLastN === undefined ? 0 : Number(keepLastN)); }
+  function clearAllPhotos() { return sys.clearAllPhotos(); }
+  function modifyFileMD5(path) { return sys.modifyFileMD5(String(path ?? "")); }
+
+  // --- VPN Millisecond Tunnel Detection, Dual-Channel Switch (`vpnOn`/`vpnOff`) & Cellular IP Reset ---
+  function getVpnInfo() {
+    if (typeof __detectVPN === "function") {
+      const info = __detectVPN() || {};
+      return {
+        active: Boolean(info.active),
+        interfaces: Array.isArray(info.interfaces) ? info.interfaces : []
+      };
+    }
+    return { active: false, interfaces: [] };
+  }
+
+  function isVpnActive() {
+    return getVpnInfo().active;
+  }
+
+  function waitVpnState(expected, timeoutMs) {
+    const deadline = Date.now() + Math.max(500, Number(timeoutMs || 4000));
+    while (!isStopped() && Date.now() < deadline) {
+      if (isVpnActive() === expected) return true;
+      sleep(250);
+    }
+    return isVpnActive() === expected;
+  }
+
+  function setVpn(enable, options) {
+    const target = Boolean(enable);
+    const opts = Object.assign({ via: "auto", returnApp: "" }, options || {});
+    if (isVpnActive() === target) {
+      if (opts.returnApp) openApp(opts.returnApp, 1000);
+      return true;
+    }
+
+    const via = String(opts.via || "auto").toLowerCase();
+
+    // Channel 1: Instant Shadowrocket URL Scheme (0.5s toggle)
+    if (via === "auto" || via === "shadowrocket") {
+      const scheme = target ? "shadowrocket://connect" : "shadowrocket://disconnect";
+      if (app.openURL(scheme)) {
+        if (waitVpnState(target, 3800)) {
+          if (opts.returnApp) openApp(opts.returnApp, 1200);
+          return true;
+        }
+      }
+    }
+
+    // Channel 2: Universal iOS Settings -> VPN Native Switch fallback
+    if (via === "auto" || via === "settings") {
+      if (!app.openURL("App-Prefs:root=General&path=VPN")) {
+        openApp("settings", 1300);
+      } else {
+        sleep(1300);
+      }
+
+      // Find VPN Switch directly on Settings home or inside VPN detail page
+      let vpnSwitch = findRightOf("VPN", "Switch") || node().type("Switch").textContains("VPN").findOne(1200);
+      if (!vpnSwitch) {
+        if (click("VPN", 1800)) {
+          sleep(1000);
+          vpnSwitch = node().type("Switch").findOne(1500);
+        }
+      }
+
+      if (vpnSwitch) {
+        const valStr = String(vpnSwitch.value || "").toLowerCase();
+        const isSwitchOn = (valStr === "1" || valStr === "true" || valStr === "on");
+        if (isSwitchOn !== target) {
+          tapRectHuman(vpnSwitch.bounds, 2);
+        }
+        const ok = waitVpnState(target, 5500);
+        if (opts.returnApp) openApp(opts.returnApp, 1200);
+        return ok;
+      }
+    }
+
+    if (opts.returnApp) openApp(opts.returnApp, 1000);
+    return isVpnActive() === target;
+  }
+
+  function vpnOn(options) { return setVpn(true, options); }
+  function vpnOff(options) { return setVpn(false, options); }
+
+  function resetCellularIP(offSeconds) {
+    const offSec = Math.max(3, Number(offSeconds === undefined ? 6 : offSeconds));
+    const prevApp = currentApp();
+    if (!app.openURL("App-Prefs:")) {
+      openApp("settings", 1400);
+    } else {
+      sleep(1400);
+    }
+
+    const findAirplaneSwitch = function () {
+      return node().type("Switch").textContains("飞行模式").findOne(800)
+        || node().type("Switch").textContains("Airplane").findOne(800)
+        || findRightOf("飞行模式", "Switch")
+        || findRightOf("Airplane Mode", "Switch");
+    };
+
+    let sw = findAirplaneSwitch();
+    if (!sw) {
+      swipeDown(0.5);
+      sleep(600);
+      sw = findAirplaneSwitch();
+    }
+    if (!sw) {
+      log("[resetCellularIP] Airplane Mode switch not found in Settings");
+      return false;
+    }
+
+    // Turn ON Airplane Mode
+    if (String(sw.value || "") !== "1") {
+      tapRectHuman(sw.bounds, 2);
+    }
+    log(`[resetCellularIP] Airplane Mode ON for ${offSec}s to release base-station IP...`);
+    sleep(offSec * 1000);
+
+    // Turn OFF Airplane Mode
+    const swOff = findAirplaneSwitch() || sw;
+    tapRectHuman(swOff.bounds, 2);
+    log("[resetCellularIP] Airplane Mode OFF, waiting for cellular registration...");
+    sleep(4500);
+
+    if (prevApp && prevApp.indexOf("Preferences") === -1 && prevApp.indexOf("iautojs") === -1) {
+      openApp(prevApp, 1200);
+    }
+    return true;
+  }
 
   function totp(secret) { return sys.totp(String(secret ?? "")); }
   function totpFresh(secret, minRemainSec) {
@@ -661,7 +1140,7 @@ enum PreludeJS {
   }
 
   // =========================================================================
-  // 6. Accelerate Template Matching (`findImage`), Screenshot, Vision OCR & Color
+  // 6. Accelerate Template Matching (`findImage`/`clickImageRandom`), QR Code, OCR & Color
   // =========================================================================
   function setOcrLang(langs) { ocr.setLang(langs); }
   function setOcrMode(mode) { ocr.setMode(String(mode || "accurate")); }
@@ -687,10 +1166,17 @@ enum PreludeJS {
   }
 
   function waitImage(templatePath, timeoutMs, options) {
-    const ms = (timeoutMs === undefined) ? 4000 : Math.max(0, Number(timeoutMs));
+    let ms = 4000;
+    let opts = options;
+    if (typeof timeoutMs === "object" && timeoutMs !== null) {
+      opts = timeoutMs;
+      ms = 4000;
+    } else if (timeoutMs !== undefined) {
+      ms = Math.max(0, Number(timeoutMs));
+    }
     const deadline = Date.now() + ms;
     do {
-      const hit = images.findImage(String(templatePath), options);
+      const hit = images.findImage(String(templatePath), opts);
       if (hit) return hit;
       if (ms === 0 || Date.now() >= deadline) break;
       sleep(220);
@@ -709,6 +1195,30 @@ enum PreludeJS {
     }
     const hit = waitImage(templatePath, ms, opts);
     return hit ? tapRectHuman(hit, 4) : false;
+  }
+
+  /**
+   * Template matching + Random point click within the matched image bounds (anti-risk detection).
+   */
+  function clickImageRandom(templatePath, timeoutMs, options) {
+    let ms = 3000;
+    let opts = options;
+    if (typeof timeoutMs === "object" && timeoutMs !== null) {
+      opts = timeoutMs;
+      ms = 3000;
+    } else if (typeof timeoutMs === "number") {
+      ms = timeoutMs;
+    }
+    const hit = waitImage(templatePath, ms, opts);
+    if (!hit) return false;
+    const pad = (opts && opts.paddingRatio !== undefined) ? opts.paddingRatio : 0.18;
+    return tapRectRandomRange(hit, pad);
+  }
+
+  function scanQRCode(region) {
+    if (typeof __scanQRCode !== "function") return null;
+    const res = region ? __scanQRCode(region) : __scanQRCode();
+    return res || null;
   }
 
   function screenshot(savePath, region, quality) {
@@ -802,7 +1312,7 @@ enum PreludeJS {
   };
 
   // =========================================================================
-  // 8. Nested Modular require(), Cloud Config, Human Takeover & State Machine
+  // 8. Multi-File Encrypted Package require(), Dynamic `ui.getConfig()`, `threads.*` & Cloud
   // =========================================================================
   const __moduleCache = {};
 
@@ -826,15 +1336,23 @@ enum PreludeJS {
     return stack.join("/");
   }
 
+  function loadRawModuleSource(normKey) {
+    if (typeof __readModuleScript === "function") {
+      const hit = __readModuleScript(normKey);
+      if (hit) return hit;
+    }
+    return __fsNative.readScript(normKey);
+  }
+
   function createRequire(currentDir) {
     return function localRequire(moduleName) {
       const normKey = normalizeModulePath(currentDir, moduleName);
       if (!normKey) throw new Error("Empty require() path");
       if (__moduleCache[normKey]) return __moduleCache[normKey].exports;
 
-      const code = __fsNative.readScript(normKey);
+      const code = loadRawModuleSource(normKey);
       if (!code) {
-        throw new Error(`Module not found: "${normKey}" (place in scripts/ or data/modules/)`);
+        throw new Error(`Module not found: "${normKey}"`);
       }
       const mod = { exports: {} };
       __moduleCache[normKey] = mod;
@@ -845,7 +1363,56 @@ enum PreludeJS {
       return mod.exports;
     };
   }
-  const require = createRequire("");
+  const rootEntryDir = (typeof __entryModuleDir === "string") ? __entryModuleDir : "";
+  const require = createRequire(rootEntryDir);
+
+  const ui = {
+    getConfig: function (defaults) {
+      const pkgCfg = (typeof __getUIConfig === "function") ? (__getUIConfig() || {}) : {};
+      const cloudCfg = (typeof __cloudGetConfig === "function") ? (__cloudGetConfig() || {}) : {};
+      return Object.assign({}, defaults || {}, pkgCfg, cloudCfg);
+    },
+    get: function (key, defaultValue) {
+      const all = ui.getConfig();
+      return (all && all[key] !== undefined) ? all[key] : defaultValue;
+    }
+  };
+
+  const threads = {
+    start: function (fn) {
+      if (typeof fn !== "function") {
+        throw new Error("threads.start(fn) requires a function argument");
+      }
+      if (typeof __threadsNative === "undefined") return null;
+      return __threadsNative.startSource(fn.toString());
+    },
+    setShared: function (key, value) {
+      if (typeof __threadsNative === "undefined") return;
+      const k = String(key ?? "");
+      if (!k) return;
+      if (value === undefined) {
+        __threadsNative.setSharedRaw(k, null);
+      } else {
+        __threadsNative.setSharedRaw(k, JSON.stringify(value));
+      }
+    },
+    getShared: function (key, defaultValue) {
+      if (typeof __threadsNative === "undefined") return defaultValue;
+      const raw = __threadsNative.getSharedRaw(String(key ?? ""));
+      if (raw === null || raw === undefined) return defaultValue;
+      try {
+        return JSON.parse(raw);
+      } catch (_) {
+        return raw;
+      }
+    },
+    clearShared: function () {
+      if (typeof __threadsNative !== "undefined") __threadsNative.clearShared();
+    },
+    stopAll: function () {
+      if (typeof __threadsNative !== "undefined") __threadsNative.stopAll();
+    }
+  };
 
   function retry(times, intervalMs, fn) {
     const max = Math.max(1, Number(times || 3));
@@ -862,9 +1429,6 @@ enum PreludeJS {
     return false;
   }
 
-  /**
-   * Merge defaults -> local saved config -> remote Cloud Server task override (`task.start.config`)!
-   */
   function defineConfig(defaults, namespace) {
     const key = "cfg." + (namespace || "default");
     const savedRaw = storage.get(key);
@@ -872,8 +1436,9 @@ enum PreludeJS {
     if (savedRaw) {
       try { saved = JSON.parse(savedRaw) || {}; } catch (_) {}
     }
+    const pkgCfg = (typeof __getUIConfig === "function") ? (__getUIConfig() || {}) : {};
     const cloudOverride = (typeof __cloudGetConfig === "function") ? (__cloudGetConfig() || {}) : {};
-    return Object.assign({}, defaults || {}, saved, cloudOverride);
+    return Object.assign({}, defaults || {}, saved, pkgCfg, cloudOverride);
   }
 
   function saveConfig(values, namespace) {
@@ -895,9 +1460,6 @@ enum PreludeJS {
   function requestHuman(reason, timeoutMs) { return cloud.requestHuman(reason, timeoutMs); }
   function reportCloud(eventName, payload) { return cloud.report(eventName, payload); }
 
-  /**
-   * Declarative Anti-Stuck State Machine: returns true ONLY when a rule returns "DONE" or "STOP"
-   */
   function runFlow(rules, options) {
     const opts = Object.assign({ maxSteps: 500, intervalMs: 600, stuckTimeoutMs: 45000, onStuck: null }, options || {});
     let lastMatchAt = Date.now();
@@ -930,7 +1492,7 @@ enum PreludeJS {
   }
 
   // =========================================================================
-  // 9. Auto Popup Guard & TikTok High-Level Suite (with Native DeepLink Instant Jumps)
+  // 9. Auto Popup Guard & TikTok High-Level Suite
   // =========================================================================
   function autoDismiss(words) {
     const list = Array.isArray(words) ? words : [String(words)];
@@ -1011,22 +1573,28 @@ enum PreludeJS {
   };
 
   const exportsMap = {
-    APP_MAP, randInt, randFloat, chance, sleepRandom, waitRandom: sleepRandom,
-    randomChoice, randomString, spintax, status, toast: status, abort,
-    withSnapshot, setTreeOptions, deviceHealth, setPowerSave, gc, keepAlive,
+    APP_MAP, randInt, randFloat, chance, delay, sleepSec, sleepRandom, waitRandom: sleepRandom,
+    timer, waitUntil, randomChoice, randomString, spintax,
+    status, toast, alert, confirm, prompt, abort,
+    withSnapshot, setTreeOptions, deviceHealth, freeDiskMB, getDeviceModel,
+    setPowerSave, setBrightness, getBrightness, keepScreenOn, muteDevice, gc, keepAlive,
     wait, waitExact, waitId, waitAny, waitAll, waitGone, exists, existsId, countNodes, findAllTexts, readText,
-    click, clickExact, clickId, clickAt, clickIf, clickAny, smartClick, longClick, doubleTap,
+    click, clickRandom, clickExact, clickId, clickAt, clickIf, clickAny, smartClick, longClick, doubleTap,
+    capturePageFingerprint, hasPageChangedSince, waitPageChange,
     findRightOf, findLeftOf, findBelow, findAbove, findNear,
     clickRightOf, clickLeftOf, clickBelow, clickAbove, clickNear, readBelow, readRightOf,
-    swipe, swipeUp, swipeDown, swipeLeft, swipeRight, back,
+    swipe, swipePath, dragSlider, swipeUp, swipeDown, swipeLeft, swipeRight, back,
     nextVideo, prevVideo, scrollWait, scrollClick,
     input, getClipboard, setClipboard, paste, clearInput,
-    openApp, killApp, restartApp, openLink, home, lock, vibrate, saveToAlbum, cleanAlbum,
+    openApp, startApp, killApp, stopApp, restartApp, currentApp, currentAppInfo, clearRecentApps,
+    openLink, home, lock, vibrate,
+    saveToAlbum, saveImageToAlbum, saveVideoToAlbum, cleanAlbum, clearAllPhotos, modifyFileMD5,
+    getVpnInfo, isVpnActive, setVpn, vpnOn, vpnOff, resetCellularIP,
     totp, totpFresh, checkIP, ensureCountry,
     setOcrLang, setOcrMode, ocrAll, ocrFind, ocrClick,
-    findImage, findAllImages, existsImage, waitImage, clickImage, screenshot,
+    findImage, findAllImages, existsImage, waitImage, clickImage, clickImageRandom, scanQRCode, screenshot,
     getColor, matchColor, findColor, findColors, clickColor,
-    fs, require, retry, defineConfig, saveConfig, cloud, requestHuman, reportCloud, runFlow,
+    fs, require, ui, threads, retry, defineConfig, saveConfig, cloud, requestHuman, reportCloud, runFlow,
     autoDismiss, tiktok
   };
 

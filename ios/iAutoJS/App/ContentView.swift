@@ -1,6 +1,7 @@
 //
 //  ContentView.swift
-//  iAutoJS v0.4.0 手机端四标签工作台（脚本库+苹果7双重保活 / 免电脑6位码激活 / 节点与视觉异步探针 / 自建云控与日志，100% 兼容 iOS 15.0+）
+//  iAutoJS v0.5.0 手机端四标签工作台
+//  （按编号下载加密脚本包 + ui.json 原生动态参数界面 [禁止手机查看/编辑源码] + 冷启动自动自激活 + 底部安卓风悬浮 Toast，100% 兼容 iOS 15.0+）
 //
 
 import SwiftUI
@@ -19,22 +20,23 @@ struct ContentView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
+        ZStack(alignment: .bottom) {
             // 隐藏挂载的 AVSampleBufferDisplayLayer（未开启 PiP 时零空转开销）
             PiPLayerHostRepresentable(manager: controller.keepAliveManager)
                 .frame(width: 1, height: 1)
 
             TabView {
-                ScriptsTabView(
+                PackageCenterTabView(
                     controller: controller,
-                    scriptStore: controller.scriptStore,
+                    packageStore: controller.packageStore,
+                    pairing: controller.pairingController,
                     jsRuntime: jsRuntime,
                     keepAlive: controller.keepAliveManager,
                     health: controller.healthMonitor,
                     cloud: controller.cloudAgent
                 )
                 .tabItem {
-                    Label("脚本库", systemImage: "play.rectangle.fill")
+                    Label("脚本中心", systemImage: "shippingbox.fill")
                 }
 
                 ActivationTabView(
@@ -42,7 +44,7 @@ struct ContentView: View {
                     pairing: controller.pairingController
                 )
                 .tabItem {
-                    Label("免电脑激活", systemImage: "bolt.shield.fill")
+                    Label("自动激活", systemImage: "bolt.shield.fill")
                 }
 
                 InspectorTabView(
@@ -63,47 +65,69 @@ struct ContentView: View {
                     Label("云控与日志", systemImage: "terminal.fill")
                 }
             }
+
+            // 应用内底部安卓风半透明 Toast 弹窗胶囊（跨 App 后台运行时自动切换为 iOS 顶部通知横幅）
+            if let toastText = controller.inAppToastText, !toastText.isEmpty {
+                Text(toastText)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.84))
+                    .clipShape(Capsule())
+                    .shadow(color: Color.black.opacity(0.25), radius: 6, x: 0, y: 3)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 64)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
         }
+        .animation(.easeInOut(duration: 0.2), value: controller.inAppToastText)
     }
 }
 
-// MARK: - Tab 1: 脚本管理、苹果 7 四重保活、内存健康与悬浮窗
+// MARK: - Tab 1: 加密脚本包中心（输编号下载 / 动态参数界面启动 / 苹果 7 双重保活 / 零源码暴露）
 
-private struct ScriptsTabView: View {
+private struct PackageCenterTabView: View {
     @ObservedObject var controller: AppController
-    @ObservedObject var scriptStore: ScriptStore
+    @ObservedObject var packageStore: PackageStore
+    @ObservedObject var pairing: SelfPairingController
     @ObservedObject var jsRuntime: JSRuntime
     @ObservedObject var keepAlive: KeepAlivePiPManager
     @ObservedObject var health: MemoryAndDeviceMonitor
     @ObservedObject var cloud: CloudAgent
 
-    @State private var editingScript: ScriptItem?
-    @State private var showNewSheet = false
-    @State private var newName = ""
-    @State private var newCode = "// 新建自动化脚本\nstatus(\"Running\");\nlog(\"iOS:\", device.systemVersion, device.health());\n"
+    @State private var codeInput: String = ""
 
     var body: some View {
         NavigationView {
             List {
-                Section(header: Text("驱动、内存健康与苹果 7 防杀后台")) {
+                // 1. 驱动自激活状态、内存水位与防杀后台
+                Section(header: Text("驱动自激活、内存健康与苹果 7 防杀后台")) {
                     HStack {
                         Circle()
                             .fill(jsRuntime.driver.isActive ? Color.green : Color.orange)
                             .frame(width: 10, height: 10)
-                        Text(jsRuntime.driver.isActive ? "原生节点驱动已激活" : "驱动未激活（请前往『免电脑激活』或插线激活）")
+                        Text(driverStatusSummary)
                             .font(.subheadline)
                         Spacer()
+                        if !jsRuntime.driver.isActive && pairing.hasAnyPairingCredential {
+                            Button("重试自激活") {
+                                pairing.startOnDeviceSelfActivation(silentAuto: false)
+                            }
+                            .font(.caption.bold())
+                            .buttonStyle(BorderlessButtonStyle())
+                        }
                     }
 
                     HStack {
-                        Text("内存 \(String(format: "%.1f", health.footprintMB))MB")
+                        Text("\(DeviceMetricsCache.shared.snapshot.humanModelName) · 内存 \(String(format: "%.1f", health.footprintMB))MB")
                             .font(.system(.caption, design: .monospaced))
                         if health.batteryPercent >= 0 {
-                            Text("· 电量 \(health.batteryPercent)%\(health.isCharging ? "⚡" : "")")
+                            Text("· \(health.batteryPercent)%\(health.isCharging ? "⚡" : "")")
                                 .font(.system(.caption, design: .monospaced))
                         }
-                        Text("· 温度 \(health.thermalState)")
-                            .font(.system(.caption, design: .monospaced))
                         Spacer()
                         Button("释放内存") {
                             DispatchQueue.global(qos: .utility).async {
@@ -111,6 +135,7 @@ private struct ScriptsTabView: View {
                             }
                         }
                         .font(.caption.bold())
+                        .buttonStyle(BorderlessButtonStyle())
                     }
                     .foregroundColor(.secondary)
 
@@ -133,7 +158,7 @@ private struct ScriptsTabView: View {
                         Button(action: { keepAlive.togglePiP() }) {
                             HStack {
                                 Image(systemName: keepAlive.isPiPActive ? "pip.exit" : "pip.enter")
-                                Text(keepAlive.isPiPActive ? "收起画中画实时日志浮窗" : "按需开启画中画日志浮窗")
+                                Text(keepAlive.isPiPActive ? "收起画中画实时日志浮窗" : "开启画中画悬浮状态窗")
                                     .fontWeight(.semibold)
                             }
                         }
@@ -154,7 +179,7 @@ private struct ScriptsTabView: View {
                         Button(action: { controller.stopAllExecution() }) {
                             HStack {
                                 Image(systemName: "stop.circle.fill")
-                                Text("紧急停止脚本 (\(jsRuntime.activeScriptName.isEmpty ? "循环待命" : jsRuntime.activeScriptName))")
+                                Text("紧急停止运行 (\(jsRuntime.activeScriptName.isEmpty ? "定时循环中" : jsRuntime.activeScriptName))")
                                     .fontWeight(.bold)
                             }
                             .foregroundColor(.red)
@@ -162,133 +187,406 @@ private struct ScriptsTabView: View {
                     }
                 }
 
-                Section(header: HStack {
-                    Text("本地脚本列表 (\(scriptStore.scripts.count))")
-                    Spacer()
-                    Button("+ 新建脚本") {
-                        newName = "脚本_\(scriptStore.scripts.count + 1).js"
-                        showNewSheet = true
+                // 2. 输入服务器编号下载打包脚本
+                Section(
+                    header: Text("📥 输入脚本编号下载 / 更新"),
+                    footer: Text("说明：电脑端打包好的加密脚本文件夹放至服务器后，在此输入编号（如 1001）即可一键下载到本机；开发期也可在电脑 VS Code 直接局域网发送到手机运行。")
+                ) {
+                    HStack {
+                        Image(systemName: "server.rack")
+                            .foregroundColor(.secondary)
+                        TextField("脚本服务器地址 (如 http://192.168.1.100:9100)", text: $packageStore.packageServerBaseURL)
+                            .font(.system(size: 12, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
                     }
-                    .font(.caption)
-                }) {
-                    ForEach(scriptStore.scripts) { item in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(item.name)
-                                    .font(.headline)
-                                Spacer()
-                                Button("编辑") {
-                                    editingScript = item
-                                }
-                                .font(.caption)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.secondary.opacity(0.15))
-                                .cornerRadius(6)
 
-                                Button("▶ 运行") {
-                                    scriptStore.selectedScriptId = item.id
-                                    _ = controller.runScript(code: item.code, name: item.name)
-                                }
-                                .font(.caption.bold())
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(Color.blue)
-                                .foregroundColor(.white)
-                                .cornerRadius(6)
+                    HStack(spacing: 10) {
+                        TextField("输入脚本编号 (如 1001)", text: $codeInput)
+                            .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                            .textFieldStyle(RoundedBorderTextFieldStyle())
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+
+                        Button(action: {
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            let target = codeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            packageStore.downloadAndInstallPackage(byCode: target.isEmpty ? packageStore.lastInputCode : target)
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: packageStore.isDownloading ? "arrow.triangle.2.circlepath" : "arrow.down.circle.fill")
+                                Text(packageStore.isDownloading ? "下载中" : "下载安装")
+                                    .fontWeight(.bold)
                             }
-                            Text("更新于 \(item.updatedAt) · \(item.code.count) 字符")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
+                            .font(.subheadline)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(packageStore.isDownloading ? Color.gray : Color.blue)
+                            .foregroundColor(.white)
+                            .cornerRadius(8)
                         }
-                        .buttonStyle(PlainButtonStyle())
-                        .padding(.vertical, 3)
+                        .buttonStyle(BorderlessButtonStyle())
+                        .disabled(packageStore.isDownloading)
                     }
-                    .onDelete { indexSet in
-                        for idx in indexSet where idx < scriptStore.scripts.count {
-                            scriptStore.deleteScript(id: scriptStore.scripts[idx].id)
+
+                    if !packageStore.downloadStatusMessage.isEmpty {
+                        Text(packageStore.downloadStatusMessage)
+                            .font(.caption)
+                            .foregroundColor(packageStore.downloadStatusMessage.hasPrefix("⚠️") ? .red : .secondary)
+                    }
+                }
+
+                // 3. 已安装加密脚本包列表（点开仅展示 ui.json 参数设置界面，严禁查看或编辑源码）
+                Section(header: Text("📦 已安装脚本包 (\(packageStore.packages.count)) · 点击卡片配置参数")) {
+                    if packageStore.packages.isEmpty {
+                        Text("暂未安装脚本包，请在上方输入脚本编号下载，或在电脑 VS Code 发送工程运行。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .padding(.vertical, 6)
+                    } else {
+                        ForEach(packageStore.packages) { pkg in
+                            NavigationLink(
+                                destination: DynamicPackageConfigView(
+                                    controller: controller,
+                                    packageStore: packageStore,
+                                    manifest: pkg
+                                )
+                            ) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 8) {
+                                        Text("#\(pkg.code)")
+                                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(Color.blue.opacity(0.14))
+                                            .foregroundColor(.blue)
+                                            .cornerRadius(5)
+
+                                        Text(pkg.name)
+                                            .font(.headline)
+                                            .lineLimit(1)
+
+                                        Spacer()
+
+                                        Button(action: {
+                                            packageStore.selectedPackageCode = pkg.code
+                                            let (ok, err) = controller.runInstalledPackage(code: pkg.code)
+                                            if !ok, let err = err {
+                                                controller.showToast(message: err, banner: false)
+                                            }
+                                        }) {
+                                            Text("▶ 启动")
+                                                .font(.caption.bold())
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(Color.green)
+                                                .foregroundColor(.white)
+                                                .cornerRadius(6)
+                                        }
+                                        .buttonStyle(BorderlessButtonStyle())
+                                    }
+
+                                    if !pkg.description.isEmpty {
+                                        Text(pkg.description)
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(2)
+                                    }
+
+                                    HStack {
+                                        Image(systemName: "lock.shield.fill")
+                                            .font(.system(size: 10))
+                                        Text("加密包 v\(pkg.version) · 更新于 \(pkg.updatedAt) · 点击进入参数界面")
+                                            .font(.caption2)
+                                    }
+                                    .foregroundColor(.secondary)
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
+                        .onDelete { indexSet in
+                            let currentList = packageStore.packages
+                            for idx in indexSet where idx < currentList.count {
+                                packageStore.deletePackage(code: currentList[idx].code)
+                            }
                         }
                     }
                 }
 
-                Section(header: Text("定时循环挂机")) {
-                    Button("每 30 秒自动循环运行选中脚本") {
-                        controller.startLoopingSelectedScript(intervalSeconds: 30)
+                // 4. 定时循环挂机
+                Section(header: Text("⏱ 定时循环挂机 (当前选中: \(packageStore.selectedPackageCode.isEmpty ? "无" : "#" + packageStore.selectedPackageCode))")) {
+                    Button("每 30 秒自动循环运行选中脚本包") {
+                        controller.startLoopingSelectedPackage(intervalSeconds: 30)
                     }
-                    Button("每 5 分钟自动循环运行选中脚本") {
-                        controller.startLoopingSelectedScript(intervalSeconds: 300)
+                    Button("每 5 分钟自动循环运行选中脚本包") {
+                        controller.startLoopingSelectedPackage(intervalSeconds: 300)
                     }
                 }
             }
-            .navigationTitle("iAutoJS v0.4.0")
-            .sheet(item: $editingScript) { item in
-                ScriptEditorSheet(
-                    title: "编辑脚本",
-                    initialName: item.name,
-                    initialCode: item.code
-                ) { savedName, savedCode in
-                    scriptStore.upsertScript(id: item.id, name: savedName, code: savedCode)
-                }
-            }
-            .sheet(isPresented: $showNewSheet) {
-                ScriptEditorSheet(
-                    title: "新建脚本",
-                    initialName: newName,
-                    initialCode: newCode
-                ) { savedName, savedCode in
-                    scriptStore.upsertScript(id: nil, name: savedName, code: savedCode)
+            .navigationTitle("iAutoJS v0.5.0")
+            .onAppear {
+                if codeInput.isEmpty {
+                    codeInput = packageStore.lastInputCode
                 }
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
     }
+
+    private var driverStatusSummary: String {
+        if jsRuntime.driver.isActive {
+            return "原生节点驱动已激活 (可脱机跨App)"
+        }
+        if case .activating(let step) = pairing.phase {
+            return "自动激活中: \(step)"
+        }
+        if pairing.hasAnyPairingCredential {
+            return "驱动待激活 (已存本机凭证)"
+        }
+        return "驱动未激活 (首次请插电脑或6位码配对)"
+    }
 }
 
-private struct ScriptEditorSheet: View {
-    @Environment(\.presentationMode) private var presentationMode
-    let title: String
-    @State var name: String
-    @State var code: String
-    let onSave: (String, String) -> Void
+// MARK: - 加密脚本包动态 UI 参数配置界面 (渲染 ui.json，无任何源码查看/编辑功能)
 
-    init(title: String, initialName: String, initialCode: String, onSave: @escaping (String, String) -> Void) {
-        self.title = title
-        self._name = State(initialValue: initialName)
-        self._code = State(initialValue: initialCode)
-        self.onSave = onSave
-    }
+private struct DynamicPackageConfigView: View {
+    @Environment(\.presentationMode) private var presentationMode
+    @ObservedObject var controller: AppController
+    @ObservedObject var packageStore: PackageStore
+    let manifest: InstalledPackageManifest
+
+    @State private var schema: PackageUISchema = PackageUISchema(title: "", subtitle: "", items: [])
+    @State private var boolValues: [String: Bool] = [:]
+    @State private var textValues: [String: String] = [:]
 
     var body: some View {
-        NavigationView {
-            VStack(spacing: 0) {
-                TextField("脚本文件名", text: $name)
-                    .textFieldStyle(RoundedBorderTextFieldStyle())
-                    .padding(10)
-                Divider()
-                TextEditor(text: $code)
-                    .font(.system(size: 13, design: .monospaced))
-                    .autocapitalization(.none)
-                    .disableAutocorrection(true)
-                    .padding(6)
-            }
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("取消") { presentationMode.wrappedValue.dismiss() }
+        Form {
+            Section {
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.fill")
+                        .foregroundColor(.blue)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("#\(manifest.code) · \(manifest.name) (v\(manifest.version))")
+                            .font(.subheadline.bold())
+                        Text(schema.subtitle.isEmpty ? "已打包加密脚本 · 源码受保护不可查看与编辑" : schema.subtitle)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("保存") {
-                        onSave(name, code)
+                .padding(.vertical, 2)
+            }
+
+            Section(header: Text(schema.title.isEmpty ? "运行参数设置" : schema.title)) {
+                if schema.items.isEmpty {
+                    Text("该脚本包无需额外配置参数，可直接点击下方启动运行。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(schema.items) { field in
+                        renderField(field)
+                    }
+                }
+            }
+
+            Section {
+                Button(action: {
+                    saveCurrentForm()
+                    let (started, err) = controller.runInstalledPackage(code: manifest.code)
+                    if started {
+                        controller.showToast(message: "已保存配置并启动 #\(manifest.code)", banner: false)
                         presentationMode.wrappedValue.dismiss()
+                    } else if let err = err {
+                        controller.showToast(message: err, banner: false)
+                    }
+                }) {
+                    HStack {
+                        Spacer()
+                        Image(systemName: "play.fill")
+                        Text("保存配置并立即启动")
+                            .fontWeight(.bold)
+                        Spacer()
+                    }
+                    .padding(.vertical, 4)
+                }
+                .foregroundColor(.blue)
+
+                Button(action: {
+                    saveCurrentForm()
+                    controller.showToast(message: "参数已保存", banner: false)
+                }) {
+                    HStack {
+                        Spacer()
+                        Text("仅保存参数配置")
+                        Spacer()
+                    }
+                }
+                .foregroundColor(.secondary)
+            }
+        }
+        .navigationTitle("#\(manifest.code) 参数配置")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("在线更新") {
+                    saveCurrentForm()
+                    packageStore.downloadAndInstallPackage(byCode: manifest.code) { ok, msg in
+                        if ok {
+                            reloadSchemaAndValues()
+                        }
+                        controller.showToast(message: msg, banner: false)
                     }
                 }
             }
         }
+        .onAppear {
+            reloadSchemaAndValues()
+        }
+    }
+
+    @ViewBuilder
+    private func renderField(_ field: PackageUIField) -> some View {
+        switch field.type {
+        case "label":
+            Text(field.label)
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+        case "switch":
+            Toggle(field.label, isOn: Binding(
+                get: { boolValues[field.key] ?? false },
+                set: { boolValues[field.key] = $0 }
+            ))
+
+        case "select":
+            Picker(field.label, selection: Binding(
+                get: { textValues[field.key] ?? (field.options.first ?? "") },
+                set: { textValues[field.key] = $0 }
+            )) {
+                ForEach(field.options, id: \.self) { opt in
+                    Text(opt).tag(opt)
+                }
+            }
+
+        case "number":
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(field.label)
+                    if let lo = field.min, let hi = field.max {
+                        Text("范围: \(formatNumber(lo)) ~ \(formatNumber(hi))")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Spacer()
+                TextField(field.placeholder.isEmpty ? "0" : field.placeholder, text: Binding(
+                    get: { textValues[field.key] ?? "0" },
+                    set: { textValues[field.key] = $0 }
+                ))
+                .keyboardType(.decimalPad)
+                .multilineTextAlignment(.trailing)
+                .font(.system(.body, design: .monospaced))
+                .textFieldStyle(RoundedBorderTextFieldStyle())
+                .frame(width: 110)
+            }
+
+        case "textarea":
+            VStack(alignment: .leading, spacing: 6) {
+                Text(field.label)
+                    .font(.subheadline)
+                TextEditor(text: Binding(
+                    get: { textValues[field.key] ?? "" },
+                    set: { textValues[field.key] = $0 }
+                ))
+                .font(.system(size: 13, design: .monospaced))
+                .frame(minHeight: 84)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                )
+            }
+            .padding(.vertical, 4)
+
+        default:
+            VStack(alignment: .leading, spacing: 4) {
+                Text(field.label)
+                    .font(.subheadline)
+                TextField(field.placeholder.isEmpty ? "请输入..." : field.placeholder, text: Binding(
+                    get: { textValues[field.key] ?? "" },
+                    set: { textValues[field.key] = $0 }
+                ))
+                .textFieldStyle(RoundedBorderTextFieldStyle())
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func reloadSchemaAndValues() {
+        let loadedSchema = packageStore.loadUISchema(forCode: manifest.code)
+        let merged = packageStore.loadMergedUserConfig(forCode: manifest.code)
+        var nextBools: [String: Bool] = [:]
+        var nextTexts: [String: String] = [:]
+
+        for item in loadedSchema.items where item.type != "label" && !item.key.isEmpty {
+            let raw = merged[item.key]
+            if item.type == "switch" {
+                if let b = raw as? Bool {
+                    nextBools[item.key] = b
+                } else if let n = raw as? NSNumber {
+                    nextBools[item.key] = n.boolValue
+                } else {
+                    nextBools[item.key] = false
+                }
+            } else if item.type == "number" {
+                if let n = raw as? NSNumber {
+                    nextTexts[item.key] = formatNumber(n.doubleValue)
+                } else if let s = raw as? String {
+                    nextTexts[item.key] = s
+                } else {
+                    nextTexts[item.key] = "0"
+                }
+            } else {
+                nextTexts[item.key] = (raw != nil) ? String(describing: raw!) : ""
+            }
+        }
+        self.schema = loadedSchema
+        self.boolValues = nextBools
+        self.textValues = nextTexts
+    }
+
+    private func saveCurrentForm() {
+        var out: [String: Any] = [:]
+        for item in schema.items where item.type != "label" && !item.key.isEmpty {
+            switch item.type {
+            case "switch":
+                out[item.key] = boolValues[item.key] ?? false
+            case "number":
+                let rawStr = (textValues[item.key] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)
+                var num = Double(rawStr) ?? 0.0
+                if let lo = item.min { num = max(lo, num) }
+                if let hi = item.max { num = min(hi, num) }
+                if num.rounded() == num && !rawStr.contains(".") {
+                    out[item.key] = Int(num)
+                } else {
+                    out[item.key] = num
+                }
+            default:
+                out[item.key] = textValues[item.key] ?? ""
+            }
+        }
+        packageStore.saveUserConfig(forCode: manifest.code, values: out)
+    }
+
+    private func formatNumber(_ d: Double) -> String {
+        if d.rounded() == d {
+            return String(Int(d))
+        }
+        return String(d)
     }
 }
 
-// MARK: - Tab 2: iOS 27 免电脑 6 位码自配对 & 免 VPN 本机自激活
+// MARK: - Tab 2: 冷启动自动自激活 & 免电脑 6 位码无线配对
 
 private struct ActivationTabView: View {
     @ObservedObject var controller: AppController
@@ -297,11 +595,14 @@ private struct ActivationTabView: View {
     var body: some View {
         NavigationView {
             List {
-                Section(header: Text("当前驱动与配对凭证状态")) {
+                Section(
+                    header: Text("当前驱动与冷启动自动自激活状态"),
+                    footer: Text("v0.5.0 自动自激活机制：只要通过下方电脑激活器或 6 位码完成过一次配对，凭证将永久保存在本机沙盒。此后即使手动上滑结束 iAutoJS 后台，下次点开 App 时也会在 1~2 秒内全自动静默完成自激活（只要手机未关机重启过 DDI）。")
+                ) {
                     row("自动化驱动", controller.driverName)
-                    row("6位码配对凭证", pairing.hasRpPairingFile ? "✅ 已就绪 (rp_pairing_file)" : "⏳ 未生成")
-                    row("Lockdown凭证", pairing.hasLockdownPairingFile ? "✅ 已导入" : "未导入")
-                    row("阶段状态", phaseDescription)
+                    row("6位码配对凭证", pairing.hasRpPairingFile ? "✅ 已保存 (支持重开自动激活)" : "未生成")
+                    row("电脑Lockdown凭证", pairing.hasLockdownPairingFile ? "✅ 已保存 (支持重开自动激活)" : "未导入")
+                    row("当前阶段", phaseDescription)
                 }
 
                 if case .pinCodeReady(let pin) = pairing.phase {
@@ -321,15 +622,15 @@ private struct ActivationTabView: View {
                 }
 
                 Section(
-                    header: Text("方式 A：手机端免电脑无线自激活（无需 VPN 权限）"),
-                    footer: Text("说明：首次在连 Wi-Fi 状态下完成一次 6 位码配对后，配对凭证永久保存在本机。后续无需插电脑，直接点击第 2 步即可通过纯软件 CDTunnel 隧道激活原生节点树（若手机刚重启过，首次需挂载 DDI）。")
+                    header: Text("方式 A：手机端免电脑无线配对与手动触发激活"),
+                    footer: Text("说明：首次在连 Wi-Fi 状态下完成一次 6 位码配对后，以后每次杀后台重开 App 都会自动激活。")
                 ) {
-                    Button("1. 启动 iOS 27 本机 6 位码无线配对") {
+                    Button("1. 启动 iOS 17~27 本机 6 位码无线配对") {
                         pairing.startSixDigitPairing()
                     }
 
-                    Button("2. 一键免电脑本机自激活 (Self-Activate)") {
-                        pairing.startOnDeviceSelfActivation()
+                    Button("2. 立即手动触发本机自激活 (Self-Activate)") {
+                        pairing.startOnDeviceSelfActivation(silentAuto: false)
                     }
                     .foregroundColor(.blue)
 
@@ -340,14 +641,15 @@ private struct ActivationTabView: View {
                 }
 
                 Section(
-                    header: Text("方式 B：Windows 一键激活器 (.exe)"),
-                    footer: Text("手机插线连接电脑后，双击电脑上的 iAutoJS-Activator.exe 即可全自动挂载 DDI 并完成脱机授权，激活完成后直接拔掉数据线即可脱机运行！")
+                    header: Text("方式 B：Windows 一键激活器 (自动写入自激活凭证)"),
+                    footer: Text("手机插线连接电脑双击 iAutoJS-Activator.exe 激活一次后，激活器会自动把配对凭证同步进手机，拔线后杀后台重开也能自动自激活！")
                 ) {
+                    row("当前手机型号", DeviceMetricsCache.shared.snapshot.humanModelName)
                     row("本机 Wi-Fi IP", controller.wifiIP)
                     row("当前进程 PID", "\(SelfRunnerBridge.currentProcessID())")
                 }
             }
-            .navigationTitle("免电脑自激活")
+            .navigationTitle("自动激活管理")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("刷新") { controller.refreshDeviceState() }
@@ -380,7 +682,7 @@ private struct ActivationTabView: View {
     }
 }
 
-// MARK: - Tab 3: 原生节点树、Vision OCR 与跨 App 快捷实测（全后台异步执行防卡 UI）
+// MARK: - Tab 3: 原生节点树、Vision OCR 与跨 App 快捷实测
 
 private struct InspectorTabView: View {
     @ObservedObject var controller: AppController
@@ -390,7 +692,7 @@ private struct InspectorTabView: View {
     var body: some View {
         NavigationView {
             List {
-                Section(header: Text("混合感知与存储清理快捷实测")) {
+                Section(header: Text("混合感知、VPN 与存储清理快捷实测")) {
                     Button("1. 抓取当前前台原生无障碍节点树") {
                         DispatchQueue.global(qos: .userInitiated).async {
                             _ = controller.runDumpForegroundNodes()
@@ -399,10 +701,21 @@ private struct InspectorTabView: View {
                     Button("2. 执行全屏 Apple Vision 硬件加速 OCR") {
                         controller.runQuickOCRPreview()
                     }
-                    Button("3. 清理脚本历史导入相册缓存 (cleanAlbum)") {
+                    Button("3. 检测当前 VPN 状态与前台包名") {
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let vpn = SelfRunnerBridge.detectVPNStatus()
+                            let fg = SelfRunnerBridge.foregroundApplicationInfo()
+                            let active = (vpn["active"] as? Bool) == true
+                            let bid = (fg["bundleId"] as? String) ?? ""
+                            LogStore.shared.info("VPN已开启=\(active) (\(vpn["interfaces"] ?? [])) | 前台包名=\(bid)")
+                            controller.showToast(message: "VPN: \(active ? "已连接" : "未连接") | 包名: \(bid)", banner: false)
+                        }
+                    }
+                    Button("4. 清理脚本历史导入相册缓存 (cleanAlbum)") {
                         DispatchQueue.global(qos: .utility).async {
                             let removed = JSSystemBridge().cleanAlbum()
                             LogStore.shared.info("手动执行 cleanAlbum 完成，共清理 \(removed) 项脚本导入素材")
+                            controller.showToast(message: "已清理 \(removed) 项脚本相册缓存", banner: false)
                         }
                     }
                     HStack {
@@ -436,7 +749,7 @@ private struct InspectorTabView: View {
 
                 if !controller.lastReportJSON.isEmpty {
                     Section(header: Text("最近一次探针输出预览")) {
-                        Text(controller.lastReportJSON.prefix(1500))
+                        Text(String(controller.lastReportJSON.prefix(1500)))
                             .font(.system(size: 11, design: .monospaced))
                     }
                 }
@@ -475,7 +788,7 @@ private struct ConsoleTabView: View {
             List {
                 Section(
                     header: Text("☁️ 自建云控 / 群控中控服务器 (WebSocket)"),
-                    footer: Text("设备固定 ID: \(cloud.deviceId)（重签覆盖安装不变）。后期搭建服务器后填入 ws://IP:端口/ws/v1/agent 即可实现多机任务下发、远程投屏与心跳监控。")
+                    footer: Text("设备固定 ID: \(cloud.deviceId)（重签覆盖安装不变）。后期搭建服务器后填入 ws://IP:端口/ws/v1/agent 即可按脚本编号批量下发任务、远程投屏与心跳监控。")
                 ) {
                     HStack {
                         Text("连接状态").foregroundColor(.secondary)
@@ -518,13 +831,13 @@ private struct ConsoleTabView: View {
                     }
                 }
 
-                Section(header: Text("💻 局域网可视化 Web Studio (投屏 + 节点拾取 + 截小图)")) {
+                Section(header: Text("💻 局域网可视化 Web 拾取台 (投屏 + 节点拾取 + 截找图小图)")) {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(localServer.isListening ? studioURL : "Web 服务未启动")
                                 .font(.system(.headline, design: .monospaced))
                                 .foregroundColor(.blue)
-                            Text("电脑浏览器打开上方地址即可实时投屏、拾取节点、框选制作找图小图模板")
+                            Text("电脑浏览器或 VS Code 侧边栏打开上方地址即可实时投屏、拾取节点、框选制作找图小图")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }

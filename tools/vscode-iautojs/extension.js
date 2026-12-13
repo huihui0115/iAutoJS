@@ -5,22 +5,28 @@ const path = require("path");
 
 let outputChannel;
 let runningProcess = null;
+let serverTerminal = null;
 let statusItemDevice;
+let statusItemProject;
 let statusItemRun;
+let statusItemPack;
 let statusItemStop;
-let statusItemSnap;
+
+let projectTreeProvider;
+let buildTreeProvider;
+let toolsTreeProvider;
 
 function resolveFrameworkRoot() {
+  const configured = vscode.workspace.getConfiguration("iautojs").get("frameworkRoot");
+  if (configured && fs.existsSync(path.join(configured, "tools", "iauto_cli.py"))) {
+    return configured;
+  }
   const folders = vscode.workspace.workspaceFolders || [];
   for (const f of folders) {
     const p = f.uri.fsPath;
     if (fs.existsSync(path.join(p, "tools", "iauto_cli.py"))) {
       return p;
     }
-  }
-  const configured = vscode.workspace.getConfiguration("iautojs").get("frameworkRoot");
-  if (configured && fs.existsSync(path.join(configured, "tools", "iauto_cli.py"))) {
-    return configured;
   }
   const bundledRoot = path.resolve(__dirname, "..", "..");
   if (fs.existsSync(path.join(bundledRoot, "tools", "iauto_cli.py"))) {
@@ -37,6 +43,89 @@ function getPythonAndCli(root) {
     : (fs.existsSync(unixVenvPy) ? unixVenvPy : "python");
   const cli = path.join(root, "tools", "iauto_cli.py");
   return { py, cli };
+}
+
+function findNearestProjectDir(startPath) {
+  if (!startPath) return "";
+  let cur = fs.existsSync(startPath) && fs.statSync(startPath).isDirectory()
+    ? startPath
+    : path.dirname(startPath);
+  for (let i = 0; i < 6 && cur; i++) {
+    if (fs.existsSync(path.join(cur, "project.json"))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return "";
+}
+
+function getActiveProjectFolder(context) {
+  // 1. 当前编辑器打开的文件若位于某个含 project.json 的工程内，优先识别它
+  const activeEditor = vscode.window.activeTextEditor;
+  if (activeEditor && activeEditor.document && !activeEditor.document.isUntitled) {
+    const detected = findNearestProjectDir(activeEditor.document.fileName);
+    if (detected) return detected;
+  }
+  // 2. 读取用户通过『选择文件夹载入工程』保存的路径
+  const saved = context.globalState.get("iautojs.activeProjectFolder", "");
+  if (saved && fs.existsSync(path.join(saved, "project.json"))) {
+    return saved;
+  }
+  // 3. 扫描当前 VS Code 打开的工作区根目录
+  const folders = vscode.workspace.workspaceFolders || [];
+  for (const f of folders) {
+    if (fs.existsSync(path.join(f.uri.fsPath, "project.json"))) {
+      return f.uri.fsPath;
+    }
+  }
+  return "";
+}
+
+function readProjectMeta(projectDir) {
+  if (!projectDir) return null;
+  const pFile = path.join(projectDir, "project.json");
+  if (!fs.existsSync(pFile)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(pFile, "utf8"));
+  } catch (_) {
+    return null;
+  }
+}
+
+function listJsFilesRecursive(dirPath, baseDir, out = []) {
+  if (!fs.existsSync(dirPath)) return out;
+  const excluded = new Set(["build", "dist", "node_modules", ".git", ".iauto", ".vscode"]);
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  for (const ent of entries) {
+    if (excluded.has(ent.name)) continue;
+    const full = path.join(dirPath, ent.name);
+    if (ent.isDirectory()) {
+      listJsFilesRecursive(full, baseDir, out);
+    } else if (ent.isFile() && ent.name.endsWith(".js")) {
+      out.push({
+        rel: path.relative(baseDir, full).replace(/\\/g, "/"),
+        full
+      });
+    }
+  }
+  return out;
+}
+
+function countImageFiles(imagesDir) {
+  if (!fs.existsSync(imagesDir)) return 0;
+  const exts = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+  let count = 0;
+  const walk = (d) => {
+    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (exts.has(path.extname(ent.name).toLowerCase())) count++;
+    }
+  };
+  try { walk(imagesDir); } catch (_) {}
+  return count;
 }
 
 function spawnCliStreaming(args, onExit) {
@@ -75,7 +164,7 @@ function execCliCapture(args) {
     cp.execFile(
       py,
       [cli, ...args],
-      { cwd: root, env: Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8" }), maxBuffer: 8 * 1024 * 1024 },
+      { cwd: root, env: Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8" }), maxBuffer: 12 * 1024 * 1024 },
       (err, stdout, stderr) => {
         resolve({ code: err ? (err.code || 1) : 0, stdout: stdout || "", stderr: stderr || "" });
       }
@@ -83,65 +172,371 @@ function execCliCapture(args) {
   });
 }
 
-async function refreshDeviceBadge() {
+// ============================================================================
+// 左侧活动栏可视化 TreeView 提供者
+// ============================================================================
+
+class SimpleActionItem extends vscode.TreeItem {
+  constructor(label, description, iconName, commandId, args = [], collapsible = vscode.TreeItemCollapsibleState.None, children = null) {
+    super(label, collapsible);
+    this.description = description;
+    this.tooltip = description ? `${label} — ${description}` : label;
+    if (iconName) {
+      this.iconPath = new vscode.ThemeIcon(iconName);
+    }
+    if (commandId) {
+      this.command = { command: commandId, title: label, arguments: args };
+    }
+    this.children = children;
+  }
+}
+
+class ProjectTreeProvider {
+  constructor(context) {
+    this.context = context;
+    this._onDidChangeTreeData = new vscode.EventEmitter();
+    this.onDidChangeTreeData = this._onDidChangeTreeData.event;
+  }
+
+  refresh() {
+    this._onDidChangeTreeData.fire();
+  }
+
+  getTreeItem(el) {
+    return el;
+  }
+
+  getChildren(el) {
+    if (el && el.children) {
+      return el.children;
+    }
+
+    const items = [];
+    items.push(
+      new SimpleActionItem(
+        "📂 选择文件夹载入工程",
+        "空目录自动创建代码/图片/UI文件",
+        "folder-opened",
+        "iautojs.loadProjectFolder"
+      )
+    );
+
+    const projDir = getActiveProjectFolder(this.context);
+    const meta = readProjectMeta(projDir);
+    if (!projDir || !meta) {
+      items.push(
+        new SimpleActionItem(
+          "尚未载入脚本工程",
+          "请点击上方选择或新建一个空文件夹",
+          "info",
+          "iautojs.loadProjectFolder"
+        )
+      );
+      return items;
+    }
+
+    const projJsonPath = path.join(projDir, "project.json");
+    const uiJsonPath = fs.existsSync(path.join(projDir, "ui", "ui.json"))
+      ? path.join(projDir, "ui", "ui.json")
+      : path.join(projDir, "ui.json");
+    const imagesDir = path.join(projDir, "images");
+    const imgCount = countImageFiles(imagesDir);
+    const jsFiles = listJsFilesRecursive(projDir, projDir);
+
+    items.push(
+      new SimpleActionItem(
+        `工程配置: #${meta.code || "1001"} ${meta.name || ""}`,
+        `v${meta.version || "1.0.0"} (点击编辑编号)`,
+        "gear",
+        "iautojs.openFileInEditor",
+        [projJsonPath]
+      )
+    );
+
+    items.push(
+      new SimpleActionItem(
+        "手机 UI 参数界面 (ui.json)",
+        "配置手机端开关/输入框/下拉选单",
+        "symbol-interface",
+        "iautojs.openFileInEditor",
+        [uiJsonPath]
+      )
+    );
+
+    items.push(
+      new SimpleActionItem(
+        `找图图片目录 (images/)`,
+        `${imgCount} 张小图 · 点击打开文件夹放图`,
+        "file-media",
+        "iautojs.revealFolderInOS",
+        [imagesDir]
+      )
+    );
+
+    const codeChildren = jsFiles.map((f) => {
+      const isMain = f.rel === (meta.main || "src/main.js");
+      return new SimpleActionItem(
+        f.rel,
+        isMain ? "主入口" : "JS模块",
+        isMain ? "star-full" : "symbol-file",
+        "iautojs.openFileInEditor",
+        [f.full]
+      );
+    });
+
+    items.push(
+      new SimpleActionItem(
+        `JS 代码模块 (${jsFiles.length} 个文件)`,
+        path.basename(projDir),
+        "code",
+        null,
+        [],
+        vscode.TreeItemCollapsibleState.Expanded,
+        codeChildren
+      )
+    );
+
+    return items;
+  }
+}
+
+class StaticActionTreeProvider {
+  constructor(builderFn) {
+    this.builderFn = builderFn;
+    this._onDidChangeTreeData = new vscode.EventEmitter();
+    this.onDidChangeTreeData = this._onDidChangeTreeData.event;
+  }
+  refresh() { this._onDidChangeTreeData.fire(); }
+  getTreeItem(el) { return el; }
+  getChildren() { return this.builderFn(); }
+}
+
+// ============================================================================
+// 状态栏与插件主入口
+// ============================================================================
+
+function refreshAllUI(context) {
   const root = resolveFrameworkRoot();
   const cfgPath = path.join(root, ".iauto", "connection.json");
-  let modeLabel = "Auto(USB/Wi-Fi)";
+  let modeLabel = "自动(USB/Wi-Fi)";
   if (fs.existsSync(cfgPath)) {
     try {
       const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
       if (cfg.mode === "wifi" && cfg.wifiHost) {
         modeLabel = `Wi-Fi(${cfg.wifiHost})`;
       } else if (cfg.mode === "usb") {
-        modeLabel = "USB";
+        modeLabel = "USB直连";
       }
     } catch (_) {}
   }
   statusItemDevice.text = `$(zap) iAutoJS: ${modeLabel}`;
+
+  const projDir = getActiveProjectFolder(context);
+  const meta = readProjectMeta(projDir);
+  if (meta) {
+    statusItemProject.text = `$(folder-active) 工程 #${meta.code}: ${meta.name}`;
+  } else {
+    statusItemProject.text = `$(folder-opened) 载入iAutoJS工程`;
+  }
+
+  if (projectTreeProvider) projectTreeProvider.refresh();
+  if (buildTreeProvider) buildTreeProvider.refresh();
+  if (toolsTreeProvider) toolsTreeProvider.refresh();
 }
 
 function activate(context) {
   outputChannel = vscode.window.createOutputChannel("iAutoJS Console");
 
-  statusItemDevice = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+  projectTreeProvider = new ProjectTreeProvider(context);
+  buildTreeProvider = new StaticActionTreeProvider(() => [
+    new SimpleActionItem(
+      "▶ 发送工程到手机运行",
+      "局域网/USB直发调试 (Alt+R)",
+      "play-circle",
+      "iautojs.runProjectOnPhone"
+    ),
+    new SimpleActionItem(
+      "■ 停止手机当前运行",
+      "紧急终止主线程与全部子线程 (Alt+S)",
+      "stop-circle",
+      "iautojs.stopScript"
+    ),
+    new SimpleActionItem(
+      "📦 打包加密脚本文件夹",
+      "生成 build/<编号>/ 供放服务器下载",
+      "package",
+      "iautojs.packProject"
+    ),
+    new SimpleActionItem(
+      "📲 安装加密包到手机列表",
+      "局域网推送打包脚本进手机实测 UI",
+      "device-mobile",
+      "iautojs.installPackedToPhone"
+    ),
+    new SimpleActionItem(
+      "☁️ 启动本机编号下载服务器",
+      "监听 :9100 供手机输编号下载实测",
+      "server-process",
+      "iautojs.startLocalServer"
+    )
+  ]);
+
+  toolsTreeProvider = new StaticActionTreeProvider(() => [
+    new SimpleActionItem(
+      "📖 打开 API 函数开发文档",
+      "左树分类 + 单个函数实例速查",
+      "book",
+      "iautojs.openApiManual"
+    ),
+    new SimpleActionItem(
+      "📸 抓取真机截图与原生节点",
+      "在 VS Code 右侧分屏查看节点树 (Alt+I)",
+      "device-camera",
+      "iautojs.inspectUI"
+    ),
+    new SimpleActionItem(
+      "🌐 打开 Web 投屏拾取台",
+      "浏览器实时投屏、点选节点、框选截小图",
+      "globe",
+      "iautojs.openWebStudio"
+    ),
+    new SimpleActionItem(
+      "📶 绑定手机局域网 Wi-Fi IP",
+      "纯无线发送工程与远程调试",
+      "rss",
+      "iautojs.deviceMenu"
+    ),
+    new SimpleActionItem(
+      "⚡ USB 一键激活手机脱机驱动",
+      "首次激活自动写入杀后台自激活凭证",
+      "zap",
+      "iautojs.deviceMenu"
+    )
+  ]);
+
+  vscode.window.registerTreeDataProvider("iautojs.projectView", projectTreeProvider);
+  vscode.window.registerTreeDataProvider("iautojs.buildView", buildTreeProvider);
+  vscode.window.registerTreeDataProvider("iautojs.toolsView", toolsTreeProvider);
+
+  // 底部状态栏快捷按钮
+  statusItemDevice = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 102);
   statusItemDevice.command = "iautojs.deviceMenu";
-  statusItemDevice.tooltip = "iAutoJS 设备连接、USB一键激活与可视化 Web Studio";
+  statusItemDevice.tooltip = "切换 Wi-Fi / USB 连接或一键激活手机驱动";
   statusItemDevice.show();
 
-  statusItemRun = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
-  statusItemRun.text = "$(play) Run iPhone";
-  statusItemRun.command = "iautojs.runCurrentFile";
-  statusItemRun.tooltip = "推送当前 JS 脚本到 iPhone 运行 (Alt+R)";
+  statusItemProject = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 101);
+  statusItemProject.command = "iautojs.loadProjectFolder";
+  statusItemProject.tooltip = "点击选择文件夹载入脚本工程（空文件夹自动初始化代码/图片/UI目录）";
+  statusItemProject.show();
+
+  statusItemRun = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+  statusItemRun.text = "$(play) 发送到手机运行";
+  statusItemRun.command = "iautojs.runProjectOnPhone";
+  statusItemRun.tooltip = "将当前多文件脚本工程直接通过局域网/USB 发送到手机运行 (Alt+R)";
   statusItemRun.show();
 
+  statusItemPack = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
+  statusItemPack.text = "$(package) 打包脚本";
+  statusItemPack.command = "iautojs.packProject";
+  statusItemPack.tooltip = "将当前工程加密打包为 build/<编号>/ 文件夹（放服务器供手机输编号下载）";
+  statusItemPack.show();
+
   statusItemStop = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 98);
-  statusItemStop.text = "$(debug-stop) Stop";
+  statusItemStop.text = "$(debug-stop) 停止";
   statusItemStop.command = "iautojs.stopScript";
-  statusItemStop.tooltip = "紧急停止 iPhone 当前运行的脚本 (Alt+S)";
+  statusItemStop.tooltip = "紧急停止手机当前正在运行的脚本 (Alt+S)";
   statusItemStop.show();
 
-  statusItemSnap = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 97);
-  statusItemSnap.text = "$(device-camera) Snap UI";
-  statusItemSnap.command = "iautojs.inspectUI";
-  statusItemSnap.tooltip = "抓取当前真机高清截图与原生节点树到 VS Code (Alt+I)";
-  statusItemSnap.show();
+  refreshAllUI(context);
 
-  refreshDeviceBadge();
+  // 当切换打开的编辑器文件时自动联动刷新当前工程显示
+  context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor(() => refreshAllUI(context))
+  );
 
-  // 1. 运行当前脚本
-  const cmdRun = vscode.commands.registerCommand("iautojs.runCurrentFile", async () => {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor) {
-      vscode.window.showWarningMessage("请先在编辑器中打开一个 .js 脚本文件！");
+  // 1. 选择文件夹载入工程（空文件夹自动初始化 src/ + images/ + ui/ + project.json）
+  const cmdLoadFolder = vscode.commands.registerCommand("iautojs.loadProjectFolder", async () => {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFiles: false,
+      canSelectFolders: true,
+      canSelectMany: false,
+      openLabel: "载入此脚本工程文件夹"
+    });
+    if (!picked || picked.length === 0) return;
+
+    const folderPath = picked[0].fsPath;
+    const hasProjJson = fs.existsSync(path.join(folderPath, "project.json"));
+
+    let pkgCode = "1001";
+    if (!hasProjJson) {
+      const inputCode = await vscode.window.showInputBox({
+        title: "初始化 iAutoJS 多文件脚本工程",
+        prompt: "该文件夹尚无脚本工程，请输入脚本编号（后期放服务器后，手机输入该编号即可下载）",
+        value: "1001",
+        placeHolder: "例如: 1001"
+      });
+      if (inputCode === undefined) return;
+      pkgCode = (inputCode.trim() || "1001");
+    }
+
+    const res = await execCliCapture(["project", "init", folderPath, "--code", pkgCode]);
+    outputChannel.show(true);
+    outputChannel.appendLine(res.stdout || res.stderr);
+    if (res.code !== 0) {
+      vscode.window.showErrorMessage(`载入工程失败: ${res.stderr || res.stdout}`);
       return;
     }
-    await editor.document.save();
+
+    await context.globalState.update("iautojs.activeProjectFolder", folderPath);
+    await vscode.workspace.getConfiguration("iautojs").update("currentProjectFolder", folderPath, vscode.ConfigurationTarget.Global);
+    refreshAllUI(context);
+
+    // 自动打开主代码文件与 ui.json 方便立即编写
+    const meta = readProjectMeta(folderPath) || { main: "src/main.js" };
+    const mainFile = path.join(folderPath, meta.main || "src/main.js");
+    if (fs.existsSync(mainFile)) {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(mainFile));
+      await vscode.window.showTextDocument(doc, { preview: false });
+    }
+    vscode.window.showInformationMessage(`已载入脚本工程 #${(meta && meta.code) || pkgCode}: ${path.basename(folderPath)}`);
+  });
+
+  // 2. 局域网/USB 直接发送整个工程到手机运行
+  const cmdRunProject = vscode.commands.registerCommand("iautojs.runProjectOnPhone", async () => {
+    await vscode.workspace.saveAll(false);
+    const projDir = getActiveProjectFolder(context);
+    if (!projDir) {
+      const choice = await vscode.window.showWarningMessage(
+        "尚未载入脚本工程文件夹！请选择一个文件夹载入工程后再运行。",
+        "选择文件夹载入工程"
+      );
+      if (choice) {
+        vscode.commands.executeCommand("iautojs.loadProjectFolder");
+      }
+      return;
+    }
+    const meta = readProjectMeta(projDir) || {};
+    outputChannel.appendLine(`\n==================== ▶ 发送工程到手机运行: #${meta.code || ""} ${meta.name || path.basename(projDir)} ====================`);
+    spawnCliStreaming(["project", "run", projDir, "--wait", "600"]);
+  });
+
+  // 3. Alt+R 智能运行：当前位于工程内则发送整个工程；若打开的是外部独立单文件 .js 则兼容单文件运行
+  const cmdRunSmart = vscode.commands.registerCommand("iautojs.runCurrentFile", async () => {
+    await vscode.workspace.saveAll(false);
+    const projDir = getActiveProjectFolder(context);
+    if (projDir) {
+      return vscode.commands.executeCommand("iautojs.runProjectOnPhone");
+    }
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+      return vscode.commands.executeCommand("iautojs.loadProjectFolder");
+    }
     const filePath = editor.document.fileName;
-    outputChannel.appendLine(`\n==================== ▶ Run: ${path.basename(filePath)} ====================`);
+    outputChannel.appendLine(`\n==================== ▶ 单文件运行: ${path.basename(filePath)} ====================`);
     spawnCliStreaming(["run", filePath, "--wait", "600"]);
   });
 
-  // 2. 停止脚本
+  // 4. 停止手机运行
   const cmdStop = vscode.commands.registerCommand("iautojs.stopScript", async () => {
     if (runningProcess) {
       try { runningProcess.kill(); } catch (_) {}
@@ -149,13 +544,91 @@ function activate(context) {
     }
     const res = await execCliCapture(["stop"]);
     outputChannel.appendLine(res.stdout || res.stderr || "■ 已发送停止指令");
-    vscode.window.setStatusBarMessage("iAutoJS: 已发送停止信号", 2500);
+    vscode.window.setStatusBarMessage("iAutoJS: 已向手机发送停止信号", 2500);
   });
 
-  // 3. 一键抓屏与节点快照并在 VS Code 分屏预览
+  // 5. 一键打包加密脚本文件夹 (build/<编号>/)
+  const cmdPack = vscode.commands.registerCommand("iautojs.packProject", async () => {
+    await vscode.workspace.saveAll(false);
+    const projDir = getActiveProjectFolder(context);
+    if (!projDir) {
+      vscode.window.showWarningMessage("请先点击『选择文件夹载入工程』载入要打包的脚本文件夹！");
+      return;
+    }
+    outputChannel.show(true);
+    outputChannel.appendLine(`\n[打包脚本] 正在加密打包工程: ${projDir} ...`);
+    const res = await execCliCapture(["project", "pack", projDir]);
+    outputChannel.appendLine(res.stdout || res.stderr);
+    if (res.code !== 0) {
+      vscode.window.showErrorMessage(`打包失败: ${res.stderr || res.stdout}`);
+      return;
+    }
+    const meta = readProjectMeta(projDir) || { code: "1001" };
+    const outDir = path.join(projDir, "build", String(meta.code || "1001"));
+    const action = await vscode.window.showInformationMessage(
+      `✅ 已打包加密脚本文件夹 #${meta.code}（可直接放服务器供手机输编号下载，手机不可查看/编辑源码）！`,
+      "打开打包文件夹",
+      "安装到当前手机测试"
+    );
+    if (action === "打开打包文件夹" && fs.existsSync(outDir)) {
+      vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(outDir));
+    } else if (action === "安装到当前手机测试") {
+      vscode.commands.executeCommand("iautojs.installPackedToPhone");
+    }
+  });
+
+  // 6. 将加密打包好的脚本直接通过局域网/USB 安装进手机脚本列表
+  const cmdInstallPkg = vscode.commands.registerCommand("iautojs.installPackedToPhone", async () => {
+    await vscode.workspace.saveAll(false);
+    const projDir = getActiveProjectFolder(context);
+    if (!projDir) {
+      vscode.window.showWarningMessage("请先载入脚本工程文件夹！");
+      return;
+    }
+    outputChannel.show(true);
+    outputChannel.appendLine(`\n[安装加密包] 正在加密打包并推送安装到手机...`);
+    const res = await execCliCapture(["project", "install", projDir]);
+    outputChannel.appendLine(res.stdout || res.stderr);
+    if (res.code === 0) {
+      const meta = readProjectMeta(projDir) || {};
+      vscode.window.showInformationMessage(`已将加密包 #${meta.code || ""} 安装进手机『脚本中心』！`);
+    } else {
+      vscode.window.showErrorMessage(`安装失败: ${res.stderr || res.stdout}`);
+    }
+  });
+
+  // 7. 一键启动本机脚本包编号下载 & 云控测试服务器 (:9100)
+  const cmdStartServer = vscode.commands.registerCommand("iautojs.startLocalServer", async () => {
+    const root = resolveFrameworkRoot();
+    const { py } = getPythonAndCli(root);
+    const srvScript = path.join(root, "tools", "cloud_server_demo.py");
+    if (serverTerminal) {
+      try { serverTerminal.dispose(); } catch (_) {}
+    }
+    serverTerminal = vscode.window.createTerminal({
+      name: "iAutoJS 脚本包下载服务器 (:9100)",
+      cwd: root
+    });
+    serverTerminal.show();
+    serverTerminal.sendText(`"${py}" "${srvScript}" --port 9100`);
+    vscode.window.showInformationMessage("已启动本机脚本包服务器 (:9100)！在手机端填入 http://<电脑IP>:9100 并输入脚本编号即可下载。");
+  });
+
+  // 8. 打开新版左树单函数 API 开发手册
+  const cmdManual = vscode.commands.registerCommand("iautojs.openApiManual", async () => {
+    const root = resolveFrameworkRoot();
+    const htmlManual = path.join(root, "docs", "API_MANUAL.html");
+    if (fs.existsSync(htmlManual)) {
+      vscode.env.openExternal(vscode.Uri.file(htmlManual));
+    } else {
+      vscode.window.showWarningMessage("未找到 docs/API_MANUAL.html 开发手册文件。");
+    }
+  });
+
+  // 9. 一键抓屏与节点快照并在 VS Code 分屏预览
   const cmdInspect = vscode.commands.registerCommand("iautojs.inspectUI", async () => {
     outputChannel.show(true);
-    outputChannel.appendLine("\n[Snap UI] 正在抓取真机屏幕截图与可见原生节点树...");
+    outputChannel.appendLine("\n[抓屏快照] 正在抓取真机高清截图与可见原生节点树...");
     const res = await execCliCapture(["inspect", "--ocr"]);
     if (res.code !== 0) {
       outputChannel.appendLine(res.stderr || res.stdout);
@@ -176,34 +649,29 @@ function activate(context) {
     await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside, preview: true });
   });
 
-  // 4. 部署脚本到手机本地脱机库
-  const cmdDeploy = vscode.commands.registerCommand("iautojs.deployScript", async () => {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor) {
-      vscode.window.showWarningMessage("请先打开要部署的 .js 脚本文件！");
-      return;
-    }
-    await editor.document.save();
-    const filePath = editor.document.fileName;
-    const res = await execCliCapture(["deploy", filePath]);
-    outputChannel.show(true);
-    outputChannel.appendLine(res.stdout || res.stderr);
-    if (res.code === 0) {
-      vscode.window.showInformationMessage(`已部署至手机脱机脚本库: ${path.basename(filePath)}`);
-    } else {
-      vscode.window.showErrorMessage(`部署失败: ${res.stderr}`);
+  // 10. 打开浏览器 Web 拾取台
+  const cmdWebStudio = vscode.commands.registerCommand("iautojs.openWebStudio", async () => {
+    const r = await execCliCapture(["status"]);
+    try {
+      const st = JSON.parse(r.stdout);
+      const url = (st.wifiIP && st.wifiIP !== "127.0.0.1")
+        ? `http://${st.wifiIP}:${st.httpPort || 8900}`
+        : "http://127.0.0.1:18900";
+      vscode.env.openExternal(vscode.Uri.parse(url));
+    } catch (_) {
+      vscode.window.showWarningMessage("尚未连通手机，请先绑定手机 Wi-Fi IP 或插上 USB 数据线！");
     }
   });
 
-  // 5. 设备管理快捷菜单
+  // 11. 设备管理快捷菜单
   const cmdMenu = vscode.commands.registerCommand("iautojs.deviceMenu", async () => {
     const pick = await vscode.window.showQuickPick([
-      { label: "$(plug) Auto / USB 免配 IP 模式", id: "auto", detail: "插线优先走 USB 零延迟转发，拔线自动回退上次记录的 Wi-Fi IP" },
-      { label: "$(rss) 绑定无线局域网 Wi-Fi IP...", id: "wifi", detail: "输入手机 Wi-Fi 地址（如 192.168.9.107）进行纯无线脱机调试" },
-      { label: "$(zap) USB 一键挂载 DDI 并激活手机脱机驱动", id: "activate", detail: "首次开机/重启后插线一键激活原生节点引擎" },
-      { label: "$(globe) 打开可视化 Web Studio 网页控制台", id: "studio", detail: "在浏览器打开实时投屏、节点拾取与吸管取色面板" },
-      { label: "$(info) 查看当前真机连接状态 JSON", id: "status", detail: "读取系统版本、逻辑分辨率、PID 与驱动状态" }
-    ], { placeHolder: "选择 iAutoJS 设备操作" });
+      { label: "$(rss) 绑定手机局域网 Wi-Fi IP...", id: "wifi", detail: "输入手机端显示的 Wi-Fi 地址（如 192.168.1.105），局域网无线直发工程到手机运行" },
+      { label: "$(plug) Auto / USB 自动切换模式", id: "auto", detail: "插线优先走 USB 零延迟转发，拔线自动回退上次记录的 Wi-Fi IP" },
+      { label: "$(zap) USB 一键激活手机脱机驱动", id: "activate", detail: "插线一键挂载 DDI 并自动将永久自激活凭证写入手机（杀后台重开自动激活）" },
+      { label: "$(globe) 打开可视化 Web 投屏拾取台", id: "studio", detail: "在浏览器打开实时投屏、点选原生节点、框选截找图小图" },
+      { label: "$(info) 查看当前真机详细状态 JSON", id: "status", detail: "查看手机型号、VPN 状态、内存占用、前台包名与驱动状态" }
+    ], { placeHolder: "选择 iAutoJS 真机连接与激活操作" });
 
     if (!pick) return;
 
@@ -211,31 +679,24 @@ function activate(context) {
       const r = await execCliCapture(["connect", "auto"]);
       outputChannel.show(true);
       outputChannel.appendLine(r.stdout || r.stderr);
-      refreshDeviceBadge();
+      refreshAllUI(context);
     } else if (pick.id === "wifi") {
       const ip = await vscode.window.showInputBox({
-        prompt: "请输入手机端显示的局域网 Wi-Fi IP（如 192.168.9.107）",
-        placeHolder: "192.168.9.107"
+        prompt: "请输入手机端『云控与日志』页显示的局域网 Wi-Fi IP（如 192.168.1.105）",
+        placeHolder: "192.168.1.105"
       });
       if (ip) {
         const r = await execCliCapture(["connect", ip.trim()]);
         outputChannel.show(true);
         outputChannel.appendLine(r.stdout || r.stderr);
-        refreshDeviceBadge();
+        refreshAllUI(context);
       }
     } else if (pick.id === "activate") {
       outputChannel.show(true);
-      outputChannel.appendLine("\n[USB Activator] 开始执行一键激活...");
-      spawnCliStreaming(["activate"], () => refreshDeviceBadge());
+      outputChannel.appendLine("\n[USB Activator] 开始执行一键激活并同步永久自激活凭证...");
+      spawnCliStreaming(["activate"], () => refreshAllUI(context));
     } else if (pick.id === "studio") {
-      const r = await execCliCapture(["status"]);
-      try {
-        const st = JSON.parse(r.stdout);
-        const url = (st.wifiIP && st.wifiIP !== "127.0.0.1") ? `http://${st.wifiIP}:${st.httpPort || 8900}` : "http://127.0.0.1:18900";
-        vscode.env.openExternal(vscode.Uri.parse(url));
-      } catch (_) {
-        vscode.window.showWarningMessage("请先连接手机或运行 iAutoJS-Activator.exe 选择 [2] 打开 USB Web Studio。");
-      }
+      vscode.commands.executeCommand("iautojs.openWebStudio");
     } else if (pick.id === "status") {
       const r = await execCliCapture(["status"]);
       outputChannel.show(true);
@@ -243,9 +704,32 @@ function activate(context) {
     }
   });
 
+  // 辅助命令：打开指定文件 / 打开文件夹 / 刷新侧边栏
+  const cmdOpenFile = vscode.commands.registerCommand("iautojs.openFileInEditor", async (targetPath) => {
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      vscode.window.showWarningMessage(`文件不存在: ${targetPath}`);
+      return;
+    }
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(targetPath));
+    await vscode.window.showTextDocument(doc, { preview: false });
+  });
+
+  const cmdRevealDir = vscode.commands.registerCommand("iautojs.revealFolderInOS", async (dirPath) => {
+    if (!dirPath) return;
+    fs.mkdirSync(dirPath, { recursive: true });
+    vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(dirPath));
+  });
+
+  const cmdRefresh = vscode.commands.registerCommand("iautojs.refreshSidebar", () => {
+    refreshAllUI(context);
+  });
+
   context.subscriptions.push(
-    outputChannel, statusItemDevice, statusItemRun, statusItemStop, statusItemSnap,
-    cmdRun, cmdStop, cmdInspect, cmdDeploy, cmdMenu
+    outputChannel,
+    statusItemDevice, statusItemProject, statusItemRun, statusItemPack, statusItemStop,
+    cmdLoadFolder, cmdRunProject, cmdRunSmart, cmdStop, cmdPack, cmdInstallPkg,
+    cmdStartServer, cmdManual, cmdInspect, cmdWebStudio, cmdMenu,
+    cmdOpenFile, cmdRevealDir, cmdRefresh
   );
 }
 

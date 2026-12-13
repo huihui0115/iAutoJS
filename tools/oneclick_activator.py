@@ -20,6 +20,7 @@ from typing import Any, Optional, Tuple, cast
 from packaging.version import Version
 from pymobiledevice3.dtx import NSUUID
 from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.usbmux import create_mux
 from pymobiledevice3.remote import userspace_tunnel
 from pymobiledevice3.services.dvt.testmanaged.dtx_services import (
     XCTestManager_DaemonConnectionInterface,
@@ -126,9 +127,40 @@ def ensure_ddi_mounted(udid: str) -> None:
     print("      ✓ DDI 自动挂载成功！")
 
 
+def sync_pairing_record_to_phone(udid: str, local_port: int) -> None:
+    """将电脑 usbmux 中保存的该手机 Lockdown 配对凭证自动推送写入手机沙盒，使手机杀后台重进时能免电脑全自动自激活！"""
+    try:
+        import plistlib
+        mux = create_mux()
+        pair_record = mux.get_pair_record(udid) if hasattr(mux, "get_pair_record") else None
+        mux.close()
+        if not pair_record:
+            # 备用路径：直接读取 Windows Apple Lockdown 目录 C:\ProgramData\Apple\Lockdown\<UDID>.plist
+            win_lockdown = Path(os.environ.get("ALLUSERSPROFILE", r"C:\ProgramData")) / "Apple" / "Lockdown" / f"{udid}.plist"
+            if win_lockdown.is_file():
+                raw_plist = win_lockdown.read_bytes()
+            else:
+                return
+        else:
+            raw_plist = plistlib.dumps(pair_record)
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{local_port}/api/pair/import?kind=lockdown",
+            data=raw_plist,
+            headers={"Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            if res.get("ok"):
+                print("      ✓ 已自动将永久自激活配对凭证写入手机沙盒（后续杀后台重开 App 将自动激活）！")
+    except Exception:
+        pass
+
+
 async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb_studio: bool) -> int:
     print("========================================================")
-    print("   ⚡ iAutoJS v0.4.0 一键脱机激活引擎 (iOS 15 - 27)")
+    print("   ⚡ iAutoJS v0.5.0 一键脱机激活引擎 (iOS 15 - 27)")
     print("========================================================")
     print("[1/6] 正在扫描 USB 连接的 iOS 真机...")
     udid, bundle_id, dev_info = detect_device_and_bundle(udid, bundle_id)
@@ -165,8 +197,9 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
 
         pid = int(status["pid"])
         wifi_ip = status.get("wifiIP", "127.0.0.1")
-        app_ver = status.get("appVersion", "0.4.0")
+        app_ver = status.get("appVersion", "0.5.0")
         print(f"      ✓ 已握手 iAutoJS v{app_ver} | PID={pid} | 手机 Wi-Fi IP={wifi_ip}")
+        sync_pairing_record_to_phone(udid, local_port)
 
         if status.get("driverActive"):
             print("      ⚡ 检测到当前进程已完成激活，正在执行脱机原生节点树校验...")

@@ -1,0 +1,1126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>iAutoJS 官方开发文档 — 函数速查手册</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-soft: #f6f8fa;
+      --bg-sidebar: #f8fafc;
+      --bg-code: #1e222a;
+      --text-1: #1f2328;
+      --text-2: #4b5563;
+      --text-3: #6b7280;
+      --border: #e5e7eb;
+      --brand: #2563eb;
+      --brand-soft: rgba(37, 99, 235, 0.10);
+      --tip-bg: #eff6ff;
+      --tip-bd: #3b82f6;
+      --warn-bg: #fffbeb;
+      --warn-bd: #f59e0b;
+      --tbl-head: #f3f4f6;
+      --tbl-stripe: #fafafa;
+    }
+    html.dark {
+      --bg: #0f1117;
+      --bg-soft: #161922;
+      --bg-sidebar: #13161f;
+      --bg-code: #090b10;
+      --text-1: #e6edf3;
+      --text-2: #9ca3af;
+      --text-3: #6b7280;
+      --border: #262b38;
+      --brand: #58a6ff;
+      --brand-soft: rgba(88, 166, 255, 0.15);
+      --tip-bg: rgba(59, 130, 246, 0.12);
+      --tip-bd: #3b82f6;
+      --warn-bg: rgba(245, 158, 11, 0.12);
+      --warn-bd: #f59e0b;
+      --tbl-head: #1a1e29;
+      --tbl-stripe: #141720;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text-1);
+      font: 14.5px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* 顶部导航栏 */
+    header.navbar {
+      height: 54px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 22px;
+      flex-shrink: 0;
+      z-index: 20;
+    }
+    .brand-box { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 16.5px; }
+    .brand-logo { width: 27px; height: 27px; border-radius: 7px; background: var(--brand); color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 900; font-size: 14px; }
+    .ver-pill { font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 99px; background: var(--brand-soft); color: var(--brand); }
+
+    .search-box { width: 380px; max-width: 45vw; }
+    #filterInput {
+      width: 100%;
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 13px;
+      color: var(--text-1);
+      font-size: 13px;
+      outline: none;
+    }
+    #filterInput:focus { border-color: var(--brand); background: var(--bg); }
+
+    .nav-actions { display: flex; align-items: center; gap: 8px; }
+    .top-btn {
+      background: var(--bg-soft); border: 1px solid var(--border); color: var(--text-1);
+      padding: 5px 11px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600;
+    }
+    .top-btn:hover { border-color: var(--brand); color: var(--brand); }
+
+    /* 主体：左侧两级可折叠目录树 + 右侧单函数独立详情页 */
+    .layout { flex: 1; display: flex; min-height: 0; }
+
+    aside.sidebar {
+      width: 300px;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border);
+      overflow-y: auto;
+      padding: 12px 10px 40px;
+      flex-shrink: 0;
+      user-select: none;
+    }
+    .cat-group { margin-bottom: 4px; }
+    .cat-header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 10px; border-radius: 6px; cursor: pointer;
+      font-weight: 700; font-size: 13.5px; color: var(--text-1);
+    }
+    .cat-header:hover { background: var(--bg-soft); }
+    .cat-arrow { display: inline-block; width: 16px; font-size: 11px; color: var(--text-3); transition: transform 0.15s; }
+    .cat-group.open .cat-arrow { transform: rotate(90deg); }
+    .cat-count { font-size: 11px; color: var(--text-3); background: var(--bg-soft); border: 1px solid var(--border); padding: 0 6px; border-radius: 99px; font-weight: 600; }
+
+    .fn-list { display: none; padding: 2px 0 6px 14px; border-left: 1px solid var(--border); margin-left: 16px; }
+    .cat-group.open .fn-list { display: block; }
+
+    .fn-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 6px 10px; border-radius: 6px; cursor: pointer;
+      font-size: 13px; color: var(--text-2); margin-bottom: 1px;
+    }
+    .fn-item:hover { background: var(--bg-soft); color: var(--text-1); }
+    .fn-item.active { background: var(--brand-soft); color: var(--brand); font-weight: 700; }
+    .fn-code { font-family: Consolas, Menlo, monospace; font-size: 12.8px; font-weight: 600; }
+    .fn-cn { font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .fn-item.active .fn-cn { color: var(--brand); opacity: 0.9; }
+
+    /* 右侧单函数详情阅读区 */
+    main.doc-main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 34px 52px 80px;
+    }
+    .doc-container { max-width: 840px; margin: 0 auto; }
+
+    .breadcrumb { font-size: 12.5px; color: var(--text-3); margin-bottom: 10px; font-weight: 600; }
+    .fn-title-row {
+      display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+      padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 20px;
+    }
+    .fn-title-main { font-size: 26px; font-weight: 800; margin: 0; font-family: Consolas, Menlo, monospace; color: var(--brand); }
+    .fn-title-sub { font-size: 20px; font-weight: 700; color: var(--text-1); }
+    .badge-tag { font-size: 11.5px; padding: 2px 8px; border-radius: 5px; background: #10b981; color: #fff; font-weight: 600; }
+
+    .sec-h3 { font-size: 15px; font-weight: 700; color: var(--text-1); margin: 24px 0 8px; display: flex; align-items: center; gap: 6px; }
+    .sec-h3::before { content: ""; display: inline-block; width: 4px; height: 15px; background: var(--brand); border-radius: 2px; }
+
+    .desc-text { font-size: 15px; color: var(--text-1); margin: 0 0 12px; line-height: 1.75; }
+
+    .proto-box {
+      background: var(--bg-soft); border: 1px solid var(--border); border-radius: 7px;
+      padding: 11px 15px; font-family: Consolas, Menlo, monospace; font-size: 14px; font-weight: 700; color: var(--text-1);
+    }
+
+    table.param-table {
+      width: 100%; border-collapse: collapse; margin: 8px 0 14px; font-size: 13.5px;
+      border: 1px solid var(--border);
+    }
+    .param-table th, .param-table td { border: 1px solid var(--border); padding: 9px 13px; text-align: left; }
+    .param-table th { background: var(--tbl-head); font-weight: 700; }
+    .param-table tr:nth-child(even) td { background: var(--tbl-stripe); }
+    .param-table code { font-family: Consolas, Menlo, monospace; color: var(--brand); font-weight: 700; }
+
+    .no-param { color: var(--text-3); font-size: 13.5px; background: var(--bg-soft); padding: 8px 14px; border-radius: 6px; border: 1px solid var(--border); }
+
+    .callout {
+      padding: 11px 15px; border-radius: 7px; border-left: 4px solid var(--tip-bd);
+      background: var(--tip-bg); font-size: 13.8px; margin: 10px 0;
+    }
+    .callout.warn { border-left-color: var(--warn-bd); background: var(--warn-bg); }
+
+    .code-block {
+      position: relative; background: var(--bg-code); color: #e6edf3;
+      border-radius: 9px; padding: 16px 18px; margin: 10px 0; overflow-x: auto;
+    }
+    .code-block pre { margin: 0; font: 13.2px/1.62 Consolas, Menlo, "JetBrains Mono", monospace; }
+    .copy-btn {
+      position: absolute; top: 10px; right: 10px;
+      background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.2);
+      color: #e5e7eb; border-radius: 5px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(255,255,255,0.24); color: #fff; }
+
+    .pager-bar {
+      display: flex; justify-content: space-between; gap: 16px;
+      margin-top: 48px; padding-top: 22px; border-top: 1px solid var(--border);
+    }
+    .pager-card {
+      flex: 1; max-width: 48%; padding: 12px 16px; border: 1px solid var(--border);
+      border-radius: 8px; background: var(--bg-soft); cursor: pointer;
+    }
+    .pager-card:hover { border-color: var(--brand); }
+    .pager-label { font-size: 11.5px; color: var(--text-3); margin-bottom: 3px; }
+    .pager-fn { font-size: 13.8px; font-weight: 700; color: var(--brand); font-family: Consolas, Menlo, monospace; }
+
+    @media (max-width: 820px) {
+      .layout { flex-direction: column; }
+      aside.sidebar { width: 100%; max-height: 210px; border-right: none; border-bottom: 1px solid var(--border); }
+      main.doc-main { padding: 20px 18px 60px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="navbar">
+    <div class="brand-box">
+      <span class="brand-logo">iA</span>
+      <span>iAutoJS 开发函数手册</span>
+      <span class="ver-pill">iOS 15 - 27 免越狱</span>
+    </div>
+    <div class="search-box">
+      <input id="filterInput" type="text" placeholder="🔍 过滤左侧函数树 (输入中文或函数名，如: VPN / 随机点击 / 相册 / 线程 / toast)..." oninput="renderTree()" />
+    </div>
+    <div class="nav-actions">
+      <button class="top-btn" onclick="expandAll(true)">全部展开</button>
+      <button class="top-btn" onclick="expandAll(false)">全部折叠</button>
+      <button class="top-btn" id="themeBtn" onclick="toggleTheme()">🌙 深色</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebarTree"></aside>
+    <main class="doc-main" id="docMain">
+      <div class="doc-container" id="detailBox"></div>
+    </main>
+  </div>
+
+  <script>
+    // 两级标准结构：大类 -> 具体每个独立函数
+    const API_TREE = [
+      {
+        catId: "project",
+        catName: "0. 工程结构与快速入门",
+        open: true,
+        funcs: [
+          {
+            id: "project_folder",
+            fn: "工程目录规范",
+            cn: "多JS文件与目录说明",
+            tag: "必读",
+            desc: "iAutoJS 采用标准文件夹工程开发模式。在 VS Code 中『选择文件夹载入』时，若为空文件夹会自动生成多模块目录（代码、图片、UI 界面分离）；写好后可局域网一键发到手机运行，或打包上传服务器供手机输入编号下载运行（手机端无法查看或编辑打包后的代码）。",
+            proto: "ProjectFolder/ (project.json + src/ + images/ + ui/)",
+            params: [
+              ["project.json", "JSON文件", "必填", "项目清单：脚本名称、编号、版本号、入口文件 src/main.js"],
+              ["src/", "代码文件夹", "必填", "存放 main.js 及多个拆分的业务 .js 文件，通过 require('./xxx') 互相调用"],
+              ["images/", "图片文件夹", "默认生成", "专门存放找图用的 .png 小图模板，clickImage('a.png') 自动从此处读取"],
+              ["ui/", "界面文件夹", "默认生成", "存放 ui.json 参数界面定义，手机端点开脚本只显示该参数界面，隐藏源码"]
+            ],
+            ret: "开发期支持局域网一键直发手机秒跑；发布期打包放服务器，手机端输入编号下载即用。",
+            code: `// src/main.js 主入口示例（清晰拆分多文件）\nconst { checkEnvAndVpn } = require("./utils/env");\nconst { runWarmup } = require("./tasks/warmup");\n\n// 1. 读取用户在手机 UI 界面上填写的参数\nconst cfg = ui.getConfig();\ntoast("开始执行任务，机型: " + getDeviceModel());\n\n// 2. 调用子模块检查 VPN 与代理国家\ncheckEnvAndVpn(cfg.country);\n\n// 3. 调用养号业务模块\nrunWarmup(cfg);`
+          },
+          {
+            id: "require_mod",
+            fn: "require",
+            cn: "导入其他JS文件模块",
+            desc: "将大型脚本拆分为多个独立的 .js 文件时，使用 require 导入子文件导出的函数或配置（支持 ./ 同级或子目录、../ 上级目录）。",
+            proto: "const mod = require(moduleRelativePath)",
+            params: [
+              ["moduleRelativePath", "string", "必填", "相对路径，如 './tasks/login' 或 '../utils/helper'（.js 后缀可省略）"]
+            ],
+            ret: "object — 返回目标文件中挂在 exports 或 module.exports 上的对象。",
+            code: `// ------ 文件1: src/utils/math_tool.js ------\nexports.randomWatchSec = function () {\n  return randInt(6, 15);\n};\n\n// ------ 文件2: src/main.js ------\nconst tool = require("./utils/math_tool");\nlog("本条视频观看秒数:", tool.randomWatchSec());`
+          }
+        ]
+      },
+      {
+        catId: "app_sys",
+        catName: "1. 应用控制、弹窗与延迟",
+        open: true,
+        funcs: [
+          {
+            id: "startApp",
+            fn: "startApp",
+            cn: "启动APP",
+            desc: "通过常用应用简称（如 'tiktok'、'shadowrocket'、'settings'、'safari'）或完整包名（Bundle ID）跨进程启动手机上的任意 App。别名 openApp 与本函数完全相同。",
+            proto: "startApp(nameOrBundleId, waitMs?)",
+            params: [
+              ["nameOrBundleId", "string", "必填", "应用简称（内置 25+ 款海外应用简称）或完整包名如 'com.zhiliaoapp.musically'"],
+              ["waitMs", "number", "可选 (默认 1500)", "启动后自动等待界面加载的毫秒数"]
+            ],
+            ret: "boolean — 启动成功返回 true，未安装或失败返回 false。",
+            code: `// 启动 TikTok 并等待 3.5 秒\nstartApp("tiktok", 3500);\n\n// 启动小火箭\nstartApp("shadowrocket", 1500);`
+          },
+          {
+            id: "stopApp",
+            fn: "stopApp",
+            cn: "停止APP (强杀进程)",
+            desc: "直接从系统进程级强制关闭指定 App（无需退回桌面滑卡片，0.2 秒瞬杀后台进程）。别名 killApp 与本函数完全相同。",
+            proto: "stopApp(nameOrBundleId)",
+            params: [
+              ["nameOrBundleId", "string", "必填", "应用简称（如 'tiktok'）或完整包名"]
+            ],
+            ret: "boolean — 成功停止返回 true。",
+            code: `// 强制停止 TikTok\nstopApp("tiktok");`
+          },
+          {
+            id: "restartApp",
+            fn: "restartApp",
+            cn: "重启APP",
+            desc: "先强制停止目标 App 进程，等待 0.6 秒释放干净后再重新启动它。",
+            proto: "restartApp(nameOrBundleId, waitMs?)",
+            params: [
+              ["nameOrBundleId", "string", "必填", "应用简称或完整包名"],
+              ["waitMs", "number", "可选 (默认 2500)", "重新启动后的等待毫秒数"]
+            ],
+            ret: "boolean — 重启成功返回 true。",
+            code: `restartApp("tiktok", 3500);`
+          },
+          {
+            id: "clearRecentApps",
+            fn: "clearRecentApps",
+            cn: "上滑清理后台APP",
+            tag: "自动防误杀自己",
+            desc: "模拟真人呼出 iOS 多任务后台卡片切换器并向上滑动清理后台 App。自动区分机型（iPhone 7 / 6sP 自动双击实体 Home 键；全面屏自动底部边缘上滑悬停），并自动识别卡片标题跳过 iAutoJS 自己，绝不把自己划死！",
+            proto: "clearRecentApps(maxCount?)",
+            params: [
+              ["maxCount", "number", "可选 (默认 6)", "最多连续上滑清理几张后台应用卡片"]
+            ],
+            ret: "number — 实际完成上滑清理的卡片数量。",
+            code: `// 回桌面并上滑清理最近 5 个后台应用卡片，释放苹果 7 内存\nhome();\nsleep(500);\nclearRecentApps(5);`
+          },
+          {
+            id: "currentApp",
+            fn: "currentApp",
+            cn: "检测当前页面APP包名",
+            tag: "高频",
+            desc: "获取手机当前屏幕前台正在运行的 App 包名（Bundle ID）。常用于检测目标 App 是否闪退回到了桌面（'com.apple.springboard'）或被广告跳到了浏览器。",
+            proto: "currentApp()",
+            params: [],
+            ret: "string — 当前前台应用的标准 Bundle ID，如 'com.zhiliaoapp.musically'。",
+            code: `const pkg = currentApp();\nlog("当前前台应用包名:", pkg);\n\nif (pkg === "com.apple.springboard") {\n  toast("检测到 App 闪退回桌面，正在重开！");\n  startApp("tiktok", 3500);\n}`
+          },
+          {
+            id: "toast",
+            fn: "toast",
+            cn: "手机屏幕气泡弹窗",
+            tag: "跨App弹窗",
+            desc: "在手机屏幕上弹出轻量自动消失的提示弹窗（类似安卓 Toast）：在 iAutoJS 界面内显示底部黑底半透明气泡；切到 TikTok 等外部 App 时，在屏幕顶部滑出 iOS 原生胶囊横幅弹窗（2~3 秒自动收起，不遮挡视频画面、不打断点击，且原地刷新不堆通知栏）！",
+            proto: "toast(message, options?)",
+            params: [
+              ["message", "string", "必填", "弹窗提示文字内容"],
+              ["options.banner", "boolean", "可选 (默认 true)", "在外部 App 运行时是否弹出顶部系统胶囊横幅"],
+              ["options.durationMs", "number", "可选 (默认 2000)", "应用内气泡持续时间（毫秒）"]
+            ],
+            ret: "void",
+            code: `toast("正在执行第 5/20 条视频养号");\n\n// 仅更新画中画浮窗文字，不弹顶部横幅\ntoast("静默检查通过", { banner: false });`
+          },
+          {
+            id: "sleep",
+            fn: "sleep / delay",
+            cn: "固定延迟函数",
+            desc: "暂停脚本执行指定的毫秒数（1000 毫秒 = 1 秒）。delay(ms) 与 sleep(ms) 完全一致；若想按秒写可使用 sleepSec(秒)。",
+            proto: "sleep(ms)  |  delay(ms)  |  sleepSec(seconds)",
+            params: [
+              ["ms", "number", "必填", "暂停毫秒数，如 2000 代表停 2 秒"],
+              ["seconds", "number", "必填 (sleepSec)", "暂停秒数，支持小数如 1.5"]
+            ],
+            ret: "void",
+            code: `sleep(2000);     // 延迟 2 秒\ndelay(500);      // 延迟 0.5 秒\nsleepSec(3.5);   // 延迟 3.5 秒`
+          },
+          {
+            id: "sleepRandom",
+            fn: "sleepRandom",
+            cn: "随机区间延迟函数",
+            tag: "防风控必用",
+            desc: "在 [minMs, maxMs] 最小与最大毫秒数之间随机暂停一段时间，避免固定间隔操作被 TikTok 识别为机器脚本。",
+            proto: "sleepRandom(minMs, maxMs)",
+            params: [
+              ["minMs", "number", "必填", "最短延迟毫秒数，如 1000"],
+              ["maxMs", "number", "必填", "最长延迟毫秒数，如 2500"]
+            ],
+            ret: "void",
+            code: `// 随机停顿 1.2 秒 ~ 2.8 秒\nsleepRandom(1200, 2800);`
+          },
+          {
+            id: "home_lock",
+            fn: "home / lock / vibrate",
+            cn: "回桌面 / 锁屏 / 震动",
+            desc: "控制手机按下物理 Home 键回到桌面、按下锁屏键息屏、或触发机身震动报警。",
+            proto: "home()  |  lock()  |  vibrate()",
+            params: [],
+            ret: "boolean | void",
+            code: `home();     // 回到手机主屏幕\nvibrate();  // 手机震动提醒人工注意`
+          },
+          {
+            id: "openLink",
+            fn: "openLink",
+            cn: "打开网址或URL协议",
+            desc: "直接跨应用打开 http/https 网页链接或任意 App 的 URL Scheme 深度链接。",
+            proto: "openLink(url, waitMs?)",
+            params: [
+              ["url", "string", "必填", "网页地址或 Scheme，如 'shadowrocket://connect'"],
+              ["waitMs", "number", "可选 (默认 1500)", "跳转后等待毫秒数"]
+            ],
+            ret: "boolean",
+            code: `openLink("https://www.tiktok.com/@khaby.lame", 2500);`
+          }
+        ]
+      },
+      {
+        catId: "vpn_device",
+        catName: "2. VPN 控制、设备型号与网络",
+        open: false,
+        funcs: [
+          {
+            id: "isVpnActive",
+            fn: "isVpnActive",
+            cn: "检测VPN连接状态",
+            tag: "<1ms底层直读",
+            desc: "直接读取 iOS 底层 CFNetwork 路由表与虚拟隧道网卡 (utun / ppp / ipsec)，毫秒级精准判断当前手机 VPN 是否处于已开启连接状态。",
+            proto: "isVpnActive()",
+            params: [],
+            ret: "boolean — VPN 已开启返回 true，未开启或已断开返回 false。",
+            code: `if (isVpnActive()) {\n  log("当前 VPN 状态：已开启");\n} else {\n  log("当前 VPN 状态：未连接！");\n}`
+          },
+          {
+            id: "vpnOn",
+            fn: "vpnOn",
+            cn: "开启VPN连接",
+            tag: "双通道兼容",
+            desc: "一键开启手机 VPN。优先调用小火箭原生协议 (shadowrocket://connect) 0.5 秒极速开启；若使用其他代理工具或未命中，自动跳转『系统设置 › VPN』点击原生 Switch 开关打开并自动切回原应用。",
+            proto: "vpnOn(options?)",
+            params: [
+              ["options.via", "string", "可选 (默认 'auto')", "'auto' | 'shadowrocket' | 'settings'"],
+              ["options.returnApp", "string", "可选", "开启成功后自动切回的应用名，如 'tiktok'"]
+            ],
+            ret: "boolean — 开启后经 isVpnActive() 复核已连接返回 true。",
+            code: `if (!isVpnActive()) {\n  if (!vpnOn({ returnApp: "tiktok" })) {\n    abort("自动开启 VPN 失败，请检查代理节点！");\n  }\n}`
+          },
+          {
+            id: "vpnOff",
+            fn: "vpnOff",
+            cn: "关闭VPN连接",
+            desc: "一键断开手机 VPN（优先支持 shadowrocket://disconnect 瞬断，兜底跳转系统设置关闭 VPN 开关）。也可使用 setVpn(true / false) 统一控制。",
+            proto: "vpnOff(options?)  |  setVpn(enable, options?)",
+            params: [
+              ["enable", "boolean", "必填 (setVpn)", "true 开启 VPN，false 关闭 VPN"]
+            ],
+            ret: "boolean — 成功断开 VPN 返回 true。",
+            code: `// 任务跑完后自动断开 VPN\nvpnOff();`
+          },
+          {
+            id: "resetCellularIP",
+            fn: "resetCellularIP",
+            cn: "开关飞行模式换流量IP",
+            tag: "4G/5G实用",
+            desc: "针对插流量卡跑 4G/5G 的手机：自动呼出系统控制中心开启飞行模式，等待指定秒数后关闭飞行模式重连基站，实现更换全新移动公网 IP。",
+            proto: "resetCellularIP(offSeconds?)",
+            params: [
+              ["offSeconds", "number", "可选 (默认 5)", "飞行模式保持开启的等待秒数"]
+            ],
+            ret: "boolean — 完成重连并恢复网络返回 true。",
+            code: `// 切号前开关飞行模式 5 秒更换新的 4G/5G 基站 IP\nresetCellularIP(5);\nlog("新 IP 信息:", checkIP().ip);`
+          },
+          {
+            id: "getDeviceModel",
+            fn: "getDeviceModel",
+            cn: "获取当前手机型号",
+            tag: "真实机型名",
+            desc: "自动把苹果底层硬件码（如 iPhone9,1 / iPhone17,2）转换为直观的官方手机型号名称（如 'iPhone 7'、'iPhone 6s Plus'、'iPhone 16 Pro Max'）。",
+            proto: "getDeviceModel()",
+            params: [],
+            ret: "string — 手机型号名称，如 'iPhone 7'。",
+            code: `const model = getDeviceModel();\ntoast("当前机型: " + model);\nlog("屏幕宽:", device.width, "高:", device.height, "系统:", device.systemVersion);`
+          },
+          {
+            id: "ensureCountry",
+            fn: "ensureCountry",
+            cn: "校验出口IP国家(防封熔断)",
+            desc: "多源检测手机当前真实外网出口 IP 所属国家；若与指定国家不符，立即震动告警并强行停止脚本，防止暴露真实地区导致 TikTok 封号。",
+            proto: "ensureCountry(expectedCountry)  |  checkIP()",
+            params: [
+              ["expectedCountry", "string | string[]", "必填", "二位国家代码，如 'US' 或 ['US', 'GB']"]
+            ],
+            ret: "{ ok, ip, country, region, city, isp }",
+            code: `const info = ensureCountry("US");\nlog("美国代理正常，IP:", info.ip);`
+          },
+          {
+            id: "keepAlive",
+            fn: "keepAlive",
+            cn: "苹果7双重防杀后台保活",
+            desc: "开启 2.5s 自动断流复活无声混音 + 零耗电 3km 基站双保险后台保活，确保切到 TikTok 甚至进直播间抢麦时脚本也永不被系统挂起。",
+            proto: "keepAlive(options?)",
+            params: [
+              ["options.audio", "boolean", "可选 (默认 true)", "是否开启微幅无声混音保活"],
+              ["options.location", "boolean", "可选 (默认 true)", "是否开启苹果 7 基站辅助双保险保活"]
+            ],
+            ret: "{ ok, audio, location }",
+            code: `keepAlive({ audio: true, location: true });`
+          },
+          {
+            id: "power_brightness_mute",
+            fn: "setPowerSave / setBrightness / muteDevice",
+            cn: "省电降亮度 / 调亮度 / 静音",
+            desc: "工作室多机挂机实用硬件控制：一键开启 2% 亮度常亮省电防烫、自定义屏幕亮度、或一键将手机媒体音量静音防止几十台手机刷视频吵闹。",
+            proto: "setPowerSave(enable)  |  setBrightness(0.0~1.0)  |  muteDevice()",
+            params: [
+              ["enable", "boolean", "必填", "true 降亮度至 2% 并常亮，false 恢复正常亮度"]
+            ],
+            ret: "boolean",
+            code: `setPowerSave(true);  // 挂机防发烫\nmuteDevice();        // 刷视频静音`
+          },
+          {
+            id: "deviceHealth",
+            fn: "device.health / freeDiskMB",
+            cn: "读取内存、电量、温度与剩余空间",
+            desc: "实时获取当前进程物理内存占用 (MB)、电量百分比、机身发热状态 (nominal/fair/serious/critical) 与手机剩余可用存储空间。",
+            proto: "device.health()  |  device.freeDiskMB()  |  gc()",
+            params: [],
+            ret: "{ footprintMB, availableMB, battery, charging, thermalState }",
+            code: `const h = device.health();\nlog("内存:", h.footprintMB, "MB, 剩余磁盘:", device.freeDiskMB(), "MB");`
+          }
+        ]
+      },
+      {
+        catId: "node_ctrl",
+        catName: "3. 节点查找、随机点击与页面变化",
+        open: false,
+        funcs: [
+          {
+            id: "clickRandom",
+            fn: "clickRandom",
+            cn: "节点范围内随机点击",
+            tag: "防风控推荐",
+            desc: "查找目标控件节点，并在该控件矩形的整个内部安全有效区域（默认避开四边 18% 边缘，在中间 64% 面积内）随机生成点击坐标与按压时长，彻底消除固定中心点点击特征！",
+            proto: "clickRandom(target, timeoutMs?, paddingRatio?)",
+            params: [
+              ["target", "string | NodeSelector | UINodeObject", "必填", "目标包含文字、链式选择器或节点对象"],
+              ["timeoutMs", "number", "可选 (默认 3000)", "最长等待毫秒数"],
+              ["paddingRatio", "number", "可选 (默认 0.18)", "四边内缩比例 (0.05 ~ 0.40)"]
+            ],
+            ret: "boolean — 找到并在节点范围内随机点击成功返回 true。",
+            code: `// 在 "Log in" 大按钮内部随机位置点击\nclickRandom("Log in");\n\n// 找到指定 ID 的按钮并在其范围内随机点击\nclickRandom(node().id("profile_tab"), 3000);`
+          },
+          {
+            id: "waitPageChange",
+            fn: "waitPageChange",
+            cn: "检测30秒内页面是否有变化",
+            tag: "防卡死核心",
+            desc: "自动剔除顶部状态栏时钟干扰，同时监测『原生节点树结构指纹』与『屏幕中心区域像素感知指纹』：若在指定时间内（默认 30000ms 即 30 秒）节点或画面发生了变化立即返回 true；若满 30 秒毫无变化（如卡加载黑屏、页面冻死）则返回 false！",
+            proto: "waitPageChange(timeoutMs?)",
+            params: [
+              ["timeoutMs", "number", "可选 (默认 30000)", "观察时长毫秒数，默认 30000 (30秒)"]
+            ],
+            ret: "boolean — 时间内页面有变化返回 true；一直无变化（卡死）返回 false。",
+            code: `nextVideo();\n// 检测接下来 30 秒内页面是否有变化\nif (!waitPageChange(30000)) {\n  toast("页面 30 秒无变化，已卡死，正在重启应用！");\n  restartApp("tiktok", 3500);\n}`
+          },
+          {
+            id: "hasPageChangedSince",
+            fn: "capturePageFingerprint / hasPageChangedSince",
+            cn: "前后两次页面快照比对变化",
+            desc: "先记录操作前的页面指纹，执行一连串动作或等待 30 秒后再调用 hasPageChangedSince(fp) 检查页面相比之前是否发生了变化（不阻塞等待过程）。",
+            proto: "const fp = capturePageFingerprint(); ... hasPageChangedSince(fp)",
+            params: [
+              ["fp", "PageFingerprint", "必填", "由 capturePageFingerprint() 获取的快照指纹对象"]
+            ],
+            ret: "boolean — 页面已变化返回 true，与之前完全一样返回 false。",
+            code: `const before = capturePageFingerprint();\n// 中间干别的事或等 30 秒\nsleep(30000);\nif (!hasPageChangedSince(before)) {\n  log("30 秒过去了，界面纹丝未动！");\n}`
+          },
+          {
+            id: "click",
+            fn: "click",
+            cn: "查找包含文字或坐标点击",
+            desc: "传文字时查找包含该文字的控件并点击；传两个数字 click(x, y) 时点击指定屏幕坐标。",
+            proto: "click(target, timeoutMs?)  |  click(x, y)",
+            params: [
+              ["target", "string | NodeSelector", "必填", "目标包含的文字"],
+              ["timeoutMs", "number", "可选 (默认 3000)", "等待出现超时毫秒数"]
+            ],
+            ret: "boolean",
+            code: `click("Follow");\nclick(180, 420);`
+          },
+          {
+            id: "clickExact",
+            fn: "clickExact",
+            cn: "精确文字匹配点击",
+            desc: "控件文字必须与传入字符串完全一致才点击，避免误点包含相同词汇的长句子。",
+            proto: "clickExact(text, timeoutMs?)",
+            params: [
+              ["text", "string", "必填", "精确匹配的完整文本"],
+              ["timeoutMs", "number", "可选 (默认 3000)", "超时毫秒数"]
+            ],
+            ret: "boolean",
+            code: `clickExact("Next");`
+          },
+          {
+            id: "clickId",
+            fn: "clickId",
+            cn: "按无障碍ID点击",
+            desc: "通过控件 identifier 属性查找并点击，跨多国语言系统最稳定。",
+            proto: "clickId(id, timeoutMs?)",
+            params: [
+              ["id", "string", "必填", "无障碍标识符 identifier"],
+              ["timeoutMs", "number", "可选 (默认 3000)", "超时毫秒数"]
+            ],
+            ret: "boolean",
+            code: `clickId("search_btn");`
+          },
+          {
+            id: "clickAt",
+            fn: "clickAt",
+            cn: "点击第N个同名节点",
+            desc: "列表中有多个相同名字的按钮时，指定点击第几个（0 为第1个，-1 为最后1个）。",
+            proto: "clickAt(target, index, timeoutMs?)",
+            params: [
+              ["target", "string | NodeSelector", "必填", "文字或选择器"],
+              ["index", "number", "必填", "序号：0=第1个，1=第2个，-1=最后1个"]
+            ],
+            ret: "boolean",
+            code: `clickAt("Follow", 0);`
+          },
+          {
+            id: "clickIf_Any",
+            fn: "clickIf / clickAny",
+            cn: "0等待顺手点 / 多词任一点",
+            desc: "clickIf 有就点、没有 0 等待跳过；clickAny 传入多个弹窗按钮词，命中任一立即点掉。",
+            proto: "clickIf(target)  |  clickAny(wordsArray)",
+            params: [
+              ["wordsArray", "string[]", "必填 (clickAny)", "候选文字数组，如 ['Skip', 'Not Now', '跳过']"]
+            ],
+            ret: "boolean",
+            code: `clickIf("Skip");\nclickAny(["Allow", "Not Now", "Got it"]);`
+          },
+          {
+            id: "spatial_rel",
+            fn: "clickRightOf / clickBelow / readBelow",
+            cn: "相对方位点击与读粉丝数",
+            desc: "以已知文字为锚点，点击它右侧/左侧/下方/上方的无字控件，或读取它正下方的动态数值。",
+            proto: "clickRightOf(anchor, filter?) | clickBelow(anchor, filter?) | readBelow(anchor)",
+            params: [
+              ["anchor", "string | NodeSelector", "必填", "参考锚点文字，如 'Followers'"],
+              ["filter", "string", "可选", "限定目标控件类型或文字，如 'Switch'"]
+            ],
+            ret: "boolean | string",
+            code: `clickRightOf("@john", "Follow");\nconst fans = readBelow("Followers");`
+          },
+          {
+            id: "exists_wait",
+            fn: "exists / wait / waitAny / waitGone",
+            cn: "判断节点存在与多路等待",
+            desc: "exists 瞬时判断存在；wait 等待节点返回对象；waitAny 同时等几个页面特征词分流；waitGone 等加载框消失。",
+            proto: "exists(target) | wait(target, ms?) | waitAny(list, ms?) | waitGone(target, ms?)",
+            params: [
+              ["target / list", "string | string[]", "必填", "目标文字或候选词数组"],
+              ["ms", "number", "可选", "最长等待毫秒数"]
+            ],
+            ret: "boolean | UINodeObject | string | null",
+            code: `if (exists("LIVE")) nextVideo();\nconst branch = waitAny(["For You", "Verify"], 10000);`
+          },
+          {
+            id: "readText_all",
+            fn: "readText / findAllTexts",
+            cn: "读取节点文字 / 提取全屏文字",
+            desc: "读取单个控件文本内容，或一次性抓取当前屏幕所有可见去重文字数组。",
+            proto: "readText(target, ms?)  |  findAllTexts(selector?)",
+            params: [
+              ["target", "string | NodeSelector", "必填 (readText)", "目标控件"]
+            ],
+            ret: "string | string[]",
+            code: `const list = findAllTexts();\nlog("屏幕所有文字:", list);`
+          },
+          {
+            id: "node_chain",
+            fn: "node() 链式选择器",
+            cn: "多条件组合高级查节点",
+            desc: "支持按 type、text、textContains、textMatches(正则)、id、boundsInside(区域)、enabled、selected 组合检索。",
+            proto: "node().type('Button').textContains('...').findOne(ms?)",
+            params: [],
+            ret: "UINodeObject | UINodeObject[]",
+            code: `const btn = node().type("Button").idContains("like").findOne(2000);\nif (btn) btn.click(6);`
+          },
+          {
+            id: "withSnapshot",
+            fn: "withSnapshot",
+            cn: "锁帧极速批处理查询",
+            desc: "锁定当前单帧节点树与截屏：闭包内连续十几次 exists / findImage / matchColor 只执行 1 次底层抓树与截屏！",
+            proto: "withSnapshot(() => { ... })",
+            params: [
+              ["fn", "Function", "必填", "批处理判断函数"]
+            ],
+            ret: "fn 的返回值",
+            code: `withSnapshot(() => {\n  if (exists("Ad") || exists("LIVE")) nextVideo();\n});`
+          }
+        ]
+      },
+      {
+        catId: "image_vision",
+        catName: "4. 高速找图、找色与二维码",
+        open: false,
+        funcs: [
+          {
+            id: "clickImageRandom",
+            fn: "clickImageRandom",
+            cn: "找图并在图片范围内随机点击",
+            tag: "2~7ms极速",
+            desc: "使用 Accelerate 硬件加速查找工程 images/ 下的小图模板（支持透明 PNG，跨 @2x 苹果7 与 @3x 大屏通用），找到后在该小图的整个有效矩形范围内随机生成坐标点击！",
+            proto: "clickImageRandom(templateName, timeoutMs?, options?)",
+            params: [
+              ["templateName", "string", "必填", "images/ 目录下的图片文件名，如 'like.png'"],
+              ["timeoutMs", "number", "可选 (默认 3000)", "等待图片出现的超时毫秒数"],
+              ["options.region", "[x, y, w, h]", "可选", "只在屏幕局部区域内搜索，速度再快数倍"],
+              ["options.threshold", "number", "可选 (默认 0.82)", "相似度阈值 (0.5 ~ 0.99)"],
+              ["options.paddingRatio", "number", "可选 (默认 0.18)", "图片四边内缩安全比例"]
+            ],
+            ret: "boolean — 找到并在图内随机位置点击返回 true。",
+            code: `// 在 gift.png 图标范围内随机位置点击\nclickImageRandom("gift.png");\n\n// 限定右上角区域找关闭按钮并随机点击\nclickImageRandom("close_btn.png", 2000, {\n  region: [260, 0, 150, 160],\n  threshold: 0.85\n});`
+          },
+          {
+            id: "findImage",
+            fn: "findImage / findAllImages",
+            cn: "查找单张或多张小图坐标",
+            desc: "查找小图在当前屏幕上的矩形坐标与相似度（不执行点击）。findAllImages 可找出屏幕上所有相同图标。",
+            proto: "findImage(tpl, options?)  |  findAllImages(tpl, options?)",
+            params: [
+              ["tpl", "string", "必填", "小图模板名"],
+              ["options.limit", "number", "可选 (默认 8)", "findAllImages 最大返回数量"]
+            ],
+            ret: "{ x, y, width, height, centerX, centerY, score } | null | Array",
+            code: `const p = findImage("star.png");\nif (p) log("找到坐标:", p.centerX, p.centerY, "得分:", p.score);`
+          },
+          {
+            id: "waitImage",
+            fn: "waitImage / existsImage",
+            cn: "等待小图出现 / 判断图片存在",
+            desc: "等待某张特征图片出现，或立即判断当前画面是否有这张图。",
+            proto: "waitImage(tpl, timeoutMs?, options?)  |  existsImage(tpl, options?)",
+            params: [
+              ["tpl", "string", "必填", "小图模板名"],
+              ["timeoutMs", "number", "可选 (默认 4000)", "等待毫秒数"]
+            ],
+            ret: "ImageMatchResult | boolean",
+            code: `if (existsImage("live_badge.png")) nextVideo();`
+          },
+          {
+            id: "color_funcs",
+            fn: "getColor / matchColor / findColors",
+            cn: "单点取色比色与多点找色",
+            desc: "4 字节零损耗单点取色比色，以及兼容 'dx|dy|#RRGGBB' 格式的区域多点找色与 clickColor。",
+            proto: "getColor(x, y) | matchColor(x, y, hex, sim?) | findColors(hex, offsets, region?, sim?)",
+            params: [
+              ["hex", "string", "必填", "十六进制颜色，如 '#FE2C55'"],
+              ["offsets", "string | Array", "必填 (findColors)", "偏移色点，如 '6|0|#FFFFFF,0|10|#FE2C55'"]
+            ],
+            ret: "string | boolean | { x, y } | null",
+            code: `if (matchColor(348, 430, "#FE2C55", 0.9)) log("已点赞");`
+          },
+          {
+            id: "scanQRCode",
+            fn: "scanQRCode",
+            cn: "识别屏幕二维码/条形码",
+            desc: "调用 iOS 原生 Vision 条码引擎毫秒级识别当前屏幕（或指定区域）上的二维码内容。",
+            proto: "scanQRCode(region?)",
+            params: [
+              ["region", "[x, y, w, h]", "可选", "限定扫码矩形区域，不传则扫全屏"]
+            ],
+            ret: "string | null — 识别到的二维码链接或文本，未找到返回 null。",
+            code: `const qrText = scanQRCode();\nif (qrText) log("扫到二维码内容:", qrText);`
+          },
+          {
+            id: "screenshot",
+            fn: "screenshot",
+            cn: "屏幕截图保存",
+            desc: "截取当前全屏或指定 [x, y, w, h] 局部区域保存为 jpg/png 文件到沙盒 data/ 目录。",
+            proto: "screenshot(savePath?, region?, quality?)",
+            params: [
+              ["savePath", "string", "可选", "保存相对路径，如 'shots/err1.jpg'"],
+              ["region", "[x, y, w, h]", "可选", "局部裁剪区域"]
+            ],
+            ret: "{ ok, path, widthPt, heightPt }",
+            code: `screenshot("debug/error_page.jpg");`
+          }
+        ]
+      },
+      {
+        catId: "album",
+        catName: "5. 系统相册管理 (存图/存视频/全清)",
+        open: false,
+        funcs: [
+          {
+            id: "saveImageToAlbum",
+            fn: "saveImageToAlbum",
+            cn: "图片存入手机相册",
+            desc: "将本地图片文件、网络图片 URL 链接（自动下载）或 Base64 图片存入 iPhone 系统相册。",
+            proto: "saveImageToAlbum(imagePathOrUrl)",
+            params: [
+              ["imagePathOrUrl", "string", "必填", "沙盒 data/ 路径、工程图片路径、http/https 图片链接或 Base64"]
+            ],
+            ret: "boolean — 成功存入系统相册返回 true。",
+            code: `saveImageToAlbum("https://example.com/cover.jpg");\nsaveImageToAlbum("covers/pic1.png");`
+          },
+          {
+            id: "saveVideoToAlbum",
+            fn: "saveVideoToAlbum",
+            cn: "视频存入手机相册",
+            desc: "将本地 .mp4 / .mov 视频或远程 http/https 视频链接自动下载并存入 iPhone 系统相册（供 TikTok 选相册发布作品）。",
+            proto: "saveVideoToAlbum(videoPathOrUrl, timeoutSec?)",
+            params: [
+              ["videoPathOrUrl", "string", "必填", "本地视频路径如 'videos/1.mp4' 或远程视频下载 URL"],
+              ["timeoutSec", "number", "可选 (默认 90)", "网络视频下载最长超时秒数"]
+            ],
+            ret: "boolean — 成功导入相册返回 true。",
+            code: `if (saveVideoToAlbum("https://cdn.myserver.com/v_102.mp4")) {\n  toast("视频已入相册！");\n}`
+          },
+          {
+            id: "clearAllPhotos",
+            fn: "clearAllPhotos",
+            cn: "删除相册全部内容",
+            tag: "自动点系统确认框",
+            desc: "一键清空手机系统相册内的全部图片与视频！针对 iOS 系统删除相册必弹出的『允许删除 N 张照片/视频吗？』确认框，底层会自动监测 SpringBoard 并瞬间点击『删除 / Delete』按钮完成全自动清理。",
+            proto: "clearAllPhotos()",
+            params: [],
+            ret: "number — 成功从相册删除的图片与视频总数。",
+            tip: "仅在工作室任务机上使用！若只想删脚本自己导入过的素材而不碰手机原有照片，请改用 cleanAlbum(0)。",
+            code: `const count = clearAllPhotos();\ntoast("已清空系统相册，共删除 " + count + " 项");`
+          },
+          {
+            id: "modifyFileMD5",
+            fn: "modifyFileMD5",
+            cn: "修改视频/图片MD5防查重",
+            tag: "搬运去重神器",
+            desc: "在不损坏视频/图片正常播放与画质的前提下，向媒体文件尾部写入随机微字节改变其 MD5 / SHA256 哈希值，防止矩阵多号发同源素材被平台判重限流。",
+            proto: "modifyFileMD5(dataFilePath)",
+            params: [
+              ["dataFilePath", "string", "必填", "data/ 目录下的视频或图片路径，如 'videos/1.mp4'"]
+            ],
+            ret: "string — 修改后的新 MD5 值。",
+            code: `http.download("https://cdn.xxx.com/raw.mp4", "videos/work.mp4");\nconst newHash = modifyFileMD5("videos/work.mp4");\nlog("去重后新 MD5:", newHash);\nsaveVideoToAlbum("videos/work.mp4");`
+          }
+        ]
+      },
+      {
+        catId: "threads",
+        catName: "6. 多线程与定时任务",
+        open: false,
+        funcs: [
+          {
+            id: "threads_start",
+            fn: "threads.start",
+            cn: "启动独立子线程",
+            tag: "真原生多线程",
+            desc: "在独立的原生后台线程与独立 JS 上下文中并行运行一个函数。主线程跑 UI 点击刷视频的同时，子线程可在后台并发下载下一个视频、轮询服务器指令或监控异常界面，互不卡顿。脚本停止时所有子线程自动安全销毁。",
+            proto: "const th = threads.start(fn)",
+            params: [
+              ["fn", "() => void", "必填", "在子线程中并行执行的函数"]
+            ],
+            ret: "ThreadHandle — 支持调用 th.interrupt() 停止该子线程，th.isAlive() 查看是否仍在运行。",
+            code: `// 开启副线程：后台同步预下载视频素材\nconst worker = threads.start(function () {\n  const ok = saveVideoToAlbum("https://cdn.xxx.com/next.mp4");\n  threads.setShared("nextReady", ok);\n});\n\n// 主线程不阻塞，继续刷视频\ntiktok.watch(8, 14);\ntiktok.next();\n\n// 读取副线程结果\nif (threads.getShared("nextReady")) {\n  log("后台素材已准备完毕！");\n}`
+          },
+          {
+            id: "threads_shared",
+            fn: "threads.setShared / getShared / stopAll",
+            cn: "多线程共享变量与全部停止",
+            desc: "线程安全的跨线程键值存取通道，供主线程与多个子线程安全交换状态标记；stopAll() 一键终止所有运行中的子线程。",
+            proto: "threads.setShared(key, value)  |  threads.getShared(key, defaultVal?)  |  threads.stopAll()",
+            params: [
+              ["key", "string", "必填", "共享键名"],
+              ["value", "any", "必填", "任意 JSON 可序列化的值（布尔、数字、字符串、对象）"]
+            ],
+            ret: "any",
+            code: `threads.setShared("stopFlag", false);\nlog(threads.getShared("stopFlag"));\nthreads.stopAll();`
+          },
+          {
+            id: "timer_waitUntil",
+            fn: "timer / waitUntil",
+            cn: "运行秒表计时器与定点定时执行",
+            desc: "timer() 用于控制某任务只跑固定时长（如单号养号满 25 分钟自动停）；waitUntil('09:30') 用于挂机等待到指定时间点自动开跑。",
+            proto: "const t = timer(); t.elapsedSec()  |  waitUntil('HH:mm')",
+            params: [
+              ["timeStr", "string", "必填 (waitUntil)", "24小时制时间，如 '21:00'"]
+            ],
+            ret: "number | boolean",
+            code: `// 等到晚上 20:30 欧美流量高峰自动开跑\nwaitUntil("20:30");\n\n// 严格控制只刷 20 分钟 (1200 秒)\nconst clock = timer();\nwhile (clock.elapsedSec() < 1200 && !isStopped()) {\n  tiktok.watch(6, 15);\n  tiktok.next();\n}`
+          }
+        ]
+      },
+      {
+        catId: "gesture_ocr",
+        catName: "7. 滑动、过滑块、输入与OCR",
+        open: false,
+        funcs: [
+          {
+            id: "nextVideo_swipes",
+            fn: "nextVideo / swipeUp / back / scrollClick",
+            cn: "刷视频 / 四向滑动 / 返回 / 滚屏查找",
+            desc: "全部内置拟人贝塞尔微弧度曲线与加减速轨迹。",
+            proto: "nextVideo() | prevVideo() | swipeUp(ratio?) | swipeLeft() | back() | scrollClick(text, maxSwipes?)",
+            params: [
+              ["text", "string", "必填 (scrollClick)", "边上滑翻页边寻找并点击的目标文字"]
+            ],
+            ret: "boolean",
+            code: `nextVideo();\nscrollClick("Language", 5);\nback();`
+          },
+          {
+            id: "swipePath",
+            fn: "swipePath",
+            cn: "自定义多点变速轨迹(过滑块验证码)",
+            desc: "传入一系列连续坐标点 [[x1,y1], [x2,y2], ...]，模拟真人手指带抖动与微回退的连续拖拽轨迹，专用于拖动滑块拼图验证码。",
+            proto: "swipePath(pointsArray, durationMs?)",
+            params: [
+              ["pointsArray", "Array<[number, number]>", "必填", "轨迹坐标点列表，至少 2 个点"],
+              ["durationMs", "number", "可选 (默认 650)", "整段拖动总耗时毫秒数"]
+            ],
+            ret: "boolean",
+            code: `// 模拟真人先快后慢、末端微调拖过滑块\nswipePath([[62, 410], [135, 413], [210, 409], [258, 411], [254, 411]], 780);`
+          },
+          {
+            id: "input_paste_clear",
+            fn: "input / paste / clearInput",
+            cn: "键盘打字 / 剪贴板秒粘 / 清空输入框",
+            desc: "input 模拟键盘输入；paste 利用剪贴板秒粘长评论；clearInput 一键清空搜索框或文本框原有文字。",
+            proto: "input(target, text)  |  paste(target, text)  |  clearInput(target?)",
+            params: [
+              ["target", "string | NodeSelector", "可选", "输入框特征文字，省略则向当前已聚焦框输入"],
+              ["text", "string", "必填", "输入内容（支持中文与 Emoji）"]
+            ],
+            ret: "boolean",
+            code: `clearInput("Search");\ninput("Search", "workout");\npaste("Add comment...", "Nice clip! 🔥");`
+          },
+          {
+            id: "ocr_funcs",
+            fn: "ocrClick / ocrFind / ocrAll / setOcrMode",
+            cn: "Vision离线识字与滤色去背景",
+            desc: "苹果 7 推荐设置 setOcrLang(['en-US']) 与 setOcrMode('fast')；支持传 color: '#FFFFFF' 滤出纯白字幕识别。",
+            proto: "ocrClick(text, timeoutMs?, options?)  |  ocrAll(options?)",
+            params: [
+              ["text", "string", "必填", "要识别并点击的文字"],
+              ["options", "object", "可选", "{ region: [x,y,w,h], color: '#FFFFFF', tolerance: 40, mode: 'fast' }"]
+            ],
+            ret: "boolean | OCRItem[]",
+            code: `setOcrLang(["en-US"]);\nsetOcrMode("fast");\nocrClick("Continue", 3000);`
+          }
+        ]
+      },
+      {
+        catId: "ui_fs_tiktok",
+        catName: "8. UI界面、文件队列、加密与TikTok",
+        open: false,
+        funcs: [
+          {
+            id: "ui_config_dialog",
+            fn: "ui.getConfig / alert / confirm / prompt",
+            cn: "读取打包UI界面参数与原生弹窗",
+            desc: "读取用户在手机端脚本配置界面填写的表单参数（开关、输入框、下拉框）；或弹出原生阻塞式对话框让用户确认/输入文字。",
+            proto: "const cfg = ui.getConfig()  |  alert(title, msg)  |  confirm(title, msg)  |  prompt(title, def?)",
+            params: [
+              ["title, msg", "string", "必填", "对话框标题与正文"]
+            ],
+            ret: "object | boolean | string",
+            code: `const cfg = ui.getConfig();\nif (confirm("启动确认", "是否清空历史采集记录重新开始？")) {\n  fs.remove("visited.txt");\n}`
+          },
+          {
+            id: "fs_queue",
+            fn: "fs.popLine / addUnique / appendCSV / readJSON",
+            cn: "账号队列、防重库与CSV表格导出",
+            desc: "沙盒 data/ 文件读写全套工具：popLine 取首行并删首行；addUnique 自动去重；appendCSV 导出 Excel 报表。",
+            proto: "fs.popLine(path) | fs.addUnique(path, val) | fs.appendCSV(path, rowArray)",
+            params: [
+              ["path", "string", "必填", "data/ 下相对路径"]
+            ],
+            ret: "string | boolean",
+            code: `const acc = fs.popLine("accounts.txt");\nif (fs.addUnique("done.txt", "@tom")) {\n  fs.appendCSV("leads.csv", ["@tom", "50K"]);\n}`
+          },
+          {
+            id: "http_crypto",
+            fn: "http.get / postJSON / download / crypto.*",
+            cn: "同步网络请求、文件下载与MD5/SHA256",
+            desc: "免 async/await 的同步 HTTP 请求、大文件直连下载，以及对接第三方平台必用的 md5 / sha256 / base64 / totpFresh(2FA)。",
+            proto: "http.get(url) | http.postJSON(url, obj) | http.download(url, savePath) | crypto.md5(str)",
+            params: [
+              ["url", "string", "必填", "接口或文件下载链接"]
+            ],
+            ret: "{ ok, status, body } | string",
+            code: `const sign = crypto.md5("appid=101&key=secret");\nconst code2fa = totpFresh("JBSWY3DPEHPK3PXP");\nhttp.download("https://cdn.xxx.com/1.mp4", "videos/1.mp4");`
+          },
+          {
+            id: "tiktok_suite",
+            fn: "tiktok.* 专属高阶套件",
+            cn: "养号/点赞/随机话术评论/秒跳主页视频",
+            desc: "一行调用 TikTok 高频组合动作与 snssdk 原生协议秒跳内页。",
+            proto: "tiktok.autoGuard() | tiktok.watch(a,b) | tiktok.like() | tiktok.comment(spintax) | tiktok.jumpProfile(u)",
+            params: [],
+            ret: "boolean | void",
+            code: `tiktok.autoGuard();\ntiktok.open();\ntiktok.jumpProfile("khaby.lame");\ntiktok.comment("{Great|Nice} {video|post}! {🔥|❤️}");`
+          }
+        ]
+      }
+    ];
+
+    // 扁平索引表，支持底部 上一个函数 / 下一个函数 无缝翻页
+    const FLAT_FUNCS = [];
+    API_TREE.forEach(cat => {
+      cat.funcs.forEach(f => {
+        FLAT_FUNCS.push({ ...f, catId: cat.catId, catName: cat.catName });
+      });
+    });
+
+    let activeFnId = FLAT_FUNCS[0].id;
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function toggleTheme() {
+      const dark = document.documentElement.classList.toggle("dark");
+      document.getElementById("themeBtn").textContent = dark ? "☀️ 浅色" : "🌙 深色";
+    }
+
+    function toggleCat(catId) {
+      const cat = API_TREE.find(c => c.catId === catId);
+      if (cat) {
+        cat.open = !cat.open;
+        renderTree();
+      }
+    }
+
+    function expandAll(openState) {
+      API_TREE.forEach(c => c.open = openState);
+      renderTree();
+    }
+
+    function renderTree() {
+      const kw = (document.getElementById("filterInput").value || "").trim().toLowerCase();
+      const box = document.getElementById("sidebarTree");
+      let html = "";
+
+      for (const cat of API_TREE) {
+        const matchedFuncs = cat.funcs.filter(f => {
+          if (!kw) return true;
+          const blob = `${f.fn} ${f.cn} ${f.desc} ${f.proto}`.toLowerCase();
+          return kw.split(/\s+/).every(w => blob.includes(w));
+        });
+        if (kw && matchedFuncs.length === 0) continue;
+
+        const isOpen = kw ? true : cat.open;
+        html += `<div class="cat-group${isOpen ? ' open' : ''}">`;
+        html += `<div class="cat-header" onclick="toggleCat('${cat.catId}')">
+          <span><span class="cat-arrow">▶</span>${esc(cat.catName)}</span>
+          <span class="cat-count">${matchedFuncs.length}</span>
+        </div>`;
+        html += `<div class="fn-list">`;
+        for (const f of matchedFuncs) {
+          const act = f.id === activeFnId ? " active" : "";
+          html += `<div class="fn-item${act}" onclick="selectFunc('${f.id}')">
+            <span class="fn-code">${esc(f.fn)}</span>
+            <span class="fn-cn">${esc(f.cn)}</span>
+          </div>`;
+        }
+        html += `</div></div>`;
+      }
+
+      box.innerHTML = html || `<div style="padding:20px;color:var(--text-3);font-size:13px;text-align:center;">未匹配到函数</div>`;
+    }
+
+    function selectFunc(fnId) {
+      const idx = FLAT_FUNCS.findIndex(x => x.id === fnId);
+      if (idx === -1) return;
+      activeFnId = fnId;
+      const item = FLAT_FUNCS[idx];
+
+      // 确保所属大类展开
+      const parentCat = API_TREE.find(c => c.catId === item.catId);
+      if (parentCat) parentCat.open = true;
+      renderTree();
+
+      let html = `<div class="breadcrumb">${esc(item.catName)}  /  ${esc(item.fn)}</div>`;
+      html += `<div class="fn-title-row">
+        <h1 class="fn-title-main">${esc(item.fn)}</h1>
+        <span class="fn-title-sub">— ${esc(item.cn)}</span>
+        ${item.tag ? `<span class="badge-tag">${esc(item.tag)}</span>` : ""}
+      </div>`;
+
+      html += `<div class="sec-h3">功能说明</div>`;
+      html += `<p class="desc-text">${esc(item.desc)}</p>`;
+
+      html += `<div class="sec-h3">函数原型</div>`;
+      html += `<div class="proto-box">${esc(item.proto)}</div>`;
+
+      html += `<div class="sec-h3">参数说明</div>`;
+      if (item.params && item.params.length > 0) {
+        html += `<table class="param-table"><thead><tr><th style="width:23%">参数名</th><th style="width:17%">类型</th><th style="width:18%">必填 / 默认值</th><th>说明</th></tr></thead><tbody>`;
+        for (const p of item.params) {
+          html += `<tr><td><code>${esc(p[0])}</code></td><td>${esc(p[1])}</td><td>${esc(p[2])}</td><td>${esc(p[3])}</td></tr>`;
+        }
+        html += `</tbody></table>`;
+      } else {
+        html += `<div class="no-param">无参数（直接调用即可）</div>`;
+      }
+
+      html += `<div class="sec-h3">返回值</div>`;
+      html += `<div class="callout">${esc(item.ret)}</div>`;
+
+      if (item.tip) {
+        html += `<div class="callout warn">💡 <b>注意事项：</b>${esc(item.tip)}</div>`;
+      }
+
+      const enc = encodeURIComponent(item.code);
+      html += `<div class="sec-h3">实例代码</div>`;
+      html += `<div class="code-block"><button class="copy-btn" onclick="copyCode(this, '${enc}')">复制代码</button><pre>${esc(item.code)}</pre></div>`;
+
+      const prev = idx > 0 ? FLAT_FUNCS[idx - 1] : null;
+      const next = idx < FLAT_FUNCS.length - 1 ? FLAT_FUNCS[idx + 1] : null;
+      html += `<div class="pager-bar">`;
+      html += prev
+        ? `<div class="pager-card" onclick="selectFunc('${prev.id}')"><div class="pager-label">← 上一个函数</div><div class="pager-fn">${esc(prev.fn)} (${esc(prev.cn)})</div></div>`
+        : `<div></div>`;
+      html += next
+        ? `<div class="pager-card" style="text-align:right" onclick="selectFunc('${next.id}')"><div class="pager-label">下一个函数 →</div><div class="pager-fn">${esc(next.fn)} (${esc(next.cn)})</div></div>`
+        : `<div></div>`;
+      html += `</div>`;
+
+      document.getElementById("detailBox").innerHTML = html;
+      document.getElementById("docMain").scrollTop = 0;
+    }
+
+    function copyCode(btn, encoded) {
+      navigator.clipboard.writeText(decodeURIComponent(encoded));
+      const old = btn.textContent;
+      btn.textContent = "已复制 ✓";
+      setTimeout(() => btn.textContent = old, 1200);
+    }
+
+    renderTree();
+    selectFunc(FLAT_FUNCS[0].id);
+  </script>
+</body>
+</html>

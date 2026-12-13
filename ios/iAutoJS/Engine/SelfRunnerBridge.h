@@ -29,6 +29,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 获取当前局域网 Wi-Fi (en0) IPv4 地址，未连接时返回 "127.0.0.1"
 + (NSString *)localWiFiIPAddress;
 
+/// 毫秒级检测当前系统 VPN 隧道连接状态（结合 CFNetwork __SCOPED__ 路由表与 utun/ppp/ipsec 接口）
++ (NSDictionary<NSString *, id> *)detectVPNStatus;
+
+/// 获取设备当前剩余可用磁盘存储空间（单位：MB）
++ (double)freeDiskSpaceMB;
+
 /// 读取并解析包内 embedded.mobileprovision 描述文件权限
 + (NSDictionary<NSString *, id> *)inspectEmbeddedProvisioning;
 
@@ -76,6 +82,11 @@ NS_ASSUME_NONNULL_BEGIN
                                             durationMs:(NSInteger)durationMs
     NS_SWIFT_NAME(synthesizeSwipe(x1:y1:x2:y2:durationMs:));
 
+/// 通过 XCPointerEventPath 合成任意多点连续自定义轨迹拖拽（用于过滑块拼图验证码或复杂手势）
++ (NSDictionary<NSString *, id> *)synthesizeSwipePathWithPoints:(NSArray<NSArray<NSNumber *> *> *)points
+                                                     durationMs:(NSInteger)durationMs
+    NS_SWIFT_NAME(synthesizeSwipePath(points:durationMs:));
+
 /// 通过 XCPointerEventPath(initForTextInput) 在进程内向当前焦点输入框合成键盘文本输入（支持中英文与 Emoji）
 + (NSDictionary<NSString *, id> *)synthesizeInputText:(NSString *)text
     NS_SWIFT_NAME(synthesizeInputText(_:));
@@ -106,6 +117,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 快速获取当前前台应用标识或摘要名
 + (NSString *)foregroundApplicationSummary;
+
+/// 获取当前前台应用的精确结构化信息（包含标准 bundleId、名称与 PID）
++ (NSDictionary<NSString *, id> *)foregroundApplicationInfo;
 
 /// 按下物理按键 ("home" | "volumeUp" | "volumeDown" | "lock")
 + (NSDictionary<NSString *, id> *)pressHardwareButtonNamed:(NSString *)buttonName

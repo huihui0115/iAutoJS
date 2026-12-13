@@ -5,6 +5,7 @@
 
 #import "SelfRunnerBridge.h"
 
+#import <CFNetwork/CFNetwork.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <UIKit/UIKit.h>
 #import <arpa/inet.h>
@@ -154,6 +155,76 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         freeifaddrs(interfaces);
     }
     return address;
+}
+
++ (NSDictionary<NSString *, id> *)detectVPNStatus {
+    NSMutableArray<NSString *> *ipv4TunnelIfaces = [NSMutableArray array];
+    struct ifaddrs *interfaces = NULL;
+    if (getifaddrs(&interfaces) == 0) {
+        struct ifaddrs *cursor = interfaces;
+        while (cursor != NULL) {
+            if (cursor->ifa_addr != NULL && cursor->ifa_name != NULL) {
+                unsigned int flags = cursor->ifa_flags;
+                BOOL isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0;
+                if (isUp && cursor->ifa_addr->sa_family == AF_INET) {
+                    NSString *ifName = [NSString stringWithUTF8String:cursor->ifa_name];
+                    if ([ifName hasPrefix:@"utun"] ||
+                        [ifName hasPrefix:@"ppp"] ||
+                        [ifName hasPrefix:@"ipsec"] ||
+                        [ifName hasPrefix:@"tun"] ||
+                        [ifName hasPrefix:@"tap"]) {
+                        if (![ipv4TunnelIfaces containsObject:ifName]) {
+                            [ipv4TunnelIfaces addObject:ifName];
+                        }
+                    }
+                }
+            }
+            cursor = cursor->ifa_next;
+        }
+        freeifaddrs(interfaces);
+    }
+
+    NSMutableArray<NSString *> *scopedTunnelIfaces = [NSMutableArray array];
+    CFDictionaryRef cfProxy = CFNetworkCopySystemProxySettings();
+    if (cfProxy != NULL) {
+        NSDictionary *proxyDict = CFBridgingRelease(cfProxy);
+        NSDictionary *scoped = [proxyDict[@"__SCOPED__"] isKindOfClass:[NSDictionary class]] ? proxyDict[@"__SCOPED__"] : nil;
+        for (NSString *key in scoped.allKeys) {
+            if ([key hasPrefix:@"utun"] ||
+                [key hasPrefix:@"ppp"] ||
+                [key hasPrefix:@"ipsec"] ||
+                [key hasPrefix:@"tun"] ||
+                [key hasPrefix:@"tap"]) {
+                [scopedTunnelIfaces addObject:key];
+            }
+        }
+    }
+
+    // 真实代理 VPN (如 Shadowrocket / Stash / Quantumult X / 系统 VPN) 激活时必定分配 AF_INET 隧道地址或同时处于 __SCOPED__ 路由表
+    BOOL isActive = (ipv4TunnelIfaces.count > 0) || (scopedTunnelIfaces.count > 0 && ipv4TunnelIfaces.count > 0);
+    if (!isActive && scopedTunnelIfaces.count > 0) {
+        // 兼容纯 IPv6 隧道 VPN：检查 __SCOPED__ 中排除系统固定空网卡后的隧道
+        for (NSString *k in scopedTunnelIfaces) {
+            if ([k hasPrefix:@"ppp"] || [k hasPrefix:@"ipsec"] || [k hasPrefix:@"tun"] || [k hasPrefix:@"tap"]) {
+                isActive = YES;
+                break;
+            }
+        }
+    }
+
+    return @{
+        @"active": @(isActive),
+        @"ipv4Tunnels": ipv4TunnelIfaces,
+        @"scopedTunnels": scopedTunnelIfaces
+    };
+}
+
++ (double)freeDiskSpaceMB {
+    NSDictionary<NSFileAttributeKey, id> *attrs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:NSHomeDirectory() error:nil];
+    NSNumber *freeBytes = attrs[NSFileSystemFreeSize];
+    if (freeBytes == nil) { return 0.0; }
+    double mb = [freeBytes doubleValue] / (1024.0 * 1024.0);
+    return round(mb * 10.0) / 10.0;
 }
 
 + (NSDictionary<NSString *, id> *)inspectEmbeddedProvisioning {
@@ -1302,6 +1373,89 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     }
 }
 
++ (NSDictionary<NSString *, id> *)synthesizeSwipePathWithPoints:(NSArray<NSArray<NSNumber *> *> *)points
+                                                     durationMs:(NSInteger)durationMs {
+    if (points.count < 2) {
+        return @{ @"ok": @NO, @"message": @"轨迹点数量至少需要 2 个" };
+    }
+    @try {
+        Class pathCls = NSClassFromString(@"XCPointerEventPath");
+        Class recCls = NSClassFromString(@"XCSynthesizedEventRecord");
+        if (pathCls == Nil || recCls == Nil) {
+            return @{ @"ok": @NO, @"message": @"XCPointerEventPath 或 XCSynthesizedEventRecord 未加载" };
+        }
+
+        SEL initTouchSel = NSSelectorFromString(@"initForTouchAtPoint:offset:");
+        SEL moveSel = NSSelectorFromString(@"moveToPoint:atOffset:");
+        SEL liftSel = NSSelectorFromString(@"liftUpAtOffset:");
+        SEL addPathSel = NSSelectorFromString(@"addPointerEventPath:");
+
+        if (![pathCls instancesRespondToSelector:initTouchSel] ||
+            ![pathCls instancesRespondToSelector:moveSel] ||
+            ![pathCls instancesRespondToSelector:liftSel] ||
+            ![recCls instancesRespondToSelector:addPathSel]) {
+            return @{ @"ok": @NO, @"message": @"轨迹合成缺少预期 selector" };
+        }
+
+        NSMutableArray<NSValue *> *cgPoints = [NSMutableArray arrayWithCapacity:points.count];
+        for (NSArray<NSNumber *> *pair in points) {
+            if ([pair isKindOfClass:[NSArray class]] && pair.count >= 2) {
+                CGPoint p = CGPointMake((CGFloat)[pair[0] doubleValue], (CGFloat)[pair[1] doubleValue]);
+                [cgPoints addObject:[NSValue valueWithCGPoint:p]];
+            }
+        }
+        if (cgPoints.count < 2) {
+            return @{ @"ok": @NO, @"message": @"有效坐标点不足 2 个" };
+        }
+
+        double totalDist = 0.0;
+        for (NSUInteger i = 1; i < cgPoints.count; i++) {
+            CGPoint a = [cgPoints[i - 1] CGPointValue];
+            CGPoint b = [cgPoints[i] CGPointValue];
+            totalDist += hypot(b.x - a.x, b.y - a.y);
+        }
+        if (totalDist < 1.0) { totalDist = 1.0; }
+
+        NSTimeInterval totalSec = MAX(0.10, (double)durationMs / 1000.0);
+        CGPoint p0 = [cgPoints[0] CGPointValue];
+        id path = ((id (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)([pathCls alloc], initTouchSel, p0, 0.0);
+
+        double accDist = 0.0;
+        for (NSUInteger i = 1; i < cgPoints.count; i++) {
+            CGPoint a = [cgPoints[i - 1] CGPointValue];
+            CGPoint b = [cgPoints[i] CGPointValue];
+            double segLen = hypot(b.x - a.x, b.y - a.y);
+            NSInteger subSteps = MAX(1, (NSInteger)ceil(segLen / 10.0));
+            for (NSInteger s = 1; s <= subSteps; s++) {
+                double ratio = (double)s / (double)subSteps;
+                CGPoint interp = CGPointMake(a.x + (b.x - a.x) * (CGFloat)ratio, a.y + (b.y - a.y) * (CGFloat)ratio);
+                double curDist = accDist + segLen * ratio;
+                NSTimeInterval t = totalSec * (curDist / totalDist);
+                ((void (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)(path, moveSel, interp, t);
+            }
+            accDist += segLen;
+        }
+        ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(path, liftSel, totalSec + 0.025);
+
+        id record = nil;
+        SEL initNameSel = NSSelectorFromString(@"initWithName:interfaceOrientation:");
+        if ([recCls instancesRespondToSelector:initNameSel]) {
+            record = ((id (*)(id, SEL, NSString *, NSInteger))objc_msgSend)(
+                [recCls alloc], initNameSel, @"iAutoJS-SwipePath", [self currentCachedOrientation]
+            );
+        } else {
+            record = [[recCls alloc] init];
+        }
+        ((void (*)(id, SEL, id))objc_msgSend)(record, addPathSel, path);
+
+        NSString *errMsg = @"";
+        BOOL ok = [self dispatchSynthesizedRecord:record errorOut:&errMsg];
+        return @{ @"ok": @(ok), @"points": @(cgPoints.count), @"error": errMsg };
+    } @catch (NSException *exception) {
+        return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
+    }
+}
+
 + (NSDictionary<NSString *, id> *)performSemanticClickWithNodeUID:(NSString *)nodeUID {
     @try {
         [self ensureAXCacheInitialized];
@@ -1655,29 +1809,133 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     }
 }
 
-+ (NSString *)foregroundApplicationSummary {
++ (NSString *)mapAppLabelToKnownBundleID:(NSString *)label {
+    if (label.length == 0) { return @""; }
+    static NSDictionary<NSString *, NSString *> *sKnownApps = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sKnownApps = @{
+            @"tiktok": @"com.zhiliaoapp.musically",
+            @"shadowrocket": @"com.liguangming.Shadowrocket",
+            @"小火箭": @"com.liguangming.Shadowrocket",
+            @"settings": @"com.apple.Preferences",
+            @"设置": @"com.apple.Preferences",
+            @"safari": @"com.apple.mobilesafari",
+            @"safari浏览器": @"com.apple.mobilesafari",
+            @"photos": @"com.apple.mobileslideshow",
+            @"照片": @"com.apple.mobileslideshow",
+            @"app store": @"com.apple.AppStore",
+            @"camera": @"com.apple.camera",
+            @"相机": @"com.apple.camera",
+            @"files": @"com.apple.DocumentsApp",
+            @"文件": @"com.apple.DocumentsApp",
+            @"instagram": @"com.burbn.instagram",
+            @"youtube": @"com.google.ios.youtube",
+            @"facebook": @"com.facebook.Facebook",
+            @"whatsapp": @"net.whatsapp.WhatsApp",
+            @"telegram": @"ph.telegra.Telegraph",
+            @"x": @"com.atebits.Tweetie2",
+            @"twitter": @"com.atebits.Tweetie2",
+            @"gmail": @"com.google.Gmail",
+            @"capcut": @"com.lemon.lvoverseas",
+            @"springboard": @"com.apple.springboard",
+            @"主屏幕": @"com.apple.springboard"
+        };
+    });
+    if ([label containsString:@"."] && ![label containsString:@" "]) {
+        return label;
+    }
+    NSString *hit = sKnownApps[[label lowercaseString]];
+    return hit ?: @"";
+}
+
++ (NSDictionary<NSString *, id> *)foregroundApplicationInfo {
     [self ensureAXCacheInitialized];
+    NSString *selfBid = [[NSBundle mainBundle] bundleIdentifier] ?: @"com.iautojs.runner";
     @try {
         id axClient = [self sharedAXClient];
         SEL activeSel = NSSelectorFromString(@"activeForegroundApplications");
+        if (axClient != nil && ![axClient respondsToSelector:activeSel]) {
+            activeSel = NSSelectorFromString(@"activeApplications");
+        }
         if (axClient != nil && [axClient respondsToSelector:activeSel]) {
             id activeApps = ((id (*)(id, SEL))objc_msgSend)(axClient, activeSel);
-            if ([activeApps isKindOfClass:[NSArray class]] && [(NSArray *)activeApps count] > 0) {
-                id firstElem = [(NSArray *)activeApps firstObject];
+            if ([activeApps isKindOfClass:[NSArray class]]) {
+                NSArray *arr = (NSArray *)activeApps;
+                if (arr.count == 0) {
+                    return @{ @"bundleId": @"com.apple.springboard", @"name": @"SpringBoard", @"pid": @0 };
+                }
+                id firstElem = arr.firstObject;
+                int pid = 0;
                 SEL pidSel = NSSelectorFromString(@"processIdentifier");
                 if ([firstElem respondsToSelector:pidSel]) {
-                    int pid = ((int (*)(id, SEL))objc_msgSend)(firstElem, pidSel);
-                    if (pid == [self currentProcessID]) {
-                        return [[NSBundle mainBundle] bundleIdentifier] ?: @"com.iautojs.runner";
-                    }
-                    [sAXElementCacheLock lock];
-                    NSString *cached = sLastForegroundSummary;
-                    [sAXElementCacheLock unlock];
-                    if (cached.length > 0 && ![cached hasPrefix:@"ActiveApp_"]) {
-                        return [NSString stringWithFormat:@"%@ (PID:%d)", cached, pid];
-                    }
-                    return [NSString stringWithFormat:@"PID:%d", pid];
+                    pid = ((int (*)(id, SEL))objc_msgSend)(firstElem, pidSel);
                 }
+                if (pid == [self currentProcessID]) {
+                    return @{ @"bundleId": selfBid, @"name": @"iAutoJS", @"pid": @(pid) };
+                }
+
+                // 1. 尝试直接从 XCAccessibilityElement 或极浅 1 层快照读取 identifier / label
+                NSString *foundBid = @"";
+                NSString *foundLabel = @"";
+                SEL bidSel = NSSelectorFromString(@"bundleIdentifier");
+                if ([firstElem respondsToSelector:bidSel]) {
+                    id v = ((id (*)(id, SEL))objc_msgSend)(firstElem, bidSel);
+                    if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+                        foundBid = (NSString *)v;
+                    }
+                }
+
+                if (foundBid.length == 0) {
+                    SEL snapSel = NSSelectorFromString(@"requestSnapshotForElement:attributes:parameters:error:");
+                    if (![axClient respondsToSelector:snapSel]) {
+                        snapSel = NSSelectorFromString(@"snapshotForElement:attributes:parameters:error:");
+                    }
+                    if ([axClient respondsToSelector:snapSel]) {
+                        NSArray *attrs = [self cachedSnapshotAttributesForClient:axClient];
+                        NSDictionary *params = @{ @"maxDepth": @1, @"maxChildren": @1 };
+                        NSError *err = nil;
+                        id rootSnap = ((id (*)(id, SEL, id, id, id, NSError * __autoreleasing *))objc_msgSend)(
+                            axClient, snapSel, firstElem, attrs, params, &err
+                        );
+                        if (rootSnap != nil) {
+                            SEL idSel = NSSelectorFromString(@"identifier");
+                            SEL lblSel = NSSelectorFromString(@"label");
+                            if ([rootSnap respondsToSelector:idSel]) {
+                                id iv = ((id (*)(id, SEL))objc_msgSend)(rootSnap, idSel);
+                                if ([iv isKindOfClass:[NSString class]]) { foundBid = iv; }
+                            }
+                            if ([rootSnap respondsToSelector:lblSel]) {
+                                id lv = ((id (*)(id, SEL))objc_msgSend)(rootSnap, lblSel);
+                                if ([lv isKindOfClass:[NSString class]]) { foundLabel = lv; }
+                            }
+                        }
+                    }
+                }
+
+                if (foundBid.length == 0 || ![foundBid containsString:@"."]) {
+                    NSString *mapped = [self mapAppLabelToKnownBundleID:(foundBid.length > 0 ? foundBid : foundLabel)];
+                    if (mapped.length > 0) { foundBid = mapped; }
+                }
+
+                [sAXElementCacheLock lock];
+                NSString *cached = sLastForegroundSummary;
+                if (foundBid.length > 0) {
+                    sLastForegroundSummary = foundBid;
+                }
+                [sAXElementCacheLock unlock];
+
+                if (foundBid.length == 0 && [cached containsString:@"."]) {
+                    foundBid = cached;
+                }
+                if (foundBid.length == 0) {
+                    foundBid = foundLabel.length > 0 ? foundLabel : [NSString stringWithFormat:@"pid.%d", pid];
+                }
+                return @{
+                    @"bundleId": foundBid,
+                    @"name": foundLabel.length > 0 ? foundLabel : foundBid,
+                    @"pid": @(pid)
+                };
             }
         }
     } @catch (NSException *ignored) {}
@@ -1685,10 +1943,13 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     [sAXElementCacheLock lock];
     NSString *fallback = sLastForegroundSummary;
     [sAXElementCacheLock unlock];
-    if (fallback.length > 0) {
-        return fallback;
-    }
-    return [[NSBundle mainBundle] bundleIdentifier] ?: @"com.iautojs.runner";
+    NSString *resolved = fallback.length > 0 ? fallback : selfBid;
+    return @{ @"bundleId": resolved, @"name": resolved, @"pid": @([self currentProcessID]) };
+}
+
++ (NSString *)foregroundApplicationSummary {
+    NSDictionary *info = [self foregroundApplicationInfo];
+    return info[@"bundleId"] ?: @"com.iautojs.runner";
 }
 
 + (NSDictionary<NSString *, id> *)pressHardwareButtonNamed:(NSString *)buttonName {

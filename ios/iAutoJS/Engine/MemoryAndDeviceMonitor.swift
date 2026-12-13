@@ -19,6 +19,7 @@ struct DeviceMetricsSnapshot {
     let model: String
     let deviceName: String
     let hardwareMachine: String
+    let humanModelName: String
     let systemVersion: String
     let iosMajorVersion: Int
     let totalRAMMB: Double
@@ -26,6 +27,18 @@ struct DeviceMetricsSnapshot {
     /// 是否为 2GB 及以下物理内存的老机型（如 iPhone 6s / 6s Plus / iPhone 7 / iPhone 8）
     var isLowMemoryDevice: Bool {
         totalRAMMB <= 2400.0
+    }
+
+    /// 是否为带实体 Home 键的经典机型（用于多任务后台切换与控制中心手势自动适配）
+    var hasPhysicalHomeButton: Bool {
+        if widthPt > 0 && (heightPt / widthPt) < 1.90 {
+            return true
+        }
+        return hardwareMachine.hasPrefix("iPhone8,") ||
+               hardwareMachine.hasPrefix("iPhone9,") ||
+               hardwareMachine == "iPhone10,1" || hardwareMachine == "iPhone10,4" ||
+               hardwareMachine == "iPhone10,2" || hardwareMachine == "iPhone10,5" ||
+               hardwareMachine == "iPhone12,8" || hardwareMachine == "iPhone14,6"
     }
 }
 
@@ -43,6 +56,7 @@ final class DeviceMetricsCache {
 
     private init() {
         let machine = Self.readHardwareMachine()
+        let humanModel = Self.mapMachineToHumanName(machine)
         let totalMB = Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0)
         let osVer = ProcessInfo.processInfo.operatingSystemVersion
         let sysVerStr = "\(osVer.majorVersion).\(osVer.minorVersion)" + (osVer.patchVersion > 0 ? ".\(osVer.patchVersion)" : "")
@@ -56,6 +70,7 @@ final class DeviceMetricsCache {
             model: "iPhone",
             deviceName: "iPhone",
             hardwareMachine: machine,
+            humanModelName: humanModel,
             systemVersion: sysVerStr,
             iosMajorVersion: max(15, osVer.majorVersion),
             totalRAMMB: (totalMB * 10.0).rounded() / 10.0
@@ -124,6 +139,7 @@ final class DeviceMetricsCache {
             model: dev.model,
             deviceName: dev.name,
             hardwareMachine: prev.hardwareMachine,
+            humanModelName: prev.humanModelName,
             systemVersion: verStr.isEmpty ? prev.systemVersion : verStr,
             iosMajorVersion: max(15, major),
             totalRAMMB: prev.totalRAMMB
@@ -147,6 +163,58 @@ final class DeviceMetricsCache {
                 String(cString: $0)
             }
         }
+    }
+
+    static func mapMachineToHumanName(_ machine: String) -> String {
+        let table: [String: String] = [
+            "iPhone8,1": "iPhone 6s",
+            "iPhone8,2": "iPhone 6s Plus",
+            "iPhone8,4": "iPhone SE (1st)",
+            "iPhone9,1": "iPhone 7",
+            "iPhone9,3": "iPhone 7",
+            "iPhone9,2": "iPhone 7 Plus",
+            "iPhone9,4": "iPhone 7 Plus",
+            "iPhone10,1": "iPhone 8",
+            "iPhone10,4": "iPhone 8",
+            "iPhone10,2": "iPhone 8 Plus",
+            "iPhone10,5": "iPhone 8 Plus",
+            "iPhone10,3": "iPhone X",
+            "iPhone10,6": "iPhone X",
+            "iPhone11,2": "iPhone XS",
+            "iPhone11,4": "iPhone XS Max",
+            "iPhone11,6": "iPhone XS Max",
+            "iPhone11,8": "iPhone XR",
+            "iPhone12,1": "iPhone 11",
+            "iPhone12,3": "iPhone 11 Pro",
+            "iPhone12,5": "iPhone 11 Pro Max",
+            "iPhone12,8": "iPhone SE (2nd)",
+            "iPhone13,1": "iPhone 12 mini",
+            "iPhone13,2": "iPhone 12",
+            "iPhone13,3": "iPhone 12 Pro",
+            "iPhone13,4": "iPhone 12 Pro Max",
+            "iPhone14,4": "iPhone 13 mini",
+            "iPhone14,5": "iPhone 13",
+            "iPhone14,2": "iPhone 13 Pro",
+            "iPhone14,3": "iPhone 13 Pro Max",
+            "iPhone14,6": "iPhone SE (3rd)",
+            "iPhone14,7": "iPhone 14",
+            "iPhone14,8": "iPhone 14 Plus",
+            "iPhone15,2": "iPhone 14 Pro",
+            "iPhone15,3": "iPhone 14 Pro Max",
+            "iPhone15,4": "iPhone 15",
+            "iPhone15,5": "iPhone 15 Plus",
+            "iPhone16,1": "iPhone 15 Pro",
+            "iPhone16,2": "iPhone 15 Pro Max",
+            "iPhone17,1": "iPhone 16 Pro",
+            "iPhone17,2": "iPhone 16 Pro Max",
+            "iPhone17,3": "iPhone 16",
+            "iPhone17,4": "iPhone 16 Plus",
+            "iPhone17,5": "iPhone 16e",
+            "iPhone18,1": "iPhone 17 Pro",
+            "iPhone18,2": "iPhone 17 Pro Max",
+            "iPhone18,3": "iPhone 17"
+        ]
+        return table[machine] ?? machine
     }
 }
 
@@ -230,8 +298,10 @@ final class MemoryAndDeviceMonitor: ObservableObject {
             "footprintMB": fp,
             "availableMB": avail,
             "totalRAMMB": metrics.totalRAMMB,
+            "freeDiskMB": SelfRunnerBridge.freeDiskSpaceMB(),
             "isLowMemoryDevice": metrics.isLowMemoryDevice,
             "machine": metrics.hardwareMachine,
+            "modelName": metrics.humanModelName,
             "battery": bat,
             "charging": chg,
             "thermalState": therm,
@@ -294,6 +364,33 @@ final class MemoryAndDeviceMonitor: ObservableObject {
                 }
                 LogStore.shared.info("已恢复正常屏幕亮度")
             }
+        }
+    }
+
+    func setScreenBrightness(_ value: Double) {
+        let clamped = CGFloat(min(max(value, 0.0), 1.0))
+        DispatchQueue.main.async {
+            UIScreen.main.brightness = clamped
+        }
+    }
+
+    func getScreenBrightness() -> Double {
+        if Thread.isMainThread {
+            return Double(UIScreen.main.brightness)
+        }
+        var val = 0.5
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            val = Double(UIScreen.main.brightness)
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 1.0)
+        return val
+    }
+
+    func setKeepScreenOn(_ enabled: Bool) {
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = enabled
         }
     }
 

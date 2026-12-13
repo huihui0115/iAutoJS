@@ -241,6 +241,11 @@ final class SelfPairingController: ObservableObject {
         pairingDirectoryURL.appendingPathComponent("lockdown_pairing.plist").path
     }
 
+    var hasAnyPairingCredential: Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: Self.rpPairingFilePath) || fm.fileExists(atPath: Self.lockdownPairingFilePath)
+    }
+
     func refreshPairingFileStatus() {
         let fm = FileManager.default
         let rpExists = fm.fileExists(atPath: Self.rpPairingFilePath)
@@ -348,17 +353,17 @@ final class SelfPairingController: ObservableObject {
         }
     }
 
-    /// 执行免电脑、免 VPN 本机自激活（优先走 RemotePairing 纯软件 CDTunnel，其次走传统 Lockdown）
-    func startOnDeviceSelfActivation() {
+    /// 执行免电脑、免 VPN 本机自激活（支持 App 冷启动自动静默调用；优先走 RemotePairing 纯软件 CDTunnel，其次走传统 Lockdown 127.0.0.1 / Wi-Fi IP 双回退）
+    func startOnDeviceSelfActivation(silentAuto: Bool = false) {
         guard !isBusy else { return }
+        if appController?.jsRuntime.driver.isActive == true { return }
         refreshPairingFileStatus()
 
         if FileManager.default.fileExists(atPath: Self.rpPairingFilePath) {
             guard tryAcquireBusy() else { return }
-            DispatchQueue.main.async { self.phase = .activating("正在扫描本机 RemotePairing 服务...") }
-            LogStore.shared.info("开始免电脑本机自激活 (纯软件 CDTunnel，无需 VPN 扩展权限)...")
+            DispatchQueue.main.async { self.phase = .activating("正在自动连接本机驱动服务...") }
+            LogStore.shared.info(silentAuto ? "检测到本地配对凭证，正在后台全自动自激活驱动..." : "开始免电脑本机自激活 (纯软件 CDTunnel)...")
 
-            // 若用户手动填了 host:port，则直接使用
             if let manual = parseManualEndpoint(manualEndpoint) {
                 runRpSelfActivation(host: manual.0, port: manual.1, scopeId: if_nametoindex("en0"))
                 return
@@ -371,14 +376,21 @@ final class SelfPairingController: ObservableObject {
                 self.bonjourResolver = nil
                 guard let ep = ep else {
                     self.releaseBusy()
-                    let msg = "未在局域网发现本机 _remoted._tcp 服务（请确认已连接 Wi-Fi 且开发者模式已开启）"
-                    LogStore.shared.warn(msg)
-                    DispatchQueue.main.async { self.phase = .failed(msg) }
+                    // 若存在 Lockdown 凭证则自动降级尝试 Lockdown 自激活
+                    if FileManager.default.fileExists(atPath: Self.lockdownPairingFilePath) {
+                        if self.tryAcquireBusy() {
+                            self.runLockdownSelfActivation()
+                        }
+                        return
+                    }
+                    let msg = "未发现本机 _remoted._tcp 服务（请确认手机已连接 Wi-Fi 且开发者模式已开启）"
+                    if !silentAuto { LogStore.shared.warn(msg) }
+                    DispatchQueue.main.async { self.phase = silentAuto ? .idle : .failed(msg) }
                     return
                 }
-                LogStore.shared.info("已发现本机服务 \(ep.serviceType) -> [\(ep.host)]:\(ep.port) (scope=\(ep.scopeId))")
+                LogStore.shared.info("已发现本机服务 \(ep.serviceType) -> [\(ep.host)]:\(ep.port)")
                 DispatchQueue.main.async {
-                    self.phase = .activating("正在建立纯软件隧道并授权 PID...")
+                    self.phase = .activating("正在建立纯软件隧道并自授权...")
                 }
                 self.runRpSelfActivation(host: ep.host, port: ep.port, scopeId: ep.scopeId)
             }
@@ -387,14 +399,16 @@ final class SelfPairingController: ObservableObject {
 
         if FileManager.default.fileExists(atPath: Self.lockdownPairingFilePath) {
             guard tryAcquireBusy() else { return }
-            DispatchQueue.main.async { self.phase = .activating("正在通过 Lockdown 授权本机 PID...") }
+            DispatchQueue.main.async { self.phase = .activating("正在通过本机 Lockdown 自动激活驱动...") }
             runLockdownSelfActivation()
             return
         }
 
-        let msg = "尚未生成本机配对文件，请先点击『iOS 27 免电脑 6 位码配对』（或用电脑一键激活器激活）"
-        LogStore.shared.warn(msg)
-        DispatchQueue.main.async { self.phase = .failed(msg) }
+        if !silentAuto {
+            let msg = "尚未保存本机配对凭证，请先执行一次 6 位码配对或插电脑运行一次激活器"
+            LogStore.shared.warn(msg)
+            DispatchQueue.main.async { self.phase = .failed(msg) }
+        }
     }
 
     private func runRpSelfActivation(host: String, port: UInt16, scopeId: UInt32) {
@@ -446,39 +460,50 @@ final class SelfPairingController: ObservableObject {
         let pairPath = Self.lockdownPairingFilePath
         let pid = UInt32(SelfRunnerBridge.currentProcessID())
         let major = UInt8(clamping: DeviceMetricsCache.shared.snapshot.iosMajorVersion)
-        let host = parseManualEndpoint(manualEndpoint)?.0 ?? "127.0.0.1"
-        let port = parseManualEndpoint(manualEndpoint)?.1 ?? 62078
+        let manual = parseManualEndpoint(manualEndpoint)
+        let wifiIP = SelfRunnerBridge.localWiFiIPAddress()
+        let candidates: [(String, UInt16)] = manual != nil
+            ? [manual!]
+            : (wifiIP != "127.0.0.1" ? [("127.0.0.1", 62078), (wifiIP, 62078)] : [("127.0.0.1", 62078)])
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
 
         DispatchQueue.global(qos: .userInitiated).async {
-            var res = IAutoFFIResult()
-            let rc = host.withCString { hostC in
-                pairPath.withCString { pathC in
-                    iauto_self_activate_lockdown(
-                        hostC,
-                        port,
-                        pathC,
-                        pid,
-                        major,
-                        authorizedTrampoline,
-                        retainedCtx,
-                        &res
-                    )
+            var finalRc: Int32 = 1
+            var finalUuid = ""
+            var finalErr = ""
+
+            for (host, port) in candidates {
+                var res = IAutoFFIResult()
+                let rc = host.withCString { hostC in
+                    pairPath.withCString { pathC in
+                        iauto_self_activate_lockdown(
+                            hostC,
+                            port,
+                            pathC,
+                            pid,
+                            major,
+                            authorizedTrampoline,
+                            retainedCtx,
+                            &res
+                        )
+                    }
                 }
+                finalRc = rc
+                finalUuid = Self.readCStr(res.session_uuid)
+                finalErr = Self.readCStr(res.error)
+                iauto_result_free(&res)
+                if rc == 0 { break }
             }
-            let uuid = Self.readCStr(res.session_uuid)
-            let errText = Self.readCStr(res.error)
-            iauto_result_free(&res)
             Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
 
             DispatchQueue.main.async {
                 self.releaseBusy()
-                if rc == 0 {
-                    let msg = "Lockdown 自激活成功 (Session:\(uuid.prefix(8)))"
+                if finalRc == 0 {
+                    let msg = "本机自动激活成功 (Session:\(finalUuid.prefix(8)))"
                     LogStore.shared.info(msg)
                     self.phase = .activated(msg)
                 } else {
-                    let msg = errText.isEmpty ? "Lockdown 自激活失败" : errText
+                    let msg = finalErr.isEmpty ? "Lockdown 自激活失败" : finalErr
                     LogStore.shared.error(msg)
                     self.phase = .failed(msg)
                 }

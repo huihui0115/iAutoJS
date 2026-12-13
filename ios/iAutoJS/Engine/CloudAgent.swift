@@ -441,7 +441,62 @@ final class CloudAgent: NSObject, ObservableObject {
         lock.unlock()
         DispatchQueue.main.async { self.activeCloudTaskId = taskId }
 
-        // 3. 解析要执行的脚本源码（支持内联 code 或指定本机已保存的 scriptName）
+        // 3. 若指定了加密脚本包编号 packageCode，直接运行（或自动从服务器拉取后运行）该编号脚本包
+        if let pkgCode = (payload["packageCode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !pkgCode.isEmpty {
+            let forceUpdate = (payload["forceUpdate"] as? Bool) ?? false
+            let hasLocal = ctrl.packageStore.packages.contains { $0.code == pkgCode }
+            let serverOverride = payload["packageServerURL"] as? String
+
+            let launchPkg = { [weak self, weak ctrl] in
+                guard let self = self, let ctrl = ctrl else { return }
+                let startedAt = Date()
+                let (started, errMsg) = ctrl.runInstalledPackage(code: pkgCode, overrideUIConfig: cfgOverride) { [weak self] finishedNormally, errorMessage in
+                    guard let self = self else { return }
+                    let costMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+                    self.lock.lock()
+                    self.currentTaskConfigOverride = [:]
+                    self.lock.unlock()
+                    DispatchQueue.main.async {
+                        if self.activeCloudTaskId == taskId { self.activeCloudTaskId = "" }
+                    }
+                    self.sendEnvelope(type: "task.finished", payload: [
+                        "taskId": taskId,
+                        "packageCode": pkgCode,
+                        "ok": finishedNormally,
+                        "error": errorMessage ?? "",
+                        "durationMs": costMs
+                    ])
+                }
+                self.sendEnvelope(type: "task.ack", id: msgId, payload: [
+                    "ok": started,
+                    "taskId": taskId,
+                    "packageCode": pkgCode,
+                    "error": errMsg ?? ""
+                ])
+            }
+
+            if forceUpdate || !hasLocal {
+                let fallbackServer = serverOverride ?? self.serverURL
+                ctrl.packageStore.downloadAndInstallPackage(byCode: pkgCode, serverBaseOverride: fallbackServer) { ok, dlMsg in
+                    if ok {
+                        launchPkg()
+                    } else {
+                        self.sendEnvelope(type: "task.ack", id: msgId, payload: [
+                            "ok": false,
+                            "taskId": taskId,
+                            "packageCode": pkgCode,
+                            "error": dlMsg
+                        ])
+                    }
+                }
+            } else {
+                launchPkg()
+            }
+            return
+        }
+
+        // 4. 解析要执行的单文件脚本源码（支持内联 code 或指定本机已保存的 scriptName）
         var resolvedCode = (payload["code"] as? String) ?? ""
         if resolvedCode.isEmpty, let scriptName = payload["scriptName"] as? String {
             resolvedCode = ctrl.scriptStore.scripts.first(where: { $0.name == scriptName || $0.id == scriptName })?.code ?? ""

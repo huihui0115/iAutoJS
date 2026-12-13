@@ -269,12 +269,19 @@ private final class AccelerateTemplateMatcher {
         let hasExt = !(URL(fileURLWithPath: clean).pathExtension.isEmpty)
         let names = hasExt ? [clean] : [clean, "\(clean).png", "\(clean)@2x.png", "\(clean)@3x.png"]
 
-        let roots: [URL] = [dataRoot, tplRoot, scriptsRoot, docs]
+        var roots: [URL] = []
+        if let pkgImgDir = VisionEngine.activePackageImagesDirectory {
+            roots.append(pkgImgDir)
+            roots.append(pkgImgDir.deletingLastPathComponent())
+        }
+        roots.append(contentsOf: [dataRoot, tplRoot, scriptsRoot, docs])
+
+        let docsStd = docs.standardizedFileURL.path
         for root in roots {
             let rootStd = root.standardizedFileURL.path
             for candidate in names {
                 let target = root.appendingPathComponent(candidate).standardizedFileURL
-                if target.path.hasPrefix(docs.standardizedFileURL.path) &&
+                if target.path.hasPrefix(docsStd) &&
                    target.path.hasPrefix(rootStd) &&
                    fm.fileExists(atPath: target.path) {
                     return target
@@ -747,6 +754,21 @@ enum VisionEngine {
     private static var _recognitionLanguages: [String] = ["en-US", "zh-Hans", "zh-Hant"]
     /// A9/A10 (2GB RAM) 老机型默认或可手动切为 fast 模式，OCR 提速 3~4 倍
     private static var _fastOCRMode: Bool = DeviceMetricsCache.shared.snapshot.isLowMemoryDevice
+    private static var _activePackageImagesDir: URL?
+
+    static var activePackageImagesDirectory: URL? {
+        get {
+            configLock.lock()
+            defer { configLock.unlock() }
+            return _activePackageImagesDir
+        }
+        set {
+            configLock.lock()
+            _activePackageImagesDir = newValue
+            configLock.unlock()
+            AccelerateTemplateMatcher.shared.clearCache()
+        }
+    }
 
     private static var cachedScreenCG: CGImage?
     private static var cachedMapper: CoordinateMapper?
@@ -1276,5 +1298,99 @@ enum VisionEngine {
         }
         return nil
         } // autoreleasepool
+    }
+
+    // MARK: - 原生二维码识别 (scanQRCode) 与防卡死画面感知指纹 (computeScreenVisualHash)
+
+    static func scanQRCode(regionPt: NodeRect? = nil) -> String? {
+        autoreleasepool {
+        guard let (fullCG, mapper) = captureScreenCGImage() else { return nil }
+        var targetCG = fullCG
+        if let region = regionPt, !region.isEmpty {
+            let fullBoundsPx = CGRect(x: 0, y: 0, width: fullCG.width, height: fullCG.height)
+            let cropPx = CGRect(
+                x: region.x * mapper.scale,
+                y: region.y * mapper.scale,
+                width: region.width * mapper.scale,
+                height: region.height * mapper.scale
+            ).intersection(fullBoundsPx).integral
+            if cropPx.width >= 8, cropPx.height >= 8, let cropped = fullCG.cropping(to: cropPx) {
+                targetCG = cropped
+            }
+        }
+
+        var payloadOut: String?
+        let req = VNDetectBarcodesRequest { request, _ in
+            guard let results = request.results as? [VNBarcodeObservation] else { return }
+            for obs in results {
+                if let str = obs.payloadStringValue, !str.isEmpty {
+                    payloadOut = str
+                    break
+                }
+            }
+        }
+        let handler = VNImageRequestHandler(cgImage: targetCG, options: [:])
+        try? handler.perform([req])
+        return payloadOut
+        }
+    }
+
+    /// 排除顶部 48pt 系统状态栏时钟与底部导航条后，提取 16x16=256bit 画面中心感知均值哈希（耗时 <1.5ms，用于检测 30 秒内画面是否变化/黑屏冻死）
+    static func computeScreenVisualHash() -> String {
+        autoreleasepool {
+        guard let (fullCG, mapper) = captureScreenCGImage(bypassCache: true) else { return "" }
+        let topCutPx = min(Double(fullCG.height) * 0.12, 48.0 * mapper.scale)
+        let bottomCutPx = min(Double(fullCG.height) * 0.06, 24.0 * mapper.scale)
+        let cropH = max(8.0, Double(fullCG.height) - topCutPx - bottomCutPx)
+        let cropRect = CGRect(x: 0, y: topCutPx, width: Double(fullCG.width), height: cropH).integral
+        let targetCG = fullCG.cropping(to: cropRect) ?? fullCG
+
+        let gw = 16
+        let gh = 16
+        let count = gw * gh
+        var rgba = [UInt8](repeating: 0, count: count * 4)
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return "" }
+        let bmpInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        let ok = rgba.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: gw,
+                      height: gh,
+                      bitsPerComponent: 8,
+                      bytesPerRow: gw * 4,
+                      space: cs,
+                      bitmapInfo: bmpInfo
+                  ) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(targetCG, in: CGRect(x: 0, y: 0, width: gw, height: gh))
+            return true
+        }
+        guard ok else { return "" }
+
+        var luma = [Int](repeating: 0, count: count)
+        var sum = 0
+        for i in 0..<count {
+            let off = i * 4
+            let y = (Int(rgba[off]) * 30 + Int(rgba[off + 1]) * 59 + Int(rgba[off + 2]) * 11) / 100
+            luma[i] = y
+            sum += y
+        }
+        let mean = sum / count
+        var hexOut = ""
+        hexOut.reserveCapacity(64)
+        for nibIdx in 0..<64 {
+            var nibble = 0
+            let base = nibIdx * 4
+            for b in 0..<4 {
+                if luma[base + b] >= mean {
+                    nibble |= (1 << (3 - b))
+                }
+            }
+            hexOut.append(String(format: "%x", nibble))
+        }
+        return hexOut
+        }
     }
 }

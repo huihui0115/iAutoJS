@@ -1,7 +1,7 @@
 //
 //  JSRuntime.swift
-//  iAutoJS v0.4.0 基于系统 JavaScriptCore 的高性能隔离式脚本运行时
-//  （修复 P0-1 会话隔离与并发安全、零 main.sync 死锁、集成 Accelerate 找图、withSnapshot 锁帧、内存自愈与云控协同）
+//  iAutoJS v0.5.0 基于系统 JavaScriptCore 的高性能隔离式脚本运行时
+//  （会话隔离、真·原生独立 VM 多线程 threads.*、加密脚本包内存模块加载、跨 App 手机弹窗 Toast、VPN/二维码/画面防卡死指纹与内存自愈）
 //
 
 import Combine
@@ -67,6 +67,70 @@ private enum JSArgs {
     }
 }
 
+/// 打包工程运行时上下文（承载加密 bundle.iaenc 内存解码后的多文件模块字典、包专属 images 目录与 UI 表单配置参数）
+struct JSExecutionPackageContext {
+    let packageCode: String
+    let packageDirURL: URL?
+    let entryModule: String
+    let inMemoryModules: [String: String]
+    let uiConfig: [String: Any]
+
+    /// 入口模块所在的相对子目录（例如 "src/main.js" -> "src"，"main.js" -> ""）
+    var entryDirectory: String {
+        let clean = entryModule.replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let idx = clean.lastIndex(of: "/") else { return "" }
+        return String(clean[..<idx])
+    }
+
+    /// 兼容带/不带 .js 后缀、带/不带 src/ 前缀及目录 index.js 的内存模块查找
+    func resolveModuleCode(_ requestedPath: String) -> String? {
+        guard !inMemoryModules.isEmpty else { return nil }
+        var clean = requestedPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        while clean.hasPrefix("./") {
+            clean.removeFirst(2)
+        }
+        clean = clean.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !clean.isEmpty else { return nil }
+
+        var bases: [String] = [clean]
+        if !clean.hasPrefix("src/") {
+            bases.append("src/" + clean)
+        } else {
+            let stripped = String(clean.dropFirst(4))
+            if !stripped.isEmpty {
+                bases.append(stripped)
+            }
+        }
+
+        var candidates: [String] = []
+        for b in bases {
+            if b.hasSuffix(".js") {
+                candidates.append(b)
+            } else {
+                candidates.append(b + ".js")
+                candidates.append(b)
+                candidates.append(b + "/index.js")
+            }
+        }
+
+        for cand in candidates {
+            if let hit = inMemoryModules[cand] {
+                return hit
+            }
+        }
+        // 大小写不敏感兜底
+        let lowerMap = Dictionary(uniqueKeysWithValues: inMemoryModules.map { ($0.key.lowercased(), $0.value) })
+        for cand in candidates {
+            if let hit = lowerMap[cand.lowercased()] {
+                return hit
+            }
+        }
+        return nil
+    }
+}
+
 /// 同一次节点树快照上下文，供 parent() / children() 零耗时树导航使用
 final class NodeTreeSnapshotContext {
     let nodesByUid: [String: UINode]
@@ -81,19 +145,25 @@ final class NodeTreeSnapshotContext {
     }
 }
 
-/// 隔离式单次 JS 执行会话（彻底隔离长任务 run() 与并发单步 evaluateQuickExpression() 的取消标志与 Watcher 状态）
+/// 隔离式单次 JS 执行会话（彻底隔离长任务 run()、子线程 threads.start() 与并发单步 evaluateQuickExpression()）
 final class JSExecutionSession {
     weak var runtime: JSRuntime?
+    let packageContext: JSExecutionPackageContext?
+    let isChildThread: Bool
+
     private let lock = NSLock()
     private var _cancelled: Bool = false
+    private var childSessions: [JSExecutionSession] = []
 
     // 仅在所属 JSContext 执行线程内访问的弹窗守护规则
     private var watcherRules: [WatcherRule] = []
     private var isEvaluatingWatcher: Bool = false
     private var lastWatcherCheckTime = Date.distantPast
 
-    init(runtime: JSRuntime) {
+    init(runtime: JSRuntime, packageContext: JSExecutionPackageContext? = nil, isChildThread: Bool = false) {
         self.runtime = runtime
+        self.packageContext = packageContext
+        self.isChildThread = isChildThread
     }
 
     var driver: AutomationDriver {
@@ -106,10 +176,42 @@ final class JSExecutionSession {
         return _cancelled
     }
 
+    func registerChildSession(_ child: JSExecutionSession) {
+        var shouldCancelImmediately = false
+        lock.lock()
+        if _cancelled {
+            shouldCancelImmediately = true
+        } else {
+            childSessions.append(child)
+        }
+        lock.unlock()
+
+        if shouldCancelImmediately {
+            child.cancel()
+        }
+    }
+
+    func cancelAllChildren() {
+        lock.lock()
+        let children = childSessions
+        childSessions.removeAll()
+        lock.unlock()
+
+        for c in children {
+            c.cancel()
+        }
+    }
+
     func cancel() {
         lock.lock()
         _cancelled = true
+        let children = childSessions
+        childSessions.removeAll()
         lock.unlock()
+
+        for c in children {
+            c.cancel()
+        }
     }
 
     func registerWatcherRule(_ rule: WatcherRule) {
@@ -162,7 +264,7 @@ final class JSExecutionSession {
         let clamped = max(0, ms)
         var elapsed = 0
         while elapsed < clamped && !isCancelled {
-            if allowWatchers && elapsed > 0 && elapsed % 600 == 0 {
+            if allowWatchers && !isChildThread && elapsed > 0 && elapsed % 600 == 0 {
                 _ = evaluateWatchersIfNeeded(force: false)
             }
             let chunk = min(50, clamped - elapsed)
@@ -439,6 +541,7 @@ final class JSExecutionSession {
     func longPress() -> Bool
     func swipe() -> Bool
     func swipeNorm() -> Bool
+    func swipePath() -> Bool
     func pressKey(_ key: String) -> Bool
     func inputText(_ text: String) -> Bool
 }
@@ -486,6 +589,29 @@ final class JSExecutionSession {
         return session?.driver.swipe(x1: Double(p1.x), y1: Double(p1.y), x2: Double(p2.x), y2: Double(p2.y), durationMs: ms) ?? false
     }
 
+    /// JS 调用: gesture.swipePath([[x1, y1], [x2, y2], ...], durationMs?)
+    func swipePath() -> Bool {
+        guard let arrVal = JSArgs.value(at: 0), arrVal.isArray, let rawList = arrVal.toArray() else {
+            return false
+        }
+        var points: [[Double]] = []
+        points.reserveCapacity(rawList.count)
+        for elem in rawList {
+            if let pair = elem as? [Any], pair.count >= 2,
+               let x = (pair[0] as? NSNumber)?.doubleValue,
+               let y = (pair[1] as? NSNumber)?.doubleValue {
+                points.append([x, y])
+            } else if let dict = elem as? [String: Any],
+                      let x = (dict["x"] as? NSNumber)?.doubleValue,
+                      let y = (dict["y"] as? NSNumber)?.doubleValue {
+                points.append([x, y])
+            }
+        }
+        guard points.count >= 2 else { return false }
+        let ms = max(60, JSArgs.int(at: 1, default: 550))
+        return session?.driver.swipePath(points: points, durationMs: ms) ?? false
+    }
+
     func pressKey(_ key: String) -> Bool {
         session?.driver.pressKey(key) ?? false
     }
@@ -501,6 +627,7 @@ final class JSExecutionSession {
     func launch(_ bundleId: String) -> Bool
     func terminate(_ bundleId: String) -> Bool
     func currentBundleId() -> String
+    func currentInfo() -> [String: Any]
     func openURL(_ url: String) -> Bool
 }
 
@@ -511,6 +638,7 @@ final class JSExecutionSession {
     func launch(_ bundleId: String) -> Bool { session?.driver.launchApp(bundleId: bundleId) ?? false }
     func terminate(_ bundleId: String) -> Bool { session?.driver.terminateApp(bundleId: bundleId) ?? false }
     func currentBundleId() -> String { session?.driver.currentBundleId() ?? "" }
+    func currentInfo() -> [String: Any] { session?.driver.currentAppInfo() ?? [:] }
     func openURL(_ url: String) -> Bool { session?.driver.openURL(url) ?? false }
 }
 
@@ -890,11 +1018,12 @@ struct WatcherRule {
     }
 }
 
-// MARK: - 9. 同步 HTTP 客户端 (http，修复超时未 cancel 导致的连接泄漏)
+// MARK: - 9. 同步 HTTP 客户端与大文件流式下载 (http)
 
 @objc protocol JSHttpExport: JSExport {
     func get() -> [String: Any]
     func postJSON() -> [String: Any]
+    func download() -> [String: Any]
 }
 
 @objc final class JSHttpBridge: NSObject, JSHttpExport {
@@ -921,6 +1050,87 @@ struct WatcherRule {
         }
         let timeoutMs = max(500, JSArgs.int(at: 3, default: 10000))
         return performRequest(urlStr: urlStr, method: "POST", body: jsonData, headers: headers, timeoutMs: timeoutMs)
+    }
+
+    /// 流式下载远程文件到沙盒 Documents/data/<saveRelPath>（零内存膨胀，保护苹果 7 2GB RAM）
+    /// JS 调用: http.download(url, saveRelPath, timeoutMs?)
+    func download() -> [String: Any] {
+        let urlStr = JSArgs.string(at: 0)
+        let saveRelPath = JSArgs.string(at: 1)
+        let timeoutMs = max(1000, JSArgs.int(at: 2, default: 60_000))
+
+        guard let url = URL(string: urlStr) else {
+            return ["ok": false, "status": 0, "error": "无效的下载 URL: \(urlStr)"]
+        }
+        guard !saveRelPath.isEmpty,
+              let destURL = JSFileSystemBridge.resolveSafeDataURL(saveRelPath),
+              destURL != JSFileSystemBridge.dataRootURL else {
+            return ["ok": false, "status": 0, "error": "无效的保存路径: \(saveRelPath)"]
+        }
+
+        let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var statusCode = 0
+        var savedBytes = 0
+        var errMsg = ""
+
+        var req = URLRequest(url: url, timeoutInterval: Double(timeoutMs) / 1000.0)
+        req.httpMethod = "GET"
+
+        let task = URLSession.shared.downloadTask(with: req) { tmpURL, resp, err in
+            lock.lock()
+            if let httpResp = resp as? HTTPURLResponse {
+                statusCode = httpResp.statusCode
+            }
+            if let err = err {
+                errMsg = err.localizedDescription
+            } else if !(200...299).contains(statusCode) && statusCode != 0 {
+                errMsg = "HTTP 状态码异常: \(statusCode)"
+            } else if let tmpURL = tmpURL {
+                do {
+                    try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if FileManager.default.fileExists(atPath: destURL.path) {
+                        try FileManager.default.removeItem(at: destURL)
+                    }
+                    try FileManager.default.moveItem(at: tmpURL, to: destURL)
+                    let attrs = try? FileManager.default.attributesOfItem(atPath: destURL.path)
+                    savedBytes = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+                } catch {
+                    errMsg = "保存文件失败: \(error.localizedDescription)"
+                }
+            } else {
+                errMsg = "未收到下载文件数据"
+            }
+            lock.unlock()
+            sem.signal()
+        }
+        task.resume()
+
+        if sem.wait(timeout: .now() + Double(timeoutMs) / 1000.0 + 1.0) == .timedOut {
+            task.cancel()
+            lock.lock()
+            if errMsg.isEmpty {
+                errMsg = "下载超时 (>\(timeoutMs)ms)"
+            }
+            lock.unlock()
+        }
+
+        lock.lock()
+        let finalStatus = statusCode
+        let finalBytes = savedBytes
+        let finalErr = errMsg
+        lock.unlock()
+
+        var out: [String: Any] = [
+            "ok": finalErr.isEmpty,
+            "status": finalStatus,
+            "path": saveRelPath,
+            "bytes": finalBytes
+        ]
+        if !finalErr.isEmpty {
+            out["error"] = finalErr
+        }
+        return out
     }
 
     private func performRequest(
@@ -1004,6 +1214,170 @@ struct WatcherRule {
     }
 }
 
+// MARK: - 11. 真·原生独立 VM 多线程引擎 (threads.*)
+
+@objc protocol JSThreadHandleExport: JSExport {
+    var id: Int { get }
+    func isAlive() -> Bool
+    func interrupt()
+    func stop()
+    func join() -> Bool
+}
+
+@objc final class JSThreadHandle: NSObject, JSThreadHandleExport {
+    let id: Int
+    private let childSession: JSExecutionSession
+    private weak var parentSession: JSExecutionSession?
+    private let stateLock = NSLock()
+    private var aliveFlag: Bool = true
+
+    init(id: Int, childSession: JSExecutionSession, parentSession: JSExecutionSession?) {
+        self.id = id
+        self.childSession = childSession
+        self.parentSession = parentSession
+    }
+
+    func markFinished() {
+        stateLock.lock()
+        aliveFlag = false
+        stateLock.unlock()
+    }
+
+    func isAlive() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return aliveFlag
+    }
+
+    func interrupt() {
+        childSession.cancel()
+    }
+
+    func stop() {
+        childSession.cancel()
+    }
+
+    /// JS 调用: th.join(timeoutMs?) -> 子线程已完成返回 true，超时或父线程停止返回 false
+    func join() -> Bool {
+        let timeoutMs = JSArgs.int(at: 0, default: 0)
+        let hasTimeout = timeoutMs > 0
+        let deadline = Date().addingTimeInterval(Double(max(0, timeoutMs)) / 1000.0)
+        while isAlive() {
+            if parentSession?.isCancelled == true {
+                return false
+            }
+            if hasTimeout && Date() >= deadline {
+                return false
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return true
+    }
+}
+
+@objc protocol JSThreadsNativeExport: JSExport {
+    func startSource(_ fnSource: String) -> JSThreadHandle?
+    func setSharedRaw()
+    func getSharedRaw(_ key: String) -> String?
+    func clearShared()
+    func stopAll()
+}
+
+@objc final class JSThreadsNativeBridge: NSObject, JSThreadsNativeExport {
+    private static let sharedLock = NSLock()
+    private static var sharedStore: [String: String] = [:]
+    private static var nextThreadId: Int = 1
+
+    private weak var session: JSExecutionSession?
+    private weak var runtime: JSRuntime?
+
+    init(session: JSExecutionSession, runtime: JSRuntime) {
+        self.session = session
+        self.runtime = runtime
+    }
+
+    static func resetSharedMemory() {
+        sharedLock.lock()
+        sharedStore.removeAll()
+        sharedLock.unlock()
+    }
+
+    func startSource(_ fnSource: String) -> JSThreadHandle? {
+        guard let parentSession = session,
+              let runtime = runtime,
+              !parentSession.isCancelled else { return nil }
+        let trimmed = fnSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        Self.sharedLock.lock()
+        let tid = Self.nextThreadId
+        Self.nextThreadId += 1
+        Self.sharedLock.unlock()
+
+        let childSession = JSExecutionSession(
+            runtime: runtime,
+            packageContext: parentSession.packageContext,
+            isChildThread: true
+        )
+        parentSession.registerChildSession(childSession)
+        let handle = JSThreadHandle(id: tid, childSession: childSession, parentSession: parentSession)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak runtime] in
+            defer {
+                handle.markFinished()
+            }
+            guard let runtime = runtime, !childSession.isCancelled else { return }
+            autoreleasepool {
+                guard let childCtx = JSContext() else { return }
+                defer {
+                    childSession.clearWatcherRules()
+                    JSGarbageCollect(childCtx.jsGlobalContextRef)
+                }
+                childCtx.exceptionHandler = { _, ex in
+                    guard let ex = ex else { return }
+                    let msg = ex.toString() ?? "未知子线程 JS 异常"
+                    if !msg.contains("__IAUTOJS_CANCELLED__") {
+                        LogStore.shared.error("[子线程 #\(tid)] JS 异常: \(msg)")
+                    }
+                }
+                runtime.injectGlobals(into: childCtx, session: childSession)
+                _ = childCtx.evaluateScript(PreludeJS.source, withSourceURL: URL(string: "iautojs:///prelude.js"))
+                let wrapped = "(\(trimmed))();"
+                _ = childCtx.evaluateScript(wrapped, withSourceURL: URL(string: "iautojs:///thread_\(tid).js"))
+            }
+        }
+        return handle
+    }
+
+    func setSharedRaw() {
+        let key = JSArgs.string(at: 0)
+        guard !key.isEmpty else { return }
+        let jsonStr = JSArgs.optString(at: 1)
+        Self.sharedLock.lock()
+        if let jsonStr = jsonStr {
+            Self.sharedStore[key] = jsonStr
+        } else {
+            Self.sharedStore.removeValue(forKey: key)
+        }
+        Self.sharedLock.unlock()
+    }
+
+    func getSharedRaw(_ key: String) -> String? {
+        guard !key.isEmpty else { return nil }
+        Self.sharedLock.lock()
+        defer { Self.sharedLock.unlock() }
+        return Self.sharedStore[key]
+    }
+
+    func clearShared() {
+        Self.resetSharedMemory()
+    }
+
+    func stopAll() {
+        session?.cancelAllChildren()
+    }
+}
+
 // MARK: - JSRuntime 管理器
 
 final class JSRuntime: ObservableObject {
@@ -1029,6 +1403,8 @@ final class JSRuntime: ObservableObject {
     weak var keepAliveManager: KeepAlivePiPManager?
     weak var cloudAgent: CloudAgent?
     var onPiPStatusUpdate: ((String) -> Void)?
+    /// 触发手机弹窗 Toast: (message, showTopBanner, durationMs)
+    var onToastRequest: ((String, Bool, Int) -> Void)?
 
     private let queue = DispatchQueue(label: "com.iautojs.jsruntime", qos: .userInitiated)
     private let stateLock = NSLock()
@@ -1053,10 +1429,15 @@ final class JSRuntime: ObservableObject {
         }
     }
 
-    /// 异步执行长生命周期 JS 自动化脚本（带会话隔离与退出自动内存排空）
+    /// 异步执行长生命周期 JS 自动化脚本或加密脚本包（带会话隔离、子线程联动销毁与退出自动内存排空）
     @discardableResult
-    func run(code: String, name: String = "inline.js", completion: ((Bool, String?) -> Void)? = nil) -> Bool {
-        let session = JSExecutionSession(runtime: self)
+    func run(
+        code: String,
+        name: String = "inline.js",
+        packageContext: JSExecutionPackageContext? = nil,
+        completion: ((Bool, String?) -> Void)? = nil
+    ) -> Bool {
+        let session = JSExecutionSession(runtime: self, packageContext: packageContext, isChildThread: false)
         stateLock.lock()
         if runningFlag {
             stateLock.unlock()
@@ -1067,6 +1448,14 @@ final class JSRuntime: ObservableObject {
         runningFlag = true
         activeMainSession = session
         stateLock.unlock()
+
+        JSThreadsNativeBridge.resetSharedMemory()
+        if let pkgDir = packageContext?.packageDirURL {
+            VisionEngine.activePackageImagesDirectory = pkgDir.appendingPathComponent("images", isDirectory: true)
+            VisionEngine.clearCaches()
+        } else {
+            VisionEngine.activePackageImagesDirectory = nil
+        }
 
         DispatchQueue.main.async {
             self.isRunning = true
@@ -1080,9 +1469,11 @@ final class JSRuntime: ObservableObject {
             var uncaughtError: String?
 
             defer {
+                session.cancelAllChildren()
                 session.clearWatcherRules()
                 NodeSnapshotCache.shared.resetAllLocks()
                 VisionEngine.resetAllScreenLocks()
+                VisionEngine.activePackageImagesDirectory = nil
 
                 self.stateLock.lock()
                 let ctxToCollect = self.activeMainContext
@@ -1141,7 +1532,7 @@ final class JSRuntime: ObservableObject {
         return true
     }
 
-    /// 仅停止当前正在运行的主脚本会话，绝不污染后续或并发的单步 evaluateQuickExpression
+    /// 停止当前正在运行的主脚本会话及其派生出的全部后台子线程
     func stop() {
         stateLock.lock()
         let wasRunning = runningFlag
@@ -1150,11 +1541,11 @@ final class JSRuntime: ObservableObject {
 
         session?.cancel()
         if wasRunning {
-            LogStore.shared.warn("已发送停止信号，等待当前原子步骤退出...")
+            LogStore.shared.warn("已发送停止信号（主线程与所有子线程即将安全退出）...")
         }
     }
 
-    private func injectGlobals(into context: JSContext, session: JSExecutionSession) {
+    fileprivate func injectGlobals(into context: JSContext, session: JSExecutionSession) {
         let logBlock: @convention(block) () -> Void = {
             let line = JSArgs.all().map { $0.toString() ?? "undefined" }.joined(separator: " ")
             LogStore.shared.js(line)
@@ -1181,13 +1572,15 @@ final class JSRuntime: ObservableObject {
         }
         context.setObject(nodeFactory, forKeyedSubscript: "node" as NSString)
 
-        // 零 main.sync 读取设备屏幕与硬件指标
+        // 零 main.sync 读取设备屏幕、机型与硬件指标
         let snap = DeviceMetricsCache.shared.snapshot
         let mapper = CoordinateMapper(screenWidthPt: snap.widthPt, screenHeightPt: snap.heightPt, scale: snap.scale)
         let deviceDict: [String: Any] = [
             "model": snap.model,
+            "modelName": snap.humanModelName,
             "name": snap.deviceName,
             "machine": snap.hardwareMachine,
+            "hasHomeButton": snap.hasPhysicalHomeButton,
             "systemVersion": snap.systemVersion,
             "iosMajorVersion": snap.iosMajorVersion,
             "totalRAMMB": snap.totalRAMMB,
@@ -1201,6 +1594,7 @@ final class JSRuntime: ObservableObject {
             "driverActive": driver.isActive
         ]
         context.setObject(deviceDict, forKeyedSubscript: "device" as NSString)
+        context.setObject((session.packageContext?.entryDirectory ?? "") as NSString, forKeyedSubscript: "__entryModuleDir" as NSString)
 
         // 锁帧批处理、节点裁剪参数、设备健康遥测、省电护航与保活控制原生钩子
         let lockSnapBlock: @convention(block) () -> Void = {
@@ -1237,11 +1631,33 @@ final class JSRuntime: ObservableObject {
         }
         context.setObject(healthBlock, forKeyedSubscript: "__deviceHealth" as NSString)
 
+        let freeDiskBlock: @convention(block) () -> Double = {
+            SelfRunnerBridge.freeDiskSpaceMB()
+        }
+        context.setObject(freeDiskBlock, forKeyedSubscript: "__freeDiskMB" as NSString)
+
         let powerSaveBlock: @convention(block) (Bool) -> Bool = { enabled in
             MemoryAndDeviceMonitor.shared.setPowerSaveMode(enabled)
             return enabled
         }
         context.setObject(powerSaveBlock, forKeyedSubscript: "__setPowerSave" as NSString)
+
+        let setBrightnessBlock: @convention(block) (Double) -> Bool = { val in
+            MemoryAndDeviceMonitor.shared.setScreenBrightness(val)
+            return true
+        }
+        context.setObject(setBrightnessBlock, forKeyedSubscript: "__setBrightness" as NSString)
+
+        let getBrightnessBlock: @convention(block) () -> Double = {
+            MemoryAndDeviceMonitor.shared.getScreenBrightness()
+        }
+        context.setObject(getBrightnessBlock, forKeyedSubscript: "__getBrightness" as NSString)
+
+        let keepScreenOnBlock: @convention(block) (Bool) -> Bool = { enabled in
+            MemoryAndDeviceMonitor.shared.setKeepScreenOn(enabled)
+            return enabled
+        }
+        context.setObject(keepScreenOnBlock, forKeyedSubscript: "__keepScreenOn" as NSString)
 
         let forceGCBlock: @convention(block) () -> [String: Any] = {
             MemoryAndDeviceMonitor.shared.performMemoryRelief(jsContext: JSContext.current(), reason: "JS主动调用gc()")
@@ -1272,6 +1688,66 @@ final class JSRuntime: ObservableObject {
             ]
         }
         context.setObject(keepAliveBlock, forKeyedSubscript: "__setKeepAlive" as NSString)
+
+        // VPN 毫秒级状态探测、二维码扫描、防卡死画面指纹
+        let detectVpnBlock: @convention(block) () -> [String: Any] = {
+            SelfRunnerBridge.detectVPNStatus()
+        }
+        context.setObject(detectVpnBlock, forKeyedSubscript: "__detectVPN" as NSString)
+
+        let scanQRBlock: @convention(block) () -> String? = {
+            let region = JSArgs.rect(from: JSArgs.value(at: 0))
+            return VisionEngine.scanQRCode(regionPt: region)
+        }
+        context.setObject(scanQRBlock, forKeyedSubscript: "__scanQRCode" as NSString)
+
+        let visualHashBlock: @convention(block) () -> String = {
+            VisionEngine.computeScreenVisualHash()
+        }
+        context.setObject(visualHashBlock, forKeyedSubscript: "__screenVisualHash" as NSString)
+
+        // 手机弹窗 Toast（应用内底部安卓风胶囊 + 跨 App 顶部横幅通知）与原生阻塞对话框
+        let toastBlock: @convention(block) () -> Bool = { [weak self] in
+            let msg = JSArgs.string(at: 0)
+            let banner = JSArgs.bool(at: 1, default: true)
+            let durationMs = max(800, JSArgs.int(at: 2, default: 2500))
+            guard !msg.isEmpty else { return false }
+            self?.onPiPStatusUpdate?(msg)
+            self?.onToastRequest?(msg, banner, durationMs)
+            return true
+        }
+        context.setObject(toastBlock, forKeyedSubscript: "__showToast" as NSString)
+
+        let dialogBlock: @convention(block) () -> [String: Any] = { [weak self, weak session] in
+            let kind = JSArgs.string(at: 0, default: "alert")
+            let title = JSArgs.string(at: 1, default: "iAutoJS")
+            let message = JSArgs.string(at: 2, default: "")
+            let defaultText = JSArgs.string(at: 3, default: "")
+            return Self.presentBlockingAlert(
+                kind: kind,
+                title: title,
+                message: message,
+                defaultText: defaultText,
+                session: session,
+                runtime: self
+            )
+        }
+        context.setObject(dialogBlock, forKeyedSubscript: "__showDialog" as NSString)
+
+        // 动态 UI 配置表单读取与加密脚本包内存模块读取
+        let uiCfgBlock: @convention(block) () -> [String: Any] = { [weak session] in
+            session?.packageContext?.uiConfig ?? [:]
+        }
+        context.setObject(uiCfgBlock, forKeyedSubscript: "__getUIConfig" as NSString)
+
+        let fsBridge = JSFileSystemBridge(scriptStore: scriptStore)
+        let readModBlock: @convention(block) (String) -> String? = { [weak session] modPath in
+            if let memHit = session?.packageContext?.resolveModuleCode(modPath) {
+                return memHit
+            }
+            return fsBridge.readScript(modPath)
+        }
+        context.setObject(readModBlock, forKeyedSubscript: "__readModuleScript" as NSString)
 
         // 云控集群协同与人工打码接管钩子
         let cloudCfgBlock: @convention(block) () -> [String: Any] = { [weak self] in
@@ -1304,10 +1780,102 @@ final class JSRuntime: ObservableObject {
         context.setObject(JSHttpBridge(), forKeyedSubscript: "http" as NSString)
         context.setObject(JSPiPBridge(runtime: self), forKeyedSubscript: "pip" as NSString)
         context.setObject(JSSystemBridge(), forKeyedSubscript: "sys" as NSString)
-        context.setObject(JSFileSystemBridge(scriptStore: scriptStore), forKeyedSubscript: "__fsNative" as NSString)
+        context.setObject(JSCryptoBridge(), forKeyedSubscript: "crypto" as NSString)
+        context.setObject(JSThreadsNativeBridge(session: session, runtime: self), forKeyedSubscript: "__threadsNative" as NSString)
+        context.setObject(fsBridge, forKeyedSubscript: "__fsNative" as NSString)
     }
 
-    /// 供 AI 工具 (CLI / MCP / 云控) 单步执行一行极简 JS 表达式并立即返回序列化结果（拥有完全独立的 JSExecutionSession，绝不受历史 stop() 影响）
+    /// 主线程安全弹出可被脚本 stop() 随时中断的原生 UIAlertController（支持 alert / confirm / prompt）
+    private static func presentBlockingAlert(
+        kind: String,
+        title: String,
+        message: String,
+        defaultText: String,
+        session: JSExecutionSession?,
+        runtime: JSRuntime?
+    ) -> [String: Any] {
+        let lock = NSLock()
+        var finished = false
+        var confirmed = false
+        var inputValue = defaultText
+        weak var presentedAlert: UIAlertController?
+
+        DispatchQueue.main.async {
+            guard UIApplication.shared.applicationState == .active else {
+                LogStore.shared.warn("\(kind)() 仅在前台生效，当前处于后台，已自动跳过并改发横幅提示。")
+                runtime?.onToastRequest?("\(title): \(message)", true, 3000)
+                lock.lock()
+                confirmed = (kind == "alert")
+                finished = true
+                lock.unlock()
+                return
+            }
+
+            let scene = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }
+                ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            var topVC = scene?.windows.first(where: { $0.isKeyWindow })?.rootViewController
+                ?? scene?.windows.first?.rootViewController
+            while let next = topVC?.presentedViewController {
+                topVC = next
+            }
+            guard let hostVC = topVC else {
+                lock.lock()
+                confirmed = (kind == "alert")
+                finished = true
+                lock.unlock()
+                return
+            }
+
+            let alert = UIAlertController(title: title, message: message.isEmpty ? nil : message, preferredStyle: .alert)
+            if kind == "prompt" {
+                alert.addTextField { tf in
+                    tf.text = defaultText
+                }
+            }
+            if kind == "confirm" || kind == "prompt" {
+                alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+                    lock.lock()
+                    confirmed = false
+                    finished = true
+                    lock.unlock()
+                })
+            }
+            alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in
+                let txt = alert.textFields?.first?.text ?? defaultText
+                lock.lock()
+                confirmed = true
+                inputValue = txt
+                finished = true
+                lock.unlock()
+            })
+            presentedAlert = alert
+            hostVC.present(alert, animated: true)
+        }
+
+        while true {
+            lock.lock()
+            let done = finished
+            lock.unlock()
+            if done { break }
+
+            if session?.isCancelled == true {
+                DispatchQueue.main.async {
+                    presentedAlert?.dismiss(animated: false)
+                }
+                return ["confirmed": false, "text": ""]
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        lock.lock()
+        let res: [String: Any] = ["confirmed": confirmed, "text": inputValue]
+        lock.unlock()
+        return res
+    }
+
+    /// 供 AI 工具 (CLI / MCP / 云控) 单步执行一行极简 JS 表达式并立即返回序列化结果
     func evaluateQuickExpression(_ expression: String) -> [String: Any] {
         autoreleasepool {
             guard let context = JSContext() else {
@@ -1315,6 +1883,7 @@ final class JSRuntime: ObservableObject {
             }
             let evalSession = JSExecutionSession(runtime: self)
             defer {
+                evalSession.cancelAllChildren()
                 evalSession.clearWatcherRules()
                 JSGarbageCollect(context.jsGlobalContextRef)
             }

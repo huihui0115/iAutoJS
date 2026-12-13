@@ -309,6 +309,7 @@ protocol AutomationDriver: AnyObject {
     func snapshotNodes(maxDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool) -> [UINode]
     func tap(x: Double, y: Double, durationMs: Int) -> Bool
     func swipe(x1: Double, y1: Double, x2: Double, y2: Double, durationMs: Int) -> Bool
+    func swipePath(points: [[Double]], durationMs: Int) -> Bool
     func performSemanticClick(nodeUid: String) -> Bool
     func inputText(_ text: String) -> Bool
     func pressKey(_ key: String) -> Bool
@@ -316,6 +317,7 @@ protocol AutomationDriver: AnyObject {
     func terminateApp(bundleId: String) -> Bool
     func openURL(_ urlString: String) -> Bool
     func currentBundleId() -> String
+    func currentAppInfo() -> [String: Any]
 }
 
 /// 默认未激活占位驱动（绝不伪造成功；激活后由真实驱动替换）
@@ -335,6 +337,11 @@ final class InactiveProbeDriver: AutomationDriver {
 
     func swipe(x1: Double, y1: Double, x2: Double, y2: Double, durationMs: Int) -> Bool {
         LogStore.shared.warn("驱动未激活，忽略 swipe")
+        return false
+    }
+
+    func swipePath(points: [[Double]], durationMs: Int) -> Bool {
+        LogStore.shared.warn("驱动未激活，忽略 swipePath")
         return false
     }
 
@@ -371,6 +378,11 @@ final class InactiveProbeDriver: AutomationDriver {
 
     func currentBundleId() -> String {
         Bundle.main.bundleIdentifier ?? "com.iautojs.runner"
+    }
+
+    func currentAppInfo() -> [String: Any] {
+        let bid = currentBundleId()
+        return ["bundleId": bid, "name": "iAutoJS", "pid": Int(SelfRunnerBridge.currentProcessID())]
     }
 }
 
@@ -457,6 +469,18 @@ final class SelfRunnerDriver: AutomationDriver {
         return ok
     }
 
+    func swipePath(points: [[Double]], durationMs: Int) -> Bool {
+        invalidateLiveCachesBeforeMutation()
+        let nsPoints = points.map { $0.map { NSNumber(value: $0) } }
+        let res = SelfRunnerBridge.synthesizeSwipePath(points: nsPoints, durationMs: durationMs)
+        let ok = (res["ok"] as? Bool) ?? false
+        if !ok {
+            let err = (res["error"] as? String) ?? (res["message"] as? String) ?? "未知错误"
+            LogStore.shared.error("SelfRunner swipePath 失败: \(err)")
+        }
+        return ok
+    }
+
     func performSemanticClick(nodeUid: String) -> Bool {
         invalidateLiveCachesBeforeMutation()
         let res = SelfRunnerBridge.performSemanticClick(nodeUID: nodeUid)
@@ -515,5 +539,9 @@ final class SelfRunnerDriver: AutomationDriver {
 
     func currentBundleId() -> String {
         SelfRunnerBridge.foregroundApplicationSummary()
+    }
+
+    func currentAppInfo() -> [String: Any] {
+        SelfRunnerBridge.foregroundApplicationInfo()
     }
 }

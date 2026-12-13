@@ -23,6 +23,7 @@ certs/
 dist/
 build/
 out/
+server_packages/
 
 # Python 虚拟环境与缓存
 .venv/

@@ -39,7 +39,7 @@ final class LocalServer: ObservableObject {
                 case .ready:
                     DispatchQueue.main.async { self.isListening = true }
                     let ip = SelfRunnerBridge.localWiFiIPAddress()
-                    LogStore.shared.info("iAutoJS Web Studio v0.4.0 已启动: http://\(ip):\(self.port)")
+                    LogStore.shared.info("iAutoJS Web Studio v0.5.0 已启动: http://\(ip):\(self.port)")
                 case .failed(let err):
                     DispatchQueue.main.async { self.isListening = false }
                     LogStore.shared.error("HTTP 服务启动失败: \(err.localizedDescription)")
@@ -503,6 +503,68 @@ final class LocalServer: ObservableObject {
             let kind = query["kind"] ?? "rp"
             let ok = controller.pairingController.importPairingFile(data: bodyData, kind: kind)
             sendJSON(connection: connection, object: ["ok": ok])
+
+        // 加密脚本包管理（按编号下载 / 局域网推送安装 / 参数读取与保存 / 运行）与 VS Code 工程局域网直发调试
+        case ("GET", "/api/packages"):
+            let pkgs = controller.packageStore.packages.map { $0.toDictionary() }
+            sendJSON(connection: connection, object: [
+                "ok": true,
+                "serverURL": controller.packageStore.packageServerBaseURL,
+                "selectedCode": controller.packageStore.selectedPackageCode,
+                "packages": pkgs
+            ])
+        case ("POST", "/api/packages/download"):
+            let code = (jsonBody?["code"] as? String) ?? query["code"] ?? ""
+            let srv = jsonBody?["serverURL"] as? String
+            let sem = DispatchSemaphore(value: 0)
+            var dlOk = false
+            var dlMsg = ""
+            controller.packageStore.downloadAndInstallPackage(byCode: code, serverBaseOverride: srv) { ok, msg in
+                dlOk = ok
+                dlMsg = msg
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 45.0)
+            sendJSON(connection: connection, status: dlOk ? "200 OK" : "400 Bad Request", object: [
+                "ok": dlOk,
+                "code": code,
+                "message": dlMsg
+            ])
+        case ("POST", "/api/packages/install"):
+            guard let bodyDict = jsonBody else {
+                sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "需要 JSON 请求体"])
+                return
+            }
+            let (ok, msgOrCode) = controller.packageStore.installPushedPackage(payload: bodyDict)
+            sendJSON(connection: connection, status: ok ? "200 OK" : "400 Bad Request", object: [
+                "ok": ok,
+                "code": ok ? msgOrCode : "",
+                "error": ok ? "" : msgOrCode
+            ])
+        case ("POST", "/api/packages/run"):
+            let code = (jsonBody?["code"] as? String) ?? query["code"] ?? controller.packageStore.selectedPackageCode
+            let uiCfg = jsonBody?["uiConfig"] as? [String: Any]
+            let (started, errMsg) = controller.runInstalledPackage(code: code, overrideUIConfig: uiCfg)
+            sendJSON(connection: connection, status: started ? "200 OK" : "409 Conflict", object: [
+                "ok": started,
+                "code": code,
+                "error": errMsg ?? ""
+            ])
+        case ("POST", "/api/packages/delete"):
+            if let code = (jsonBody?["code"] as? String) ?? query["code"], !code.isEmpty {
+                controller.packageStore.deletePackage(code: code)
+            }
+            sendJSON(connection: connection, object: ["ok": true])
+        case ("POST", "/api/project/debug-run"):
+            guard let bodyDict = jsonBody else {
+                sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "需要 JSON 工程载荷"])
+                return
+            }
+            let (started, errMsg) = controller.runDebugProjectPayload(bodyDict)
+            sendJSON(connection: connection, status: started ? "200 OK" : "400 Bad Request", object: [
+                "ok": started,
+                "error": errMsg ?? ""
+            ])
 
         default:
             sendJSON(connection: connection, status: "404 Not Found", object: ["ok": false, "error": "未知路由: \(method) \(path)"])

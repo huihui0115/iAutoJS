@@ -1,11 +1,12 @@
 /**
- * iAutoJS v0.4.0 生产级全量 TypeScript 类型声明文件
+ * iAutoJS v0.5.0 生产级全量 TypeScript 类型声明文件
  * 涵盖：
- * 1. 多态点击、索引点击、相对方位定位与 `withSnapshot` 锁帧极速批处理
- * 2. 纯 Accelerate (vDSP SIMD) 零体积毫秒级跨分辨率找小图 (`findImage` / `clickImage` / `waitImage`)
- * 3. 双档位 (`fast` / `accurate`) + 彩色字体提取二值化 Apple Vision OCR & 4 字节零损耗取色
- * 4. 苹果 7 (2GB RAM) 四重防杀后台 (`keepAlive`)、内存自愈 (`device.health()` / `gc()`)、省电护航 (`setPowerSave`) 与相册精准清理 (`cleanAlbum`)
- * 5. 自建云控服务器动态配置覆盖 (`defineConfig` / `cloud.*`)、验证码人工接管 (`requestHuman`) 与 TikTok 原生 DeepLink 秒跳套件
+ * 1. 多文件加密工程 `require` / 手机动态参数界面 `ui.getConfig()` / 真·原生独立 VM 多线程 `threads.*`
+ * 2. 毫秒级 VPN 检测与双通道一键开关 (`isVpnActive` / `vpnOn` / `vpnOff` / `resetCellularIP`)
+ * 3. 30 秒防黑屏卡死页面变化检测 (`waitPageChange` / `capturePageFingerprint` / `hasPageChangedSince`)
+ * 4. 防风控范围随机点击 (`clickRandom` / `clickImageRandom`) 与自定义轨迹过滑块 (`swipePath` / `dragSlider`)
+ * 5. 应用控制 (`startApp` / `stopApp` / `clearRecentApps` / `currentApp`)、相册分项存取与一键全清 (`saveImageToAlbum` / `saveVideoToAlbum` / `clearAllPhotos` / `modifyFileMD5`)
+ * 6. 跨 App 手机弹窗 `toast`、原生对话框 (`alert` / `confirm` / `prompt`)、机型识别 (`getDeviceModel`) 与二维码扫描 (`scanQRCode`)
  */
 
 interface RectPt {
@@ -57,7 +58,7 @@ type BuiltinAppName =
   | (string & {});
 
 // ============================================================================
-// 1. 锁帧极速批处理、节点树调优、多态点击与相对方位定位
+// 1. 锁帧极速批处理、防风控范围随机点击、多态点击与相对方位定位
 // ============================================================================
 
 /**
@@ -77,6 +78,8 @@ declare function setTreeOptions(options: TreeOptions): Required<TreeOptions>;
 
 declare function click(x: number, y: number): boolean;
 declare function click(target: string | NodeSelector | UINodeObject, timeoutMs?: number): boolean;
+/** 在目标节点的有效矩形范围内均匀随机生成落点并点击（防固定中心坐标风控，paddingRatio 默认 0.18 避开边缘） */
+declare function clickRandom(target: string | NodeSelector | UINodeObject, timeoutMs?: number, paddingRatio?: number): boolean;
 declare function clickExact(text: string, timeoutMs?: number): boolean;
 declare function clickId(id: string, timeoutMs?: number): boolean;
 /** 点击第 index 个匹配元素（支持负数，如 -1 表示最后一个） */
@@ -104,7 +107,7 @@ declare function readBelow(anchor: string | NodeSelector | UINodeObject, filter?
 declare function readRightOf(anchor: string | NodeSelector | UINodeObject, filter?: string | NodeSelector): string;
 
 // ============================================================================
-// 2. 等待、判断与文本批量提取
+// 2. 等待、判断、30秒防卡死页面变化检测与文本提取
 // ============================================================================
 
 declare function wait(target: string | NodeSelector, timeoutMs?: number): UINodeObject | null;
@@ -119,11 +122,29 @@ declare function countNodes(target: string | NodeSelector): number;
 declare function findAllTexts(target?: string | NodeSelector): string[];
 declare function readText(target: string | NodeSelector, timeoutMs?: number): string;
 
+interface PageFingerprint {
+  ts: number;
+  app: string;
+  nodeCount: number;
+  nodeHash: string;
+  visualHash: string;
+}
+/** 采集当前页面指纹（自动剔除顶部 48pt 状态栏时间电量，融合原生节点结构哈希 + 16x16 中心画面感知哈希） */
+declare function capturePageFingerprint(): PageFingerprint;
+/** 比对当前页面相比之前记录的指纹 `prevFp` 是否发生了变化 */
+declare function hasPageChangedSince(prevFp: PageFingerprint): boolean;
+/** 观察指定时长（默认 30000ms = 30秒）内当前页面是否有变化：有变化立即返回 true；一直冻死无变化返回 false */
+declare function waitPageChange(timeoutMs?: number): boolean;
+
 // ============================================================================
-// 3. 滑动、翻页、剪贴板粘贴与输入框清空
+// 3. 滑动、过滑块多点轨迹、翻页、剪贴板粘贴与输入框清空
 // ============================================================================
 
 declare function swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): boolean;
+/** 按自定义多点连续轨迹平滑拖动（不抬手），专用于过拼图滑块验证码或复杂手势 */
+declare function swipePath(points: Array<[number, number] | PointPt>, durationMs?: number): boolean;
+/** 拟人变速微抖动拖动滑块（自动带轻微 Y 轴真人手抖与末端微回拉） */
+declare function dragSlider(startX: number, startY: number, distanceX: number, durationMs?: number): boolean;
 declare function swipeUp(ratio?: number, durationMs?: number): boolean;
 declare function swipeDown(ratio?: number, durationMs?: number): boolean;
 declare function swipeLeft(ratio?: number, durationMs?: number): boolean;
@@ -143,41 +164,83 @@ declare function paste(target: string | NodeSelector | UINodeObject, text: strin
 declare function clearInput(target?: string | NodeSelector | UINodeObject): boolean;
 
 // ============================================================================
-// 4. 应用控制、系统相册导入与清理、苹果 7 保活护航、2FA TOTP 与代理出口 IP 自检
+// 4. 应用控制、清理后台卡片、VPN 开关与检测、相册分项存取/全清、机型与保活
 // ============================================================================
 
+/** 启动指定 APP（支持内置别名如 "tiktok" / "shadowrocket" 或任意标准 Bundle ID） */
+declare function startApp(nameOrBundleId: BuiltinAppName, waitMs?: number): boolean;
 declare function openApp(nameOrBundleId: BuiltinAppName, waitMs?: number): boolean;
+/** 强制停止关闭指定 APP */
+declare function stopApp(nameOrBundleId: BuiltinAppName): boolean;
 declare function killApp(nameOrBundleId: BuiltinAppName): boolean;
 declare function restartApp(nameOrBundleId: BuiltinAppName, waitMs?: number): boolean;
+/** 检测并返回当前前台页面所属 APP 的标准包名（如 "com.zhiliaoapp.musically"） */
+declare function currentApp(): string;
+declare function currentAppInfo(): { bundleId: string; name: string; pid: number };
+/** 呼出 iOS 多任务后台卡片并逐个上滑清理（自动区分苹果 7 双击 Home 键与全面屏底部悬停，且自动跳过 iAutoJS 自身绝不误杀自己） */
+declare function clearRecentApps(maxCount?: number): number;
+
 declare function openLink(url: string, waitMs?: number): boolean;
 declare function home(): boolean;
 declare function lock(): boolean;
 declare function vibrate(): void;
 
-/** 将远程 http/https 视频或图片 URL、沙盒 data 相对路径或 Base64 保存至系统相册（自动记录 ID 供 cleanAlbum 清理） */
+/** 毫秒级检测当前手机 VPN 是否处于已连接状态 */
+declare function isVpnActive(): boolean;
+declare function getVpnInfo(): { active: boolean; interfaces: string[] };
+
+interface VpnToggleOptions {
+  /** "auto" (默认优先小火箭协议秒切，兜底系统设置 VPN 开关) | "shadowrocket" | "settings" */
+  via?: "auto" | "shadowrocket" | "settings";
+  /** 切换完成后自动切回的应用名或包名，如 "tiktok" */
+  returnApp?: BuiltinAppName;
+}
+/** 一键开启手机 VPN 并复核连接状态 */
+declare function vpnOn(options?: VpnToggleOptions): boolean;
+/** 一键关闭手机 VPN 并复核断开状态 */
+declare function vpnOff(options?: VpnToggleOptions): boolean;
+declare function setVpn(enable: boolean, options?: VpnToggleOptions): boolean;
+/** 4G/5G 流量卡自动开关飞行模式切换基站出口 IP */
+declare function resetCellularIP(offSeconds?: number): boolean;
+
+/** 将图片存入系统相册（支持包内 images/ 相对路径、沙盒 data/ 路径、http/https URL 或 Base64） */
+declare function saveImageToAlbum(imagePathOrUrlOrBase64: string): boolean;
+/** 将视频存入系统相册（支持本地路径或 http/https 视频直链流式下载入库） */
+declare function saveVideoToAlbum(videoPathOrUrl: string, timeoutSec?: number): boolean;
+/** 通用媒体存入系统相册 */
 declare function saveToAlbum(urlOrDataPathOrBase64: string): boolean;
-/** 精准删除脚本通过 saveToAlbum 导入的历史视频/图片，保留最近 keepLastN 个（默认 0 全清，防 16G/32G 苹果7爆存储） */
+/** 精准清理脚本导入的历史相册素材，保留最近 keepLastN 个 */
 declare function cleanAlbum(keepLastN?: number): number;
+/** 一键删除系统相册中的【全部照片与视频】（后台自动点击 iOS 系统弹出的删除确认弹窗，返回删除数量） */
+declare function clearAllPhotos(): number;
+/** 微改沙盒媒体文件尾部随机盐以改变文件 MD5（矩阵防搬运查重），返回新 MD5 字符串 */
+declare function modifyFileMD5(dataFilePath: string): string;
 
 interface DeviceHealthInfo {
   footprintMB: number;
   availableMB: number;
   totalRAMMB: number;
+  freeDiskMB: number;
   isLowMemoryDevice: boolean;
   machine: string;
+  modelName: string;
   battery: number;
   charging: boolean;
   thermalState: "nominal" | "fair" | "serious" | "critical" | string;
   powerSave: boolean;
 }
 
-/** 读取进程真实物理内存占用 (phys_footprint)、可用余量、电量与发热状态 */
+/** 获取当前手机直观真实型号名称（如 "iPhone 7"、"iPhone 6s Plus"、"iPhone 16 Pro Max"） */
+declare function getDeviceModel(): string;
+/** 获取当前手机剩余可用磁盘存储空间 (MB) */
+declare function freeDiskMB(): number;
 declare function deviceHealth(): DeviceHealthInfo;
-/** 开启/关闭挂机降亮度 (2%) 防发热省电模式 */
 declare function setPowerSave(enabled: boolean): boolean;
-/** 主动触发 JavaScriptCore 垃圾回收、清理视觉/节点缓存并将空闲物理内存页退还系统内核 */
+declare function setBrightness(value: number): boolean;
+declare function getBrightness(): number;
+declare function keepScreenOn(enabled?: boolean): boolean;
+declare function muteDevice(): boolean;
 declare function gc(): DeviceHealthInfo;
-/** 控制后台防挂起保活：在苹果 7 上可传入 `{ audio: true, location: true }` 开启微幅混音 + 3km 基站双重防杀后台 */
 declare function keepAlive(options?: boolean | { audio?: boolean; location?: boolean }): { ok: boolean; audio?: boolean; location?: boolean };
 
 declare function totp(base32Secret: string): string;
@@ -196,36 +259,33 @@ declare function checkIP(timeoutMs?: number): IPCheckResult;
 declare function ensureCountry(expectedCountryOrList: string | string[]): IPCheckResult;
 
 // ============================================================================
-// 5. Accelerate 毫秒级跨分辨率找图、截屏、增强 Vision OCR 与 4 字节零损耗找色
+// 5. Accelerate 找图与范围随机点击、二维码扫描、截屏、OCR 与找色
 // ============================================================================
 
 interface ImageMatchResult extends RectPt {
-  /** 相似度得分 (0.0 ~ 1.0) */
   score: number;
-  /** 命中的缩放系数 */
   scale: number;
 }
 
 interface ImageMatchOptions {
-  /** 限定逻辑点搜索区域 [x, y, width, height]，大幅提速 */
   region?: RegionTuple;
-  /** 相似度阈值，默认 0.82 */
   threshold?: number;
-  /** 返回最多匹配个数（供 findAllImages 使用，默认 8） */
   limit?: number;
-  /** 显式指定模板制作时的屏幕倍率（如 2 或 3；若文件名带 @2x/@3x 会自动识别） */
   templateScale?: number;
-  /** 是否启用多尺度自适应匹配（默认 true，自动兼容 @2x 苹果7 与 @3x 6sP/16PM） */
   multiScale?: boolean;
+  /** 供 clickImageRandom 使用的边缘安全内缩比例（默认 0.18） */
+  paddingRatio?: number;
 }
 
-/** 使用 Accelerate 硬件加速在屏幕上查找小图模板（支持 PNG 透明遮罩与跨 @2x/@3x 分辨率，耗时仅 2~7ms） */
 declare function findImage(templatePath: string, options?: ImageMatchOptions | RegionTuple | number): ImageMatchResult | null;
 declare function findAllImages(templatePath: string, options?: ImageMatchOptions | RegionTuple | number): ImageMatchResult[];
 declare function existsImage(templatePath: string, options?: ImageMatchOptions | RegionTuple | number): boolean;
-declare function waitImage(templatePath: string, timeoutMs?: number, options?: ImageMatchOptions): ImageMatchResult | null;
-/** 等待并拟人随机抖动点击屏幕上的小图图标 */
+declare function waitImage(templatePath: string, timeoutMs?: number | ImageMatchOptions, options?: ImageMatchOptions): ImageMatchResult | null;
 declare function clickImage(templatePath: string, timeoutMs?: number | ImageMatchOptions, options?: ImageMatchOptions): boolean;
+/** 找到小图后，在该图片的有效矩形区域内随机生成落点点击（防风控检测） */
+declare function clickImageRandom(templatePath: string, timeoutMs?: number | ImageMatchOptions, options?: ImageMatchOptions): boolean;
+/** 原生识别当前屏幕（或指定区域）内的二维码/条形码内容 */
+declare function scanQRCode(region?: RegionTuple): string | null;
 
 interface ScreenshotSaveResult {
   ok: boolean;
@@ -237,15 +297,12 @@ interface ScreenshotSaveResult {
   bytes?: number;
   error?: string;
 }
-/** 截取全屏或指定 [x,y,w,h] 区域保存到沙盒 `Documents/data/<savePath>`（保存为 .png 可直接用作找图模板） */
 declare function screenshot(savePath?: string, region?: RegionTuple, quality?: number): ScreenshotSaveResult;
 
 interface OCROptions {
   region?: RegionTuple;
-  /** "fast" 模式在 iPhone 7 (A10) 上提速 3~4 倍 */
   mode?: "fast" | "accurate";
   fast?: boolean;
-  /** 可选目标文字颜色 "#RRGGBB"，开启后先做颜色提取二值化以消除复杂视频背景干扰 */
   color?: string;
   tolerance?: number;
 }
@@ -268,7 +325,7 @@ declare function findColors(
 declare function clickColor(hexColor: string, region?: RegionTuple, similarity?: number): boolean;
 
 // ============================================================================
-// 6. 本地文件、二进制 Base64、账号队列、去重集合与 CSV 报表 (fs)
+// 6. 本地文件、账号队列、去重集合与加密哈希套件 (fs & crypto)
 // ============================================================================
 
 interface FileSystemSuite {
@@ -291,16 +348,85 @@ interface FileSystemSuite {
   writeJSON(path: string, data: any): boolean;
   appendCSV(path: string, row: Array<string | number | boolean>): boolean;
 }
-
 declare const fs: FileSystemSuite;
 
+interface CryptoSuite {
+  md5(text: string): string;
+  sha256(text: string): string;
+  hmacSHA256(message: string, secretKey: string): string;
+  base64Encode(text: string): string;
+  base64Decode(base64Text: string): string;
+}
+declare const crypto: CryptoSuite;
+
 // ============================================================================
-// 7. 嵌套模块化 require、云控协同、验证码人工接管与防死锁状态机
+// 7. 多文件工程 require、动态 UI 参数 `ui.*`、真原生多线程 `threads.*`、延迟计时与手机弹窗
 // ============================================================================
 
 declare function require(modulePath: string): any;
+
+interface UISuite {
+  /** 读取用户在手机端动态 UI 参数界面上填写保存的全部配置项（自动融合云控下发覆盖参数） */
+  getConfig<T extends Record<string, any> = Record<string, any>>(defaults?: T): T;
+  /** 读取单个 UI 配置字段 */
+  get<T = any>(key: string, defaultValue?: T): T;
+}
+declare const ui: UISuite;
+
+interface ThreadHandle {
+  readonly id: number;
+  /** 查看该子线程是否仍在运行 */
+  isAlive(): boolean;
+  /** 向该子线程发送中断停止信号 */
+  interrupt(): void;
+  stop(): void;
+  /** 等待子线程执行结束（可选超时毫秒数） */
+  join(timeoutMs?: number): boolean;
+}
+
+interface ThreadsSuite {
+  /** 在独立的原生后台线程与独立 JS 虚拟机中并行运行函数 `fn`（主脚本停止时所有子线程自动安全销毁） */
+  start(fn: () => void): ThreadHandle;
+  /** 线程安全地写入跨线程共享变量（自动支持对象/数组/布尔/数字 JSON 序列化） */
+  setShared(key: string, value: any): void;
+  /** 线程安全地读取跨线程共享变量 */
+  getShared<T = any>(key: string, defaultValue?: T): T;
+  clearShared(): void;
+  /** 停止当前派生的所有后台子线程 */
+  stopAll(): void;
+}
+declare const threads: ThreadsSuite;
+
+/** 毫秒级可中断延迟休眠（等价于 sleep） */
+declare function delay(ms: number): void;
+/** 按秒延迟休眠，例如 sleepSec(2.5) */
+declare function sleepSec(seconds: number): void;
+declare function sleepRandom(minMs: number, maxMs?: number): void;
+declare function waitRandom(minMs: number, maxMs?: number): void;
+
+interface StopwatchTimer {
+  elapsedMs(): number;
+  elapsedSec(): number;
+  reset(): void;
+}
+/** 创建运行计时秒表（如控制单号刷满 1200 秒自动停止） */
+declare function timer(): StopwatchTimer;
+/** 挂机等待直到指定的 24 小时制时间（如 "20:30" 或 "09:00:00"）再继续向下执行 */
+declare function waitUntil(timeHHMM: string): boolean;
+
+interface ToastOptions {
+  /** 后台跨 App 运行时是否在屏幕顶部弹出原生胶囊通知横幅（默认 true） */
+  banner?: boolean;
+  /** 显示时长毫秒数（默认 2500） */
+  duration?: number;
+}
+/** 手机悬浮弹窗提示：在 iAutoJS 内显示底部安卓风黑底气泡，跨 App 在 TikTok 内显示顶部原生胶囊横幅（不抢焦点） */
+declare function toast(message: string, optionsOrDurationMs?: number | ToastOptions): boolean;
+declare function alert(titleOrMessage: string, message?: string): boolean;
+declare function confirm(titleOrMessage: string, message?: string): boolean;
+declare function prompt(title: string, defaultText?: string, message?: string): string | null;
+
 declare function retry<T>(times: number, intervalMs: number, fn: (attempt: number) => T): T | false;
-/** 自动按优先级合并：代码默认参数 -> 本机持久化配置 -> 云控服务器 task.start 动态下发参数 */
 declare function defineConfig<T extends Record<string, any>>(defaults: T, namespace?: string): T;
 declare function saveConfig(values: Record<string, any>, namespace?: string): void;
 
@@ -310,9 +436,7 @@ interface CloudSuite {
   requestHuman(reason?: string | { reason?: string; timeoutMs?: number }, timeoutMs?: number): boolean;
 }
 declare const cloud: CloudSuite;
-/** 遇到滑块验证码或风控页时原地挂起脚本并推送截图通知中控人工处理，收到恢复信号后返回 true 继续执行 */
 declare function requestHuman(reason?: string | { reason?: string; timeoutMs?: number }, timeoutMs?: number): boolean;
-/** 向自建云控服务器实时上报结构化业务指标（如采集数据、发布成功计数） */
 declare function reportCloud(eventName: string, payload?: Record<string, any>): boolean;
 
 interface FlowRule {
@@ -327,20 +451,16 @@ interface FlowOptions {
   stuckTimeoutMs?: number;
   onStuck?: () => void | "STOP";
 }
-
 declare function runFlow(rules: FlowRule[], options?: FlowOptions): boolean;
 
 declare function randInt(min: number, max: number): number;
 declare function randFloat(min: number, max: number): number;
 declare function chance(probability: number): boolean;
-declare function sleepRandom(minMs: number, maxMs?: number): void;
-declare function waitRandom(minMs: number, maxMs?: number): void;
 declare function randomChoice<T>(items: T[]): T | undefined;
 declare function randomString(length?: number, charset?: string): string;
 declare function spintax(template: string): string;
 declare function autoDismiss(buttonWords: string | string[]): void;
 declare function status(message: string): void;
-declare function toast(message: string): void;
 declare function abort(reason?: string): never;
 
 interface TikTokSuite {
@@ -352,16 +472,12 @@ interface TikTokSuite {
   like(): boolean;
   watch(minSec?: number, maxSec?: number): void;
   openProfile(username: string): boolean;
-  /** 优先通过原生 URL Scheme 秒跳指定主页（支持数字 UID 或 @username） */
   jumpProfile(usernameOrUid: string): boolean;
-  /** 通过原生 URL Scheme 秒跳指定视频详情页 */
   jumpVideo(videoId: string): boolean;
-  /** 秒跳指定话题标签页 */
   jumpTag(hashtag: string): boolean;
   comment(spintaxOrText: string): boolean;
   autoGuard(extraWords?: string[]): void;
 }
-
 declare const tiktok: TikTokSuite;
 
 // ============================================================================
@@ -445,8 +561,10 @@ interface ImagesAPI {
 
 interface DeviceInfo {
   readonly model: string;
+  readonly modelName: string;
   readonly name: string;
   readonly machine: string;
+  readonly hasHomeButton: boolean;
   readonly systemVersion: string;
   readonly iosMajorVersion: number;
   readonly totalRAMMB: number;
@@ -460,7 +578,13 @@ interface DeviceInfo {
   readonly driverActive: boolean;
 
   health(): DeviceHealthInfo;
+  freeDiskMB(): number;
+  getModel(): string;
   setPowerSave(enabled: boolean): boolean;
+  setBrightness(value: number): boolean;
+  getBrightness(): number;
+  keepScreenOn(enabled?: boolean): boolean;
+  mute(): boolean;
   gc(): DeviceHealthInfo;
 }
 
@@ -470,6 +594,7 @@ interface GestureAPI {
   longPress(x: number, y: number, durationMs?: number): boolean;
   swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): boolean;
   swipeNorm(nx1: number, ny1: number, nx2: number, ny2: number, durationMs?: number): boolean;
+  swipePath(points: Array<[number, number] | PointPt>, durationMs?: number): boolean;
   pressKey(key: "home" | "volumeUp" | "volumeDown" | "lock"): boolean;
   inputText(text: string): boolean;
 }
@@ -478,6 +603,7 @@ interface AppAPI {
   launch(bundleId: string): boolean;
   terminate(bundleId: string): boolean;
   currentBundleId(): string;
+  currentInfo(): { bundleId: string; name: string; pid: number };
   openURL(url: string): boolean;
 }
 
@@ -502,9 +628,19 @@ interface HttpResponse {
   error?: string;
 }
 
+interface HttpDownloadResult {
+  ok: boolean;
+  status: number;
+  path?: string;
+  bytes?: number;
+  error?: string;
+}
+
 interface HttpAPI {
   get(url: string, headers?: Record<string, string>, timeoutMs?: number): HttpResponse;
   postJSON(url: string, payload: any, headers?: Record<string, string>, timeoutMs?: number): HttpResponse;
+  /** 流式下载远程大文件（如视频/素材）到沙盒 `Documents/data/<saveRelPath>`，零内存膨胀 */
+  download(url: string, saveRelPath: string, timeoutMs?: number): HttpDownloadResult;
 }
 
 interface PiPAPI {
