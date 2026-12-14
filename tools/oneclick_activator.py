@@ -115,8 +115,34 @@ def http_json(port: int, method: str, path: str, body: Optional[dict] = None, ti
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _is_virtual_or_tun_ip(ip: str) -> bool:
+    return (
+        not ip
+        or ip.startswith("127.")
+        or ip.startswith("169.254.")
+        or ip.startswith("198.18.")
+        or ip.startswith("198.19.")
+        or ip.startswith("10.7.0.")
+    )
+
+
 def detect_pc_lan_ip_for_phone(phone_wifi_ip: str) -> str:
-    """根据手机 Wi-Fi 网段精准选择电脑同网段物理网卡 IP（免疫 WSL/VMware/Clash TUN 虚拟网卡干扰）"""
+    """根据手机 Wi-Fi 网段精准选择电脑物理网卡 IP（彻底免疫 Clash/Meta TUN 198.18.0.1 及 VMware/WSL 虚拟网卡干扰）"""
+    candidates: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = str(info[4][0])
+            if not _is_virtual_or_tun_ip(ip) and ip not in candidates:
+                candidates.append(ip)
+    except Exception:
+        pass
+
+    phone_prefix24 = ".".join(phone_wifi_ip.split(".")[:3]) + "." if phone_wifi_ip.count(".") == 3 else ""
+    if phone_prefix24:
+        for ip in candidates:
+            if ip.startswith(phone_prefix24):
+                return ip
+
     targets = []
     if phone_wifi_ip and phone_wifi_ip != "127.0.0.1":
         targets.append((phone_wifi_ip, 8900))
@@ -126,11 +152,16 @@ def detect_pc_lan_ip_for_phone(phone_wifi_ip: str) -> str:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.connect((host, port))
                 ip = s.getsockname()[0]
-                if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                if not _is_virtual_or_tun_ip(ip):
                     return ip
         except Exception:
             pass
-    return ""
+
+    # 过滤常见 VMware .1 宿主网关尾号，优先返回真实物理以太网/WLAN 地址
+    non_vm_gw = [ip for ip in candidates if not ip.endswith(".1")]
+    if non_vm_gw:
+        return non_vm_gw[0]
+    return candidates[0] if candidates else ""
 
 
 def ensure_local_relay_daemon(relay_port: int = RELAY_DEFAULT_PORT) -> bool:
@@ -422,8 +453,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
         print("\n========================================================")
         print(" 🎉 激活圆满成功！现在你可以直接【拔掉 USB 数据线】脱机运行脚本！")
         if wifi_ip and wifi_ip != "127.0.0.1":
-            tok_suffix = f"/?token={api_token}" if api_token else ""
-            print(f" 💻 局域网可视化 Web Studio : http://{wifi_ip}:8900{tok_suffix}")
+            print(f" 💻 局域网可视化 Web Studio : http://{wifi_ip}:8900")
         print(f" 🔌 USB 免局域网 Web Studio : http://127.0.0.1:{local_port}")
         print("========================================================")
 

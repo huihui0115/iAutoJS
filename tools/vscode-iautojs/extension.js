@@ -731,8 +731,7 @@ function activate(context) {
       if (st.wifiIP && st.wifiIP !== "127.0.0.1") {
         const wifiOk = await probeHttpStatus(st.wifiIP, httpPort, tok, 1200);
         if (wifiOk) {
-          const qs = tok ? `/?token=${encodeURIComponent(tok)}` : "";
-          vscode.env.openExternal(vscode.Uri.parse(`http://${st.wifiIP}:${httpPort}${qs}`));
+          vscode.env.openExternal(vscode.Uri.parse(`http://${st.wifiIP}:${httpPort}`));
           return;
         }
       }

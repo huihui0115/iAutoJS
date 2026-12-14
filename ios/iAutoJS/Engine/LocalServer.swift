@@ -426,7 +426,7 @@ final class LocalServer: ObservableObject {
         let path = rawRoute.removingPercentEncoding ?? rawRoute
         let query = parseQueryParams(rawPath)
 
-        // 1. 跨站恶意网页 CSRF 防御（拦截任何外部域名网页通过浏览器访问 127.0.0.1:8900 或局域网 IP）
+        // 跨站恶意网页 CSRF 防御（拦截任何外部域名网页通过浏览器跨域请求本地接口，局域网内浏览器直接打开 IP:8900 免口令秒进）
         if !Self.isSameOriginOrNonBrowser(headers: headers) {
             sendJSON(connection: connection, status: "403 Forbidden", object: ["ok": false, "error": "禁止跨站网页访问本地自动化接口"])
             return
@@ -437,46 +437,18 @@ final class LocalServer: ObservableObject {
             return
         }
 
-        // 2. 局域网 Wi-Fi 访问令牌校验（USB 本机 127.0.0.1 免密直通并自动同步令牌给电脑；Web Studio 首页 "/" 允许加载外壳后提示输入或携带令牌）
-        let expectedToken = currentAPIToken
-        var providedToken = headers["x-iauto-token"] ?? query["token"] ?? Self.extractCookieToken(headers["cookie"]) ?? ""
-        if providedToken.isEmpty, let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
-            providedToken = String(auth.dropFirst(7)).trimmingCharacters(in: .whitespaces)
-        }
-        let isAuthenticated = isLoopback || (!expectedToken.isEmpty && providedToken == expectedToken)
-
-        if !(method == "GET" && path == "/") && !isAuthenticated {
-            sendJSON(
-                connection: connection,
-                status: "401 Unauthorized",
-                object: [
-                    "ok": false,
-                    "error": "未授权的局域网请求：请先插一次 USB 自动同步访问令牌，或在手机『云控与日志』页查看 API 口令"
-                ]
-            )
-            return
-        }
-
         let jsonBody = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any]
 
         switch (method, path) {
         case ("GET", "/"):
-            var extraHeaders: [String] = []
-            if let qTok = query["token"], qTok == expectedToken {
-                extraHeaders.append("Set-Cookie: iauto_token=\(qTok); Path=/; HttpOnly; SameSite=Strict")
-            }
             sendResponse(
                 connection: connection,
                 status: "200 OK",
                 contentType: "text/html; charset=utf-8",
-                body: Data(Self.studioHTML.utf8),
-                extraHeaders: extraHeaders
+                body: Data(Self.studioHTML.utf8)
             )
         case ("GET", "/api/status"):
-            var st = controller.buildStatusDictionary()
-            if isAuthenticated {
-                st["apiToken"] = expectedToken
-            }
+            let st = controller.buildStatusDictionary()
             sendJSON(connection: connection, object: st)
         case ("GET", "/api/health"):
             sendJSON(connection: connection, object: ["ok": true, "health": MemoryAndDeviceMonitor.shared.healthDictionary()])
@@ -1432,50 +1404,6 @@ final class LocalServer: ObservableObject {
 
   <script>
     // 局域网安全访问令牌自动管理（USB 127.0.0.1 免密直通；局域网 Wi-Fi 支持 ?token= 自动绑定或首次弹窗输入记忆）
-    const __rawFetch = window.fetch.bind(window);
-    let __iautoToken = localStorage.getItem('iauto_api_token') || '';
-    (function initStudioAuth() {
-      try {
-        const sp = new URLSearchParams(window.location.search);
-        const urlTok = (sp.get('token') || '').trim();
-        if (urlTok) {
-          __iautoToken = urlTok;
-          localStorage.setItem('iauto_api_token', urlTok);
-          document.cookie = 'iauto_token=' + encodeURIComponent(urlTok) + '; path=/; SameSite=Strict';
-          sp.delete('token');
-          const cleanSearch = sp.toString();
-          history.replaceState(null, '', window.location.pathname + (cleanSearch ? '?' + cleanSearch : ''));
-        } else if (__iautoToken) {
-          document.cookie = 'iauto_token=' + encodeURIComponent(__iautoToken) + '; path=/; SameSite=Strict';
-        }
-      } catch (_) {}
-    })();
-
-    let __promptingToken = false;
-    window.fetch = async function(input, init) {
-      const opts = Object.assign({}, init || {});
-      const hdrs = new Headers(opts.headers || {});
-      if (__iautoToken && !hdrs.has('X-IAuto-Token')) {
-        hdrs.set('X-IAuto-Token', __iautoToken);
-      }
-      opts.headers = hdrs;
-      let resp = await __rawFetch(input, opts);
-      if (resp.status === 401 && !__promptingToken) {
-        __promptingToken = true;
-        const entered = (window.prompt('当前为局域网 Wi-Fi 连接，请输入手机端 iAutoJS『云控与日志』页显示的局域网 API 口令（插 USB 打开免输入）：', __iautoToken) || '').trim();
-        __promptingToken = false;
-        if (entered) {
-          __iautoToken = entered;
-          localStorage.setItem('iauto_api_token', entered);
-          document.cookie = 'iauto_token=' + encodeURIComponent(entered) + '; path=/; SameSite=Strict';
-          hdrs.set('X-IAuto-Token', entered);
-          opts.headers = hdrs;
-          resp = await __rawFetch(input, opts);
-        }
-      }
-      return resp;
-    };
-
     let deviceStatus = { widthPt: 0, heightPt: 0, scale: 3, loaded: false };
     let allNodes = [];
     let nodesByUid = {};
