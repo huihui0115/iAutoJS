@@ -2362,7 +2362,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         if (dev == nil) {
             return @{ @"ok": @NO, @"message": @"XCUIDevice.sharedDevice 不可用" };
         }
-        NSString *lower = [[buttonName ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlinesCharacterSet]] lowercaseString];
+        NSString *lower = [[buttonName ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
         if ([lower isEqualToString:@"lock"]) {
             SEL lockSel = NSSelectorFromString(@"pressLockButton");
             if ([dev respondsToSelector:lockSel]) {
