@@ -40,7 +40,12 @@ private enum JSArgs {
 
     static func int(at index: Int, default defaultValue: Int = 0) -> Int {
         guard let v = value(at: index) else { return defaultValue }
-        return Int(v.toInt32())
+        let d = v.toDouble()
+        if d.isNaN { return defaultValue }
+        if !d.isFinite { return d > 0 ? Int(Int32.max) : Int(Int32.min) }
+        if d >= Double(Int32.max) { return Int(Int32.max) }
+        if d <= Double(Int32.min) { return Int(Int32.min) }
+        return Int(d.rounded(.towardZero))
     }
 
     static func bool(at index: Int, default defaultValue: Bool = false) -> Bool {
@@ -83,8 +88,8 @@ struct JSExecutionPackageContext {
         return String(clean[..<idx])
     }
 
-    /// 兼容带/不带 .js 后缀、带/不带 src/ 前缀及目录 index.js 的内存模块查找
-    func resolveModuleCode(_ requestedPath: String) -> String? {
+    /// 兼容带/不带 .js 后缀、带/不带 src/ 前缀及目录 index.js 的内存模块查找，同时返回规范化命中路径供 require 缓存去重与子目录推导
+    func resolveModule(_ requestedPath: String) -> (resolvedPath: String, code: String)? {
         guard !inMemoryModules.isEmpty else { return nil }
         var clean = requestedPath.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\", with: "/")
@@ -117,17 +122,24 @@ struct JSExecutionPackageContext {
 
         for cand in candidates {
             if let hit = inMemoryModules[cand] {
-                return hit
+                return (cand, hit)
             }
         }
-        // 大小写不敏感兜底
-        let lowerMap = Dictionary(uniqueKeysWithValues: inMemoryModules.map { ($0.key.lowercased(), $0.value) })
+        // 大小写不敏感兜底，保留原始精确键名
+        var lowerMap: [String: (origKey: String, src: String)] = [:]
+        for (k, v) in inMemoryModules {
+            lowerMap[k.lowercased()] = (k, v)
+        }
         for cand in candidates {
             if let hit = lowerMap[cand.lowercased()] {
-                return hit
+                return (hit.origKey, hit.src)
             }
         }
         return nil
+    }
+
+    func resolveModuleCode(_ requestedPath: String) -> String? {
+        resolveModule(requestedPath)?.code
     }
 }
 
@@ -150,21 +162,63 @@ final class JSExecutionSession {
     weak var runtime: JSRuntime?
     let packageContext: JSExecutionPackageContext?
     let isChildThread: Bool
+    weak var rootSession: JSExecutionSession?
 
     private let lock = NSLock()
     private var _cancelled: Bool = false
+    private var cancelledReentryCount: Int = 0
     private var childSessions: [JSExecutionSession] = []
     private var accumulatedSleepMs: Int = 0
+    private var sessionSharedStore: [String: String] = [:]
 
     // 仅在所属 JSContext 执行线程内访问的弹窗守护规则
     private var watcherRules: [WatcherRule] = []
     private var isEvaluatingWatcher: Bool = false
     private var lastWatcherCheckTime = Date.distantPast
 
-    init(runtime: JSRuntime, packageContext: JSExecutionPackageContext? = nil, isChildThread: Bool = false) {
+    init(
+        runtime: JSRuntime,
+        packageContext: JSExecutionPackageContext? = nil,
+        isChildThread: Bool = false,
+        rootSession: JSExecutionSession? = nil
+    ) {
         self.runtime = runtime
         self.packageContext = packageContext
         self.isChildThread = isChildThread
+        self.rootSession = rootSession
+    }
+
+    var packageImagesDirectory: URL? {
+        packageContext?.packageDirURL?.appendingPathComponent("images", isDirectory: true)
+    }
+
+    private var effectiveRoot: JSExecutionSession {
+        rootSession ?? self
+    }
+
+    func setSharedValue(key: String, jsonValue: String?) {
+        let root = effectiveRoot
+        root.lock.lock()
+        if let v = jsonValue {
+            root.sessionSharedStore[key] = v
+        } else {
+            root.sessionSharedStore.removeValue(forKey: key)
+        }
+        root.lock.unlock()
+    }
+
+    func getSharedValue(key: String) -> String? {
+        let root = effectiveRoot
+        root.lock.lock()
+        defer { root.lock.unlock() }
+        return root.sessionSharedStore[key]
+    }
+
+    func clearSharedValues() {
+        let root = effectiveRoot
+        root.lock.lock()
+        root.sessionSharedStore.removeAll()
+        root.lock.unlock()
     }
 
     var driver: AutomationDriver {
@@ -243,10 +297,22 @@ final class JSExecutionSession {
         watcherRules.removeAll()
     }
 
-    /// 若当前会话已被用户请求停止，立即向当前 JSContext 注入取消异常以在 50ms 内原地刹停整个调用栈
+    /// 若当前会话已被用户请求停止，立即向当前 JSContext 注入取消异常；若业务脚本在死循环 try...catch 中恶意吞异常，自动施加 50ms 休眠压制 CPU
     @discardableResult
     func throwCancelledIfNeeded() -> Bool {
-        guard isCancelled else { return false }
+        lock.lock()
+        let cancelled = _cancelled
+        var reentry = 0
+        if cancelled {
+            cancelledReentryCount += 1
+            reentry = cancelledReentryCount
+        }
+        lock.unlock()
+        guard cancelled else { return false }
+
+        if reentry > 12 {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
         if let ctx = JSContext.current(), ctx.exception == nil {
             ctx.exception = JSValue(newErrorFromMessage: "__IAUTOJS_CANCELLED__", in: ctx)
         }
@@ -268,7 +334,8 @@ final class JSExecutionSession {
         defer { isEvaluatingWatcher = false }
 
         let mapper = CoordinateMapper.current()
-        let rawNodes = drv.snapshotNodes(maxDepth: 20, includeSpringBoard: true, visibleOnly: true)
+        let treeDepth = max(20, NodeSnapshotCache.shared.currentTreeOptions().maxDepth)
+        let rawNodes = drv.snapshotNodes(maxDepth: treeDepth, includeSpringBoard: true, visibleOnly: true)
         guard !rawNodes.isEmpty else { return 0 }
         let treeCtx = NodeTreeSnapshotContext(nodes: rawNodes)
 
@@ -285,16 +352,17 @@ final class JSExecutionSession {
         return hitCount
     }
 
-    /// 按 50ms 分片的可中断休眠，并在等待期间自动触发弹窗守护 + 7x24h 长循环周期性自动释放池与轻量 GC
+    /// 按 50ms 分片的可中断休眠，并在等待期间通过持久化 0.8s 节流器自动触发弹窗守护 + 7x24h 长循环轻量 GC
     func interruptibleSleep(ms: Int, allowWatchers: Bool = true) {
         let clamped = max(0, ms)
         var elapsed = 0
         while elapsed < clamped && !isCancelled {
-            if allowWatchers && !isChildThread && elapsed > 0 && elapsed % 600 == 0 {
+            if allowWatchers && !isChildThread && clamped >= 80 {
                 autoreleasepool {
                     _ = evaluateWatchersIfNeeded(force: false)
                 }
             }
+            if isCancelled { break }
             let chunk = min(50, clamped - elapsed)
             Thread.sleep(forTimeInterval: Double(chunk) / 1000.0)
             elapsed += chunk
@@ -380,7 +448,7 @@ final class JSExecutionSession {
     }
 
     func click() -> Bool {
-        guard let session = session else { return false }
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
         let jitter = abs(JSArgs.double(at: 0, default: 0.0))
         let dx = jitter > 0 ? Double.random(in: -jitter...jitter) : 0.0
         let dy = jitter > 0 ? Double.random(in: -jitter...jitter) : 0.0
@@ -388,24 +456,27 @@ final class JSExecutionSession {
     }
 
     func longClick() -> Bool {
-        guard let session = session else { return false }
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
         let ms = max(200, JSArgs.int(at: 0, default: 800))
         return session.driver.tap(x: node.bounds.centerX, y: node.bounds.centerY, durationMs: ms)
     }
 
     func performClick() -> Bool {
-        session?.driver.performSemanticClick(nodeUid: node.uid) ?? false
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
+        return session.driver.performSemanticClick(nodeUid: node.uid)
     }
 
     func setText(_ input: String) -> Bool {
-        guard let session = session else { return false }
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
         _ = session.driver.tap(x: node.bounds.centerX, y: node.bounds.centerY, durationMs: 40)
         session.interruptibleSleep(ms: 250, allowWatchers: false)
+        if session.throwCancelledIfNeeded() { return false }
         return session.driver.inputText(input)
     }
 
     func ocr() -> [[String: Any]] {
-        VisionEngine.recognizeText(regionPt: node.bounds).map { $0.toDictionary() }
+        if session?.throwCancelledIfNeeded() == true { return [] }
+        return VisionEngine.recognizeText(regionPt: node.bounds).map { $0.toDictionary() }
     }
 }
 
@@ -574,7 +645,7 @@ final class JSExecutionSession {
     }
 
     private func matchRawList() -> [JSNodeObject] {
-        guard let session = session else { return [] }
+        guard let session = session, !session.throwCancelledIfNeeded() else { return [] }
         return autoreleasepool {
             let mapper = CoordinateMapper.current()
             let raw = session.driver.snapshotNodes(
@@ -661,46 +732,52 @@ final class JSExecutionSession {
     init(session: JSExecutionSession) { self.session = session }
 
     func tap() -> Bool {
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
         let x = JSArgs.double(at: 0)
         let y = JSArgs.double(at: 1)
         let ms = max(10, JSArgs.int(at: 2, default: 40))
-        return session?.driver.tap(x: x, y: y, durationMs: ms) ?? false
+        return session.driver.tap(x: x, y: y, durationMs: ms)
     }
 
     func tapNorm() -> Bool {
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
         let nx = JSArgs.double(at: 0)
         let ny = JSArgs.double(at: 1)
         let ms = max(10, JSArgs.int(at: 2, default: 40))
         let pt = CoordinateMapper.current().normToPt(nx: nx, ny: ny)
-        return session?.driver.tap(x: Double(pt.x), y: Double(pt.y), durationMs: ms) ?? false
+        return session.driver.tap(x: Double(pt.x), y: Double(pt.y), durationMs: ms)
     }
 
     func longPress() -> Bool {
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
         let x = JSArgs.double(at: 0)
         let y = JSArgs.double(at: 1)
         let ms = max(200, JSArgs.int(at: 2, default: 800))
-        return session?.driver.tap(x: x, y: y, durationMs: ms) ?? false
+        return session.driver.tap(x: x, y: y, durationMs: ms)
     }
 
     func swipe() -> Bool {
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
         let x1 = JSArgs.double(at: 0)
         let y1 = JSArgs.double(at: 1)
         let x2 = JSArgs.double(at: 2)
         let y2 = JSArgs.double(at: 3)
         let ms = max(50, JSArgs.int(at: 4, default: 350))
-        return session?.driver.swipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: ms) ?? false
+        return session.driver.swipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: ms)
     }
 
     func swipeNorm() -> Bool {
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
         let mapper = CoordinateMapper.current()
         let p1 = mapper.normToPt(nx: JSArgs.double(at: 0), ny: JSArgs.double(at: 1))
         let p2 = mapper.normToPt(nx: JSArgs.double(at: 2), ny: JSArgs.double(at: 3))
         let ms = max(50, JSArgs.int(at: 4, default: 350))
-        return session?.driver.swipe(x1: Double(p1.x), y1: Double(p1.y), x2: Double(p2.x), y2: Double(p2.y), durationMs: ms) ?? false
+        return session.driver.swipe(x1: Double(p1.x), y1: Double(p1.y), x2: Double(p2.x), y2: Double(p2.y), durationMs: ms)
     }
 
-    /// JS 调用: gesture.swipePath([[x1, y1], [x2, y2], ...], durationMs?)
+    /// JS 调用: gesture.swipePath([[x1, y1, pauseMs?], [x2, y2], ...], durationMs?)
     func swipePath() -> Bool {
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
         guard let arrVal = JSArgs.value(at: 0), arrVal.isArray, let rawList = arrVal.toArray() else {
             return false
         }
@@ -710,24 +787,34 @@ final class JSExecutionSession {
             if let pair = elem as? [Any], pair.count >= 2,
                let x = (pair[0] as? NSNumber)?.doubleValue,
                let y = (pair[1] as? NSNumber)?.doubleValue {
-                points.append([x, y])
+                if pair.count >= 3, let pause = (pair[2] as? NSNumber)?.doubleValue, pause > 0 {
+                    points.append([x, y, pause])
+                } else {
+                    points.append([x, y])
+                }
             } else if let dict = elem as? [String: Any],
                       let x = (dict["x"] as? NSNumber)?.doubleValue,
                       let y = (dict["y"] as? NSNumber)?.doubleValue {
-                points.append([x, y])
+                if let pause = (dict["pauseMs"] as? NSNumber)?.doubleValue, pause > 0 {
+                    points.append([x, y, pause])
+                } else {
+                    points.append([x, y])
+                }
             }
         }
         guard points.count >= 2 else { return false }
         let ms = max(60, JSArgs.int(at: 1, default: 550))
-        return session?.driver.swipePath(points: points, durationMs: ms) ?? false
+        return session.driver.swipePath(points: points, durationMs: ms)
     }
 
     func pressKey(_ key: String) -> Bool {
-        session?.driver.pressKey(key) ?? false
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
+        return session.driver.pressKey(key)
     }
 
     func inputText(_ text: String) -> Bool {
-        session?.driver.inputText(text) ?? false
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
+        return session.driver.inputText(text)
     }
 }
 
@@ -745,11 +832,26 @@ final class JSExecutionSession {
     private weak var session: JSExecutionSession?
     init(session: JSExecutionSession) { self.session = session }
 
-    func launch(_ bundleId: String) -> Bool { session?.driver.launchApp(bundleId: bundleId) ?? false }
-    func terminate(_ bundleId: String) -> Bool { session?.driver.terminateApp(bundleId: bundleId) ?? false }
-    func currentBundleId() -> String { session?.driver.currentBundleId() ?? "" }
-    func currentInfo() -> [String: Any] { session?.driver.currentAppInfo() ?? [:] }
-    func openURL(_ url: String) -> Bool { session?.driver.openURL(url) ?? false }
+    func launch(_ bundleId: String) -> Bool {
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
+        return session.driver.launchApp(bundleId: bundleId)
+    }
+    func terminate(_ bundleId: String) -> Bool {
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
+        return session.driver.terminateApp(bundleId: bundleId)
+    }
+    func currentBundleId() -> String {
+        if session?.throwCancelledIfNeeded() == true { return "" }
+        return session?.driver.currentBundleId() ?? ""
+    }
+    func currentInfo() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return [:] }
+        return session?.driver.currentAppInfo() ?? [:]
+    }
+    func openURL(_ url: String) -> Bool {
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
+        return session.driver.openURL(url)
+    }
 }
 
 // MARK: - 5. Apple Vision 硬件加速 OCR 桥接 (ocr)
@@ -797,6 +899,7 @@ final class JSExecutionSession {
 
     /// JS 调用: ocr.recognize(regionOrOptions?)
     func recognize() -> [[String: Any]] {
+        if session?.throwCancelledIfNeeded() == true { return [] }
         let opts = parseOCROptions(from: JSArgs.value(at: 0))
         return VisionEngine.recognizeText(
             regionPt: opts.region,
@@ -880,6 +983,8 @@ final class JSExecutionSession {
 }
 
 @objc final class JSImagesBridge: NSObject, JSImagesExport {
+    private weak var session: JSExecutionSession?
+    init(session: JSExecutionSession? = nil) { self.session = session }
     private func parseColorOptions(from jsOpt: JSValue?) -> (NodeRect?, Double, Int) {
         guard let opt = jsOpt, opt.isObject else {
             return (nil, 0.92, 2)
@@ -953,10 +1058,12 @@ final class JSExecutionSession {
     }
 
     func getColor() -> String {
-        VisionEngine.getColorAtPt(x: JSArgs.double(at: 0), y: JSArgs.double(at: 1))
+        if session?.throwCancelledIfNeeded() == true { return "" }
+        return VisionEngine.getColorAtPt(x: JSArgs.double(at: 0), y: JSArgs.double(at: 1))
     }
 
     func matchColor() -> Bool {
+        if session?.throwCancelledIfNeeded() == true { return false }
         let x = JSArgs.double(at: 0)
         let y = JSArgs.double(at: 1)
         let hex = JSArgs.string(at: 2)
@@ -965,6 +1072,7 @@ final class JSExecutionSession {
     }
 
     func findColor() -> [String: Double]? {
+        if session?.throwCancelledIfNeeded() == true { return nil }
         let hex = JSArgs.string(at: 0)
         let (region, sim, step) = parseColorOptions(from: JSArgs.value(at: 1))
         guard let pt = VisionEngine.findMultiColor(
@@ -980,6 +1088,7 @@ final class JSExecutionSession {
     }
 
     func findMultiColor() -> [String: Double]? {
+        if session?.throwCancelledIfNeeded() == true { return nil }
         let firstHex = JSArgs.string(at: 0)
         var parsedOffsets: [(Double, Double, String)] = []
         if let offVal = JSArgs.value(at: 1), offVal.isArray, let rawArr = offVal.toArray() {
@@ -1006,6 +1115,7 @@ final class JSExecutionSession {
 
     /// JS 调用: images.findImage(templatePath, options?)
     func findImage() -> [String: Any]? {
+        if session?.throwCancelledIfNeeded() == true { return nil }
         let tpl = JSArgs.string(at: 0)
         guard !tpl.isEmpty else { return nil }
         let opts = parseTemplateOptions(from: JSArgs.value(at: 1))
@@ -1021,6 +1131,7 @@ final class JSExecutionSession {
 
     /// JS 调用: images.findAllImages(templatePath, options?)
     func findAllImages() -> [[String: Any]] {
+        if session?.throwCancelledIfNeeded() == true { return [] }
         let tpl = JSArgs.string(at: 0)
         guard !tpl.isEmpty else { return [] }
         let opts = parseTemplateOptions(from: JSArgs.value(at: 1))
@@ -1036,6 +1147,7 @@ final class JSExecutionSession {
 
     /// JS 调用: images.screenshot(savePath?, region?, quality?)
     func screenshot() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["ok": false, "error": "cancelled"] }
         let path = JSArgs.optString(at: 0)
         let region = JSArgs.rect(from: JSArgs.value(at: 1))
         let quality = JSArgs.double(at: 2, default: 0.85)
@@ -1149,14 +1261,29 @@ struct WatcherRule {
 }
 
 @objc final class JSHttpBridge: NSObject, JSHttpExport {
+    private weak var session: JSExecutionSession?
+    init(session: JSExecutionSession? = nil) { self.session = session }
+
+    private static func parseHeaders(_ jsVal: JSValue?) -> [String: String] {
+        guard let v = jsVal, v.isObject, let rawDict = v.toDictionary() else { return [:] }
+        var out: [String: String] = [:]
+        for (k, val) in rawDict {
+            if val is NSNull { continue }
+            out[String(describing: k)] = String(describing: val)
+        }
+        return out
+    }
+
     func get() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["status": 0, "ok": false, "body": "", "error": "cancelled"] }
         let urlStr = JSArgs.string(at: 0)
-        let headers = (JSArgs.value(at: 1)?.toDictionary() as? [String: String]) ?? [:]
+        let headers = Self.parseHeaders(JSArgs.value(at: 1))
         let timeoutMs = max(500, JSArgs.int(at: 2, default: 10000))
         return performRequest(urlStr: urlStr, method: "GET", body: nil, headers: headers, timeoutMs: timeoutMs)
     }
 
     func postJSON() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["status": 0, "ok": false, "body": "", "error": "cancelled"] }
         let urlStr = JSArgs.string(at: 0)
         var jsonData: Data?
         if let payloadVal = JSArgs.value(at: 1) {
@@ -1166,17 +1293,21 @@ struct WatcherRule {
                 jsonData = try? JSONSerialization.data(withJSONObject: obj, options: [])
             }
         }
-        var headers = (JSArgs.value(at: 2)?.toDictionary() as? [String: String]) ?? [:]
-        if headers["Content-Type"] == nil {
+        var headers = Self.parseHeaders(JSArgs.value(at: 2))
+        let hasCT = headers.keys.contains { $0.lowercased() == "content-type" }
+        if !hasCT {
             headers["Content-Type"] = "application/json; charset=utf-8"
         }
         let timeoutMs = max(500, JSArgs.int(at: 3, default: 10000))
         return performRequest(urlStr: urlStr, method: "POST", body: jsonData, headers: headers, timeoutMs: timeoutMs)
     }
 
-    /// 流式下载远程文件到沙盒 Documents/data/<saveRelPath>（零内存膨胀，保护苹果 7 2GB RAM）
+    /// 流式下载远程文件到沙盒 Documents/data/<saveRelPath>（零内存膨胀，支持 80ms 极速停止响应，保护苹果 7 2GB RAM）
     /// JS 调用: http.download(url, saveRelPath, timeoutMs?)
     func download() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true {
+            return ["ok": false, "status": 0, "error": "cancelled"]
+        }
         let urlStr = JSArgs.string(at: 0)
         let saveRelPath = JSArgs.string(at: 1)
         let timeoutMs = max(1000, JSArgs.int(at: 2, default: 60_000))
@@ -1209,16 +1340,18 @@ struct WatcherRule {
             } else if !(200...299).contains(statusCode) && statusCode != 0 {
                 errMsg = "HTTP 状态码异常: \(statusCode)"
             } else if let tmpURL = tmpURL {
-                do {
-                    try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    if FileManager.default.fileExists(atPath: destURL.path) {
-                        try FileManager.default.removeItem(at: destURL)
+                JSFileSystemBridge.withFileLock {
+                    do {
+                        try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if FileManager.default.fileExists(atPath: destURL.path) {
+                            try FileManager.default.removeItem(at: destURL)
+                        }
+                        try FileManager.default.moveItem(at: tmpURL, to: destURL)
+                        let attrs = try? FileManager.default.attributesOfItem(atPath: destURL.path)
+                        savedBytes = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+                    } catch {
+                        errMsg = "保存文件失败: \(error.localizedDescription)"
                     }
-                    try FileManager.default.moveItem(at: tmpURL, to: destURL)
-                    let attrs = try? FileManager.default.attributesOfItem(atPath: destURL.path)
-                    savedBytes = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-                } catch {
-                    errMsg = "保存文件失败: \(error.localizedDescription)"
                 }
             } else {
                 errMsg = "未收到下载文件数据"
@@ -1228,7 +1361,19 @@ struct WatcherRule {
         }
         task.resume()
 
-        if sem.wait(timeout: .now() + Double(timeoutMs) / 1000.0 + 1.0) == .timedOut {
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(timeoutMs) / 1000.0 + 1.0
+        var finished = false
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if session?.throwCancelledIfNeeded() == true {
+                task.cancel()
+                return ["ok": false, "status": 0, "path": saveRelPath, "bytes": 0, "error": "cancelled"]
+            }
+            if sem.wait(timeout: .now() + 0.08) == .success {
+                finished = true
+                break
+            }
+        }
+        if !finished {
             task.cancel()
             lock.lock()
             if errMsg.isEmpty {
@@ -1284,7 +1429,9 @@ struct WatcherRule {
                 statusCode = httpResp.statusCode
             }
             if let data = data {
-                respBody = String(data: data, encoding: .utf8) ?? ""
+                respBody = String(data: data, encoding: .utf8)
+                    ?? String(data: data, encoding: .isoLatin1)
+                    ?? ""
             }
             if let err = err {
                 errMsg = err.localizedDescription
@@ -1294,7 +1441,19 @@ struct WatcherRule {
         }
         task.resume()
 
-        if sem.wait(timeout: .now() + Double(timeoutMs) / 1000.0 + 0.5) == .timedOut {
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(timeoutMs) / 1000.0 + 0.5
+        var finished = false
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if session?.throwCancelledIfNeeded() == true {
+                task.cancel()
+                return ["status": 0, "ok": false, "body": "", "error": "cancelled"]
+            }
+            if sem.wait(timeout: .now() + 0.08) == .success {
+                finished = true
+                break
+            }
+        }
+        if !finished {
             task.cancel()
             lock.lock()
             if errMsg.isEmpty {
@@ -1406,8 +1565,7 @@ struct WatcherRule {
 }
 
 @objc final class JSThreadsNativeBridge: NSObject, JSThreadsNativeExport {
-    private static let sharedLock = NSLock()
-    private static var sharedStore: [String: String] = [:]
+    private static let idLock = NSLock()
     private static var nextThreadId: Int = 1
 
     private weak var session: JSExecutionSession?
@@ -1418,34 +1576,34 @@ struct WatcherRule {
         self.runtime = runtime
     }
 
-    static func resetSharedMemory() {
-        sharedLock.lock()
-        sharedStore.removeAll()
-        sharedLock.unlock()
-    }
-
     func startSource(_ fnSource: String) -> JSThreadHandle? {
         guard let parentSession = session,
               let runtime = runtime,
-              !parentSession.isCancelled else { return nil }
+              !parentSession.throwCancelledIfNeeded() else { return nil }
         let trimmed = fnSource.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        Self.sharedLock.lock()
+        Self.idLock.lock()
         let tid = Self.nextThreadId
         Self.nextThreadId += 1
-        Self.sharedLock.unlock()
+        Self.idLock.unlock()
 
+        let rootRef = parentSession.rootSession ?? parentSession
         let childSession = JSExecutionSession(
             runtime: runtime,
             packageContext: parentSession.packageContext,
-            isChildThread: true
+            isChildThread: true,
+            rootSession: rootRef
         )
         parentSession.registerChildSession(childSession)
         let handle = JSThreadHandle(id: tid, childSession: childSession, parentSession: parentSession)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak runtime, weak parentSession] in
+            VisionEngine.bindCurrentThreadPackageImagesDirectory(childSession.packageImagesDirectory)
             defer {
+                VisionEngine.bindCurrentThreadPackageImagesDirectory(nil)
+                VisionEngine.resetAllScreenLocks()
+                NodeSnapshotCache.shared.resetAllLocks()
                 parentSession?.unregisterChildSession(childSession)
                 handle.markFinished()
             }
@@ -1475,27 +1633,21 @@ struct WatcherRule {
     }
 
     func setSharedRaw() {
+        if session?.throwCancelledIfNeeded() == true { return }
         let key = JSArgs.string(at: 0)
         guard !key.isEmpty else { return }
         let jsonStr = JSArgs.optString(at: 1)
-        Self.sharedLock.lock()
-        if let jsonStr = jsonStr {
-            Self.sharedStore[key] = jsonStr
-        } else {
-            Self.sharedStore.removeValue(forKey: key)
-        }
-        Self.sharedLock.unlock()
+        session?.setSharedValue(key: key, jsonValue: jsonStr)
     }
 
     func getSharedRaw(_ key: String) -> String? {
+        if session?.throwCancelledIfNeeded() == true { return nil }
         guard !key.isEmpty else { return nil }
-        Self.sharedLock.lock()
-        defer { Self.sharedLock.unlock() }
-        return Self.sharedStore[key]
+        return session?.getSharedValue(key: key)
     }
 
     func clearShared() {
-        Self.resetSharedMemory()
+        session?.clearSharedValues()
     }
 
     func stopAll() {
@@ -1607,9 +1759,8 @@ final class JSRuntime: ObservableObject {
         activeMainSession = session
         stateLock.unlock()
 
-        JSThreadsNativeBridge.resetSharedMemory()
-        if let pkgDir = packageContext?.packageDirURL {
-            VisionEngine.activePackageImagesDirectory = pkgDir.appendingPathComponent("images", isDirectory: true)
+        if let pkgImgDir = session.packageImagesDirectory {
+            VisionEngine.activePackageImagesDirectory = pkgImgDir
             VisionEngine.clearCaches()
         } else {
             VisionEngine.activePackageImagesDirectory = nil
@@ -1625,8 +1776,10 @@ final class JSRuntime: ObservableObject {
         queue.async { [weak self] in
             guard let self = self else { return }
             var uncaughtError: String?
+            VisionEngine.bindCurrentThreadPackageImagesDirectory(session.packageImagesDirectory)
 
             defer {
+                VisionEngine.bindCurrentThreadPackageImagesDirectory(nil)
                 session.cancelAllChildren()
                 session.clearWatcherRules()
                 NodeSnapshotCache.shared.resetAllLocks()
@@ -1704,7 +1857,8 @@ final class JSRuntime: ObservableObject {
     }
 
     fileprivate func injectGlobals(into context: JSContext, session: JSExecutionSession) {
-        let logBlock: @convention(block) () -> Void = {
+        let logBlock: @convention(block) () -> Void = { [weak session] in
+            if session?.throwCancelledIfNeeded() == true { return }
             let line = JSArgs.all().map { $0.toString() ?? "undefined" }.joined(separator: " ")
             LogStore.shared.js(line)
         }
@@ -1730,6 +1884,9 @@ final class JSRuntime: ObservableObject {
         // 零 main.sync 读取设备屏幕、机型与硬件指标
         let snap = DeviceMetricsCache.shared.snapshot
         let mapper = CoordinateMapper(screenWidthPt: snap.widthPt, screenHeightPt: snap.heightPt, scale: snap.scale)
+        let hostAppName = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String)
+            ?? (Bundle.main.infoDictionary?["CFBundleName"] as? String)
+            ?? "iAutoJS"
         let deviceDict: [String: Any] = [
             "model": snap.model,
             "modelName": snap.humanModelName,
@@ -1746,6 +1903,8 @@ final class JSRuntime: ObservableObject {
             "pixelWidth": mapper.pixelWidth,
             "pixelHeight": mapper.pixelHeight,
             "pid": Int(SelfRunnerBridge.currentProcessID()),
+            "appBundleId": Bundle.main.bundleIdentifier ?? "com.iautojs.runner",
+            "appName": hostAppName,
             "driverActive": driver.isActive
         ]
         context.setObject(deviceDict, forKeyedSubscript: "device" as NSString)
@@ -1838,8 +1997,8 @@ final class JSRuntime: ObservableObject {
             }
             return [
                 "ok": true,
-                "audio": ka.isBackgroundAudioActive,
-                "location": ka.isLocationKeepAliveActive
+                "audio": ka.isAudioKeepAliveEffective,
+                "location": ka.isLocationKeepAliveEffective
             ]
         }
         context.setObject(keepAliveBlock, forKeyedSubscript: "__setKeepAlive" as NSString)
@@ -1896,11 +2055,14 @@ final class JSRuntime: ObservableObject {
         context.setObject(uiCfgBlock, forKeyedSubscript: "__getUIConfig" as NSString)
 
         let fsBridge = JSFileSystemBridge(scriptStore: scriptStore)
-        let readModBlock: @convention(block) (String) -> String? = { [weak session] modPath in
-            if let memHit = session?.packageContext?.resolveModuleCode(modPath) {
-                return memHit
+        let readModBlock: @convention(block) (String) -> [String: String]? = { [weak session] modPath in
+            if let memHit = session?.packageContext?.resolveModule(modPath) {
+                return ["resolvedPath": memHit.resolvedPath, "code": memHit.code]
             }
-            return fsBridge.readScript(modPath)
+            if let diskCode = fsBridge.readScript(modPath) {
+                return ["resolvedPath": modPath, "code": diskCode]
+            }
+            return nil
         }
         context.setObject(readModBlock, forKeyedSubscript: "__readModuleScript" as NSString)
 
@@ -1918,7 +2080,8 @@ final class JSRuntime: ObservableObject {
         }
         context.setObject(cloudReportBlock, forKeyedSubscript: "__cloudReport" as NSString)
 
-        let requestHumanBlock: @convention(block) () -> Bool = { [weak self] in
+        let requestHumanBlock: @convention(block) () -> Bool = { [weak self, weak session] in
+            if session?.throwCancelledIfNeeded() == true { return false }
             guard let self = self, let cloud = self.cloudAgent else { return false }
             let reason = JSArgs.string(at: 0, default: "请求人工处理验证码")
             let timeoutMs = JSArgs.int(at: 1, default: 300_000)
@@ -1926,15 +2089,20 @@ final class JSRuntime: ObservableObject {
         }
         context.setObject(requestHumanBlock, forKeyedSubscript: "__requestHuman" as NSString)
 
+        let sysBridge = JSSystemBridge()
+        sysBridge.isCancelledCheck = { [weak session] in
+            session?.throwCancelledIfNeeded() ?? false
+        }
+
         context.setObject(JSGestureBridge(session: session), forKeyedSubscript: "gesture" as NSString)
         context.setObject(JSAppBridge(session: session), forKeyedSubscript: "app" as NSString)
         context.setObject(JSOCRBridge(session: session), forKeyedSubscript: "ocr" as NSString)
-        context.setObject(JSImagesBridge(), forKeyedSubscript: "images" as NSString)
+        context.setObject(JSImagesBridge(session: session), forKeyedSubscript: "images" as NSString)
         context.setObject(JSWatcherBridge(session: session), forKeyedSubscript: "watcher" as NSString)
         context.setObject(JSStorageBridge(), forKeyedSubscript: "storage" as NSString)
-        context.setObject(JSHttpBridge(), forKeyedSubscript: "http" as NSString)
+        context.setObject(JSHttpBridge(session: session), forKeyedSubscript: "http" as NSString)
         context.setObject(JSPiPBridge(runtime: self), forKeyedSubscript: "pip" as NSString)
-        context.setObject(JSSystemBridge(), forKeyedSubscript: "sys" as NSString)
+        context.setObject(sysBridge, forKeyedSubscript: "sys" as NSString)
         context.setObject(JSCryptoBridge(), forKeyedSubscript: "crypto" as NSString)
         context.setObject(JSThreadsNativeBridge(session: session, runtime: self), forKeyedSubscript: "__threadsNative" as NSString)
         context.setObject(fsBridge, forKeyedSubscript: "__fsNative" as NSString)
@@ -1949,6 +2117,9 @@ final class JSRuntime: ObservableObject {
         session: JSExecutionSession?,
         runtime: JSRuntime?
     ) -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true {
+            return ["confirmed": false, "text": ""]
+        }
         let lock = NSLock()
         var finished = false
         var confirmed = false

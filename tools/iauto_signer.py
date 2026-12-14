@@ -142,6 +142,7 @@ def parse_mobileprovision(path: Path) -> Dict[str, Any]:
     bundle_id = app_id_full[len(prefix) :] if app_id_full.startswith(prefix) else app_id_full
     net_ext = ent.get("com.apple.developer.networking.networkextension") or []
     vpn_api = ent.get("com.apple.developer.networking.vpn.api") or []
+    dev_certs_der = [bytes(c) for c in (data.get("DeveloperCertificates") or []) if isinstance(c, (bytes, bytearray))]
     return {
         "path": path,
         "name": str(data.get("Name") or path.name),
@@ -156,6 +157,7 @@ def parse_mobileprovision(path: Path) -> Dict[str, Any]:
         "creationDate": data.get("CreationDate") or datetime.datetime.min,
         "expirationDate": data.get("ExpirationDate") or datetime.datetime.max,
         "provisionedDevices": data.get("ProvisionedDevices") or [],
+        "developerCerts": dev_certs_der,
     }
 
 
@@ -174,6 +176,8 @@ def select_main_and_tunnel_profiles() -> Tuple[Dict[str, Any], Dict[str, Any]]:
     for pf in prov_files:
         info = parse_mobileprovision(pf)
         bid = info["bundleId"]
+        if "*" in bid:
+            continue
         if bid not in parsed_by_bid or info["creationDate"] > parsed_by_bid[bid]["creationDate"]:
             parsed_by_bid[bid] = info
 
@@ -217,7 +221,40 @@ def select_main_and_tunnel_profiles() -> Tuple[Dict[str, Any], Dict[str, Any]]:
             "请在苹果后台 Identifiers 点开该插件 ID，勾选 **【Network Extensions】** 保存后，重新编辑下载该描述文件。"
         )
 
+    now_utc_naive = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    for tag, prof in (("主程序", main_prof), ("内置回环插件", ext_prof)):
+        exp = prof["expirationDate"]
+        exp_naive = exp.astimezone(datetime.timezone.utc).replace(tzinfo=None) if getattr(exp, "tzinfo", None) else exp
+        if exp_naive <= now_utc_naive:
+            raise RuntimeError(
+                f"❌ {tag}描述文件 [{prof['name']}] 已于 {exp} 过期！请在苹果开发者后台重新生成并下载描述文件。"
+            )
+
     return main_prof, ext_prof
+
+
+def verify_p12_matches_profiles(p12_path: Path, p12_pass: str, main_prof: Dict[str, Any], ext_prof: Dict[str, Any]) -> None:
+    """预检 .p12 签名证书是否包含在主程序与插件两份描述文件的 DeveloperCertificates 列表中"""
+    _, cert, _ = pkcs12.load_key_and_certificates(
+        p12_path.read_bytes(),
+        p12_pass.encode("utf-8") if p12_pass else None,
+    )
+    if cert is None:
+        raise RuntimeError(f"证书文件 {p12_path.name} 中未包含有效的 X.509 证书")
+    cert_der = cert.public_bytes(serialization.Encoding.DER)
+    now_utc_naive = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    not_after = getattr(cert, "not_valid_after_utc", None)
+    not_after_naive = not_after.replace(tzinfo=None) if not_after is not None else cert.not_valid_after
+    if not_after_naive <= now_utc_naive:
+        raise RuntimeError(f"❌ 开发者证书 [{p12_path.name}] 已于 {not_after_naive} 过期！")
+
+    for tag, prof in (("主程序", main_prof), ("内置回环插件", ext_prof)):
+        allowed_ders = prof.get("developerCerts") or []
+        if allowed_ders and cert_der not in allowed_ders:
+            raise RuntimeError(
+                f"❌ 当前证书 [{p12_path.name}] 未勾选进{tag}描述文件 [{prof['name']}] 中！\n"
+                "请在苹果开发者后台 Profiles 编辑该描述文件，勾选当前开发证书后重新下载放入 certs/ 目录。"
+            )
 
 
 def locate_zsign() -> Path:
@@ -285,6 +322,7 @@ async def sign_install_and_activate(
     print("[1/4] 正在校验开发者证书与双通道描述文件权限...")
     p12_path, real_pass = resolve_or_build_p12(p12_pass)
     main_prof, ext_prof = select_main_and_tunnel_profiles()
+    verify_p12_matches_profiles(p12_path, real_pass, main_prof, ext_prof)
     print(f"      ✓ 主包描述文件: {main_prof['bundleId']} (有效期至 {main_prof['expirationDate']})")
     print(f"      ✓ 插件描述文件: {ext_prof['bundleId']} (PacketTunnel=True, get-task-allow=True)")
 
@@ -306,11 +344,12 @@ async def sign_install_and_activate(
     usb_devs = [d for d in devs if d.is_usb]
     udid = (usb_devs[0] if usb_devs else devs[0]).serial
 
-    if main_prof["provisionedDevices"] and udid not in main_prof["provisionedDevices"]:
-        raise RuntimeError(
-            f"❌ 当前连接的手机 UDID ({udid}) 尚未勾选进描述文件 [{main_prof['name']}] 中！\n"
-            "请在苹果开发者后台 Devices 添加该 UDID，并在 Profiles 编辑勾选该设备后重新下载描述文件。"
-        )
+    for tag, prof in (("主程序", main_prof), ("内置回环插件", ext_prof)):
+        if prof["provisionedDevices"] and udid not in prof["provisionedDevices"]:
+            raise RuntimeError(
+                f"❌ 当前连接的手机 UDID ({udid}) 尚未勾选进{tag}描述文件 [{prof['name']}] 中！\n"
+                "请在苹果开发者后台 Devices 添加该 UDID，并在两个 Profiles 中均编辑勾选该设备后重新下载描述文件。"
+            )
 
     # 覆盖安装前先将前台切至系统设置释放旧进程调试态文件锁，避免 iOS 17-27 installd 挂起等待
     try:

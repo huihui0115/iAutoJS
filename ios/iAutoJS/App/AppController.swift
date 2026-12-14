@@ -198,12 +198,15 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
     /// 任意线程 100% 零 DispatchQueue.main.sync 阻塞生成完整状态快照
     func buildStatusDictionary() -> [String: Any] {
         let snap = DeviceMetricsCache.shared.snapshot
-        let mapper = CoordinateMapper(screenWidthPt: snap.widthPt, screenHeightPt: snap.heightPt, scale: snap.scale)
+        let mapper = CoordinateMapper.current()
         let drv = jsRuntime.driver
         let vpnInfo = SelfRunnerBridge.detectVPNStatus()
+        let fgInfo = SelfRunnerBridge.foregroundApplicationInfo()
+        let fgBundleId = (fgInfo["bundleId"] as? String) ?? ""
 
         return [
             "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0",
+            "buildNumber": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "19",
             "bundleId": Bundle.main.bundleIdentifier ?? "",
             "pid": Int(SelfRunnerBridge.currentProcessID()),
             "model": snap.model,
@@ -226,14 +229,14 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
             "driverActive": drv.isActive,
             "jsRunning": jsRuntime.isRunning,
             "activeScriptName": jsRuntime.activeScriptName,
-            "installedPackages": packageStore.packages.map { $0.toDictionary() },
+            "installedPackages": packageStore.packagesSnapshot().map { $0.toDictionary() },
             "packageServerURL": packageStore.packageServerBaseURL,
             "keepAliveActive": keepAliveManager.isBackgroundAudioActive,
             "locationKeepAliveActive": keepAliveManager.isLocationKeepAliveActive,
             "pipActive": keepAliveManager.isPiPActive,
             "pipStatus": keepAliveManager.statusBanner,
-            "foregroundApp": SelfRunnerBridge.foregroundApplicationSummary(),
-            "foregroundAppInfo": SelfRunnerBridge.foregroundApplicationInfo(),
+            "foregroundApp": fgBundleId,
+            "foregroundAppInfo": fgInfo,
             "health": MemoryAndDeviceMonitor.shared.healthDictionary(),
             "cloud": cloudAgent.statusDictionary(),
             "pairing": pairingController.statusDictionary(),
@@ -294,13 +297,38 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         let uiCfg = (payload["uiConfig"] as? [String: Any]) ?? [:]
         let imagesMap = (payload["imagesBase64"] as? [String: String]) ?? [:]
 
-        // 将找图小图写入临时缓存目录 Caches/iauto_dev_debug/images/（不落盘任何 JS 代码！）
+        // 支持图片哈希缓存免重传增量热推：若电脑端传入 expectedImages 列表，保留已存在且未重传的小图，清理已删除的小图
         let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let debugPkgDir = cachesDir.appendingPathComponent("iauto_dev_debug", isDirectory: true)
         let debugImgDir = debugPkgDir.appendingPathComponent("images", isDirectory: true)
-        try? FileManager.default.removeItem(at: debugImgDir)
+        let incrementalImages = (payload["incrementalImages"] as? Bool) ?? false
+        let expectedRelList = payload["expectedImages"] as? [String]
+
+        if !incrementalImages {
+            try? FileManager.default.removeItem(at: debugImgDir)
+        }
+        try? FileManager.default.createDirectory(at: debugImgDir, withIntermediateDirectories: true)
+
+        if let expectedList = expectedRelList, incrementalImages {
+            let keepSet = Set(expectedList.map { $0.hasPrefix("images/") ? $0 : "images/\($0)" })
+            if let enumerator = FileManager.default.enumerator(at: debugImgDir, includingPropertiesForKeys: [.isRegularFileKey]) {
+                let rootPath = debugPkgDir.standardizedFileURL.path
+                let prefix = rootPath.hasSuffix("/") ? rootPath : (rootPath + "/")
+                for case let fileURL as URL in enumerator {
+                    let stdPath = fileURL.standardizedFileURL.path
+                    if stdPath.hasPrefix(prefix) {
+                        let rel = String(stdPath.dropFirst(prefix.count))
+                        if !rel.contains("/") { continue }
+                        var isDir: ObjCBool = false
+                        if FileManager.default.fileExists(atPath: stdPath, isDirectory: &isDir), !isDir.boolValue, !keepSet.contains(rel) {
+                            try? FileManager.default.removeItem(at: fileURL)
+                        }
+                    }
+                }
+            }
+        }
+
         if !imagesMap.isEmpty {
-            try? FileManager.default.createDirectory(at: debugImgDir, withIntermediateDirectories: true)
             for (imgRel, b64) in imagesMap {
                 let normRel = imgRel.hasPrefix("images/") ? imgRel : "images/\(imgRel)"
                 if let dest = PackageStore.resolveSafeFileInPackage(pkgDir: debugPkgDir, relativePath: normRel),

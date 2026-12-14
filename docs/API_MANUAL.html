@@ -336,14 +336,14 @@
             cn: "手机屏幕气泡弹窗",
             tag: "跨App弹窗",
             desc: "在手机屏幕上弹出轻量自动消失的提示弹窗（类似安卓 Toast）：在 iAutoJS 界面内显示底部黑底半透明气泡；切到 TikTok 等外部 App 时，在屏幕顶部滑出 iOS 原生胶囊横幅弹窗（2~3 秒自动收起，不遮挡视频画面、不打断点击，且原地刷新不堆通知栏）！",
-            proto: "toast(message, options?)",
+            proto: "toast(message, optionsOrDurationMs?)",
             params: [
               ["message", "string", "必填", "弹窗提示文字内容"],
               ["options.banner", "boolean", "可选 (默认 true)", "在外部 App 运行时是否弹出顶部系统胶囊横幅"],
-              ["options.durationMs", "number", "可选 (默认 2000)", "应用内气泡持续时间（毫秒）"]
+              ["options.duration / durationMs", "number", "可选 (默认 2500)", "气泡显示时长（毫秒），也可直接第2参传数字如 toast('你好', 3000)"]
             ],
-            ret: "void",
-            code: `toast("正在执行第 5/20 条视频养号");\n\n// 仅更新画中画浮窗文字，不弹顶部横幅\ntoast("静默检查通过", { banner: false });`
+            ret: "boolean — 成功弹出返回 true。",
+            code: `toast("正在执行第 5/20 条视频养号");\ntoast("停留 3.5 秒提示", 3500);\n\n// 仅更新画中画浮窗文字，不弹顶部横幅\ntoast("静默检查通过", { banner: false });`
           },
           {
             id: "sleep",
@@ -364,10 +364,10 @@
             cn: "随机区间延迟函数",
             tag: "防风控必用",
             desc: "在 [minMs, maxMs] 最小与最大毫秒数之间随机暂停一段时间，避免固定间隔操作被 TikTok 识别为机器脚本。",
-            proto: "sleepRandom(minMs, maxMs)",
+            proto: "sleepRandom(minMs, maxMs?)",
             params: [
               ["minMs", "number", "必填", "最短延迟毫秒数，如 1000"],
-              ["maxMs", "number", "必填", "最长延迟毫秒数，如 2500"]
+              ["maxMs", "number", "可选 (默认 1.35 * minMs)", "最长延迟毫秒数，如 2500"]
             ],
             ret: "void",
             code: `// 随机停顿 1.2 秒 ~ 2.8 秒\nsleepRandom(1200, 2800);`
@@ -422,7 +422,7 @@
             proto: "vpnOn(options?)",
             params: [
               ["options.via", "string", "可选 (默认 'auto')", "'auto' | 'shadowrocket' | 'settings'"],
-              ["options.returnApp", "string", "可选", "开启成功后自动切回的应用名，如 'tiktok'"]
+              ["options.returnApp", "string | false", "可选 (默认自动记原App)", "开启成功后切回的应用名（不传默认自动切回切换前的业务App，传 false 则停留在设置页）"]
             ],
             ret: "boolean — 开启后经 isVpnActive() 复核已连接返回 true。",
             code: `if (!isVpnActive()) {\n  if (!vpnOn({ returnApp: "tiktok" })) {\n    abort("自动开启 VPN 失败，请检查代理节点！");\n  }\n}`
@@ -444,13 +444,13 @@
             fn: "resetCellularIP",
             cn: "开关飞行模式换流量IP",
             tag: "4G/5G实用",
-            desc: "针对插流量卡跑 4G/5G 的手机：自动呼出系统控制中心开启飞行模式，等待指定秒数后关闭飞行模式重连基站，实现更换全新移动公网 IP。",
+            desc: "针对插流量卡跑 4G/5G 的手机：自动跳转『系统设置』找到飞行模式原生开关（支持简中/繁中/美英/英英/日文系统），开启飞行模式等待指定秒数释放基站连接后自动关闭飞行模式并切回原业务 App，实现更换全新移动公网 IP。",
             proto: "resetCellularIP(offSeconds?)",
             params: [
-              ["offSeconds", "number", "可选 (默认 5)", "飞行模式保持开启的等待秒数"]
+              ["offSeconds", "number", "可选 (默认 6)", "飞行模式保持开启的等待秒数（最低 3 秒）"]
             ],
             ret: "boolean — 完成重连并恢复网络返回 true。",
-            code: `// 切号前开关飞行模式 5 秒更换新的 4G/5G 基站 IP\nresetCellularIP(5);\nlog("新 IP 信息:", checkIP().ip);`
+            code: `// 切号前开关飞行模式 6 秒更换新的 4G/5G 基站 IP\nresetCellularIP(6);\nlog("新 IP 信息:", checkIP().ip);`
           },
           {
             id: "getDeviceModel",
@@ -483,7 +483,7 @@
             proto: "keepAlive(options?)",
             params: [
               ["options.audio", "boolean", "可选 (默认 true)", "是否开启微幅无声混音保活"],
-              ["options.location", "boolean", "可选 (默认 true)", "是否开启苹果 7 基站辅助双保险保活"]
+              ["options.location", "boolean", "可选 (推荐传 true)", "是否开启苹果 7 基站辅助双保险保活（无参调用 keepAlive() 默认开启音频保活）"]
             ],
             ret: "{ ok, audio, location }",
             code: `keepAlive({ audio: true, location: true });`
@@ -547,15 +547,29 @@
           },
           {
             id: "hasPageChangedSince",
-            fn: "capturePageFingerprint / hasPageChangedSince",
-            cn: "前后两次页面快照比对变化",
-            desc: "先记录操作前的页面指纹，执行一连串动作或等待 30 秒后再调用 hasPageChangedSince(fp) 检查页面相比之前是否发生了变化（不阻塞等待过程）。",
-            proto: "const fp = capturePageFingerprint(); ... hasPageChangedSince(fp)",
+            fn: "capturePageFingerprint / waitPageChangeSince",
+            cn: "动作前采指纹与零漏检等待跳转",
+            desc: "在点击/翻页动作执行【之前】先调用 capturePageFingerprint() 记录旧页面指纹，动作执行后调用 waitPageChangeSince(fp, 15000) 或 hasPageChangedSince(fp) 判断页面是否已成功跳转，彻底避免新页面秒开后才开始采样导致的误判。",
+            proto: "const fp = capturePageFingerprint(); ... waitPageChangeSince(fp, timeoutMs?)",
             params: [
-              ["fp", "PageFingerprint", "必填", "由 capturePageFingerprint() 获取的快照指纹对象"]
+              ["fp", "PageFingerprint", "必填", "由 capturePageFingerprint() 预先采集的基准页面指纹"],
+              ["timeoutMs", "number", "可选 (默认 30000)", "最长等待毫秒数"]
             ],
-            ret: "boolean — 页面已变化返回 true，与之前完全一样返回 false。",
-            code: `const before = capturePageFingerprint();\n// 中间干别的事或等 30 秒\nsleep(30000);\nif (!hasPageChangedSince(before)) {\n  log("30 秒过去了，界面纹丝未动！");\n}`
+            ret: "boolean — 页面相比 fp 发生变化立即返回 true；超时仍无变化返回 false。",
+            code: `const fp = capturePageFingerprint();\nclickRandom("Log in");\nif (!waitPageChangeSince(fp, 15000)) {\n  toast("点击登录后 15 秒页面未跳转！");\n}`
+          },
+          {
+            id: "smartClick",
+            fn: "smartClick",
+            cn: "原生节点优先+OCR兜底点击",
+            desc: "先用原生无障碍节点树快速查找并点击目标文字；若目标位于 WebView / H5 / Canvas 画布内找不到原生节点，自动无缝切换 Apple Vision OCR 识字点击。",
+            proto: "smartClick(text, timeoutMs?)",
+            params: [
+              ["text", "string", "必填", "要点击的目标文字"],
+              ["timeoutMs", "number", "可选 (默认 3000)", "总超时毫秒数"]
+            ],
+            ret: "boolean",
+            code: `smartClick("Confirm", 4000);`
           },
           {
             id: "click",
@@ -706,6 +720,20 @@
             code: `// 在 gift.png 图标范围内随机位置点击\nclickImageRandom("gift.png");\n\n// 限定右上角区域找关闭按钮并随机点击\nclickImageRandom("close_btn.png", 2000, {\n  region: [260, 0, 150, 160],\n  threshold: 0.85\n});`
           },
           {
+            id: "clickImage",
+            fn: "clickImage",
+            cn: "找小图并点击中心附近",
+            desc: "等待并查找小图模板（支持纯白/透明 PNG 轮廓对比度识别与红心/灰心 RGB 色度鉴别），找到后点击图标中心微抖动位置。",
+            proto: "clickImage(templateName, timeoutMs?, options?)",
+            params: [
+              ["templateName", "string", "必填", "images/ 下的小图文件名，如 'close.png'"],
+              ["timeoutMs", "number", "可选 (默认 3000)", "等待超时毫秒数"],
+              ["options", "object", "可选", "{ region: [x,y,w,h], threshold: 0.82 }"]
+            ],
+            ret: "boolean",
+            code: `clickImage("close_ad.png", 2500);`
+          },
+          {
             id: "findImage",
             fn: "findImage / findAllImages",
             cn: "查找单张或多张小图坐标",
@@ -733,16 +761,16 @@
           },
           {
             id: "color_funcs",
-            fn: "getColor / matchColor / findColors",
-            cn: "单点取色比色与多点找色",
-            desc: "4 字节零损耗单点取色比色，以及兼容 'dx|dy|#RRGGBB' 格式的区域多点找色与 clickColor。",
-            proto: "getColor(x, y) | matchColor(x, y, hex, sim?) | findColors(hex, offsets, region?, sim?)",
+            fn: "getColor / matchColor / findColors / clickColors",
+            cn: "单点取色比色与多点偏色找色",
+            desc: "4 字节零损耗单点取色比色，支持 '#RRGGBB-#DRDGDB' 三通道独立偏色语法（如 '#FE2C55-101010'）与 'dx|dy|#HEX' 多点找色点击。",
+            proto: "getColor(x, y) | matchColor(x, y, hex, sim?) | clickColors(firstHex, offsets, region?, sim?)",
             params: [
-              ["hex", "string", "必填", "十六进制颜色，如 '#FE2C55'"],
-              ["offsets", "string | Array", "必填 (findColors)", "偏移色点，如 '6|0|#FFFFFF,0|10|#FE2C55'"]
+              ["hex / firstHex", "string", "必填", "十六进制颜色，支持偏色后缀如 '#FE2C55-101010'"],
+              ["offsets", "string | Array", "必填 (findColors/clickColors)", "相对偏移色点，如 '6|0|#FFFFFF,0|10|#FE2C55-151515'"]
             ],
             ret: "string | boolean | { x, y } | null",
-            code: `if (matchColor(348, 430, "#FE2C55", 0.9)) log("已点赞");`
+            code: `if (matchColor(348, 430, "#FE2C55-121212")) log("已点赞红心");\nclickColors("#FE2C55", "6|0|#FFFFFF,0|10|#FE2C55", [280, 300, 130, 320], 0.92);`
           },
           {
             id: "scanQRCode",
@@ -800,6 +828,19 @@
             ],
             ret: "boolean — 成功导入相册返回 true。",
             code: `if (saveVideoToAlbum("https://cdn.myserver.com/v_102.mp4")) {\n  toast("视频已入相册！");\n}`
+          },
+          {
+            id: "cleanAlbum",
+            fn: "cleanAlbum",
+            cn: "精准清理脚本导入的相册素材",
+            tag: "16G/32G苹果7必用",
+            desc: "只删除通过 saveToAlbum / saveImageToAlbum / saveVideoToAlbum 导入过的历史自动化素材（绝不误删手机里原有的私人照片），并自动点击 iOS SpringBoard 删除确认框！",
+            proto: "cleanAlbum(keepLastN?)",
+            params: [
+              ["keepLastN", "number", "可选 (默认 0)", "保留最近刚导入的几条素材不删（例如传 2 保留最新 2 个视频）"]
+            ],
+            ret: "number — 实际清理的历史素材数量。",
+            code: `// 每次发完作品顺手清理旧素材，仅保留最新 2 条，16GB 苹果 7 跑半年也不爆存储\ncleanAlbum(2);`
           },
           {
             id: "clearAllPhotos",
@@ -892,16 +933,17 @@
           },
           {
             id: "swipePath",
-            fn: "swipePath",
-            cn: "自定义多点变速轨迹(过滑块验证码)",
-            desc: "传入一系列连续坐标点 [[x1,y1], [x2,y2], ...]，模拟真人手指带抖动与微回退的连续拖拽轨迹，专用于拖动滑块拼图验证码。",
-            proto: "swipePath(pointsArray, durationMs?)",
+            fn: "swipePath / dragSlider",
+            cn: "拟人过滑块与多点轨迹(支持悬停)",
+            desc: "dragSlider 一行生成带 Y 轴微抖动与末端微回拉的拟人过滑块轨迹；swipePath 支持传入 [[x, y], [x2, y2, pauseMs], ...] 自定义任意轨迹与中途悬停停顿。",
+            proto: "dragSlider(startX, startY, distanceX, durationMs?)  |  swipePath(pointsArray, durationMs?)",
             params: [
-              ["pointsArray", "Array<[number, number]>", "必填", "轨迹坐标点列表，至少 2 个点"],
-              ["durationMs", "number", "可选 (默认 650)", "整段拖动总耗时毫秒数"]
+              ["startX, startY, distanceX", "number", "必填 (dragSlider)", "滑块起点坐标与向右拖动距离(pt)"],
+              ["pointsArray", "Array<[x, y, pauseMs?]>", "必填 (swipePath)", "轨迹点数组，第 3 项可选填中途手指悬停毫秒数"],
+              ["durationMs", "number", "可选", "整段拖动耗时毫秒数"]
             ],
             ret: "boolean",
-            code: `// 模拟真人先快后慢、末端微调拖过滑块\nswipePath([[62, 410], [135, 413], [210, 409], [258, 411], [254, 411]], 780);`
+            code: `// 一行拟人变速拖动滑块向右 215pt（跨机型推荐配合 device.width 比例缩放）\ndragSlider(58, 412, device.width * 0.54);\n\n// 自定义多点轨迹并在终点悬停 250ms\nswipePath([[62, 410], [165, 413], [256, 411, 250]], 760);`
           },
           {
             id: "input_paste_clear",
@@ -974,13 +1016,26 @@
           },
           {
             id: "tiktok_suite",
-            fn: "tiktok.* 专属高阶套件",
+            fn: "tiktok.* / spintax",
             cn: "养号/点赞/随机话术评论/秒跳主页视频",
-            desc: "一行调用 TikTok 高频组合动作与 snssdk 原生协议秒跳内页。",
-            proto: "tiktok.autoGuard() | tiktok.watch(a,b) | tiktok.like() | tiktok.comment(spintax) | tiktok.jumpProfile(u)",
+            desc: "一行调用 TikTok 高频组合动作、spintax 多层嵌套随机文案展开与 snssdk 原生协议秒跳内页。",
+            proto: "tiktok.autoGuard() | tiktok.watch(a,b) | tiktok.like() | tiktok.comment(spintax) | spintax(tpl)",
             params: [],
-            ret: "boolean | void",
-            code: `tiktok.autoGuard();\ntiktok.open();\ntiktok.jumpProfile("khaby.lame");\ntiktok.comment("{Great|Nice} {video|post}! {🔥|❤️}");`
+            ret: "boolean | string | void",
+            code: `tiktok.autoGuard();\ntiktok.open();\ntiktok.jumpProfile("khaby.lame");\nconst msg = spintax("{Great|Awesome} {video|clip}! {🔥|❤️|👏}");\ntiktok.comment(msg);`
+          },
+          {
+            id: "flow_watcher_cloud",
+            fn: "runFlow / retry / autoDismiss / requestHuman",
+            cn: "状态机编排、弹窗守护与云控人工打码",
+            desc: "runFlow 状态机驱动多分支复杂业务防卡死；retry 失败自动重试；autoDismiss / watcher.register 在所有 sleep/wait 等待期每 0.8s 自动巡检点掉意外弹窗；requestHuman 遇到验证码时截图上报云控挂起等待人工放行。",
+            proto: "runFlow(rules, opts?) | retry(times, gapMs, fn) | autoDismiss(words) | requestHuman(reason, timeoutMs?)",
+            params: [
+              ["rules", "FlowRule[]", "必填 (runFlow)", "[{ name, when, action: () => 'DONE' | 'STOP' }]"],
+              ["reason", "string", "可选 (requestHuman)", "挂起原因说明，云控端与手机脚本中心均会显示继续按钮"]
+            ],
+            ret: "boolean | any",
+            code: `autoDismiss(["Allow", "Not Now", "我知道了"]);\n\nrunFlow([\n  { name: "遇到验证码", when: "Verify to continue", action: () => {\n      if (!requestHuman("请人工完成滑块验证", 180000)) return "STOP";\n    }\n  },\n  { name: "推荐流刷视频", when: "For You", action: () => {\n      tiktok.watch(6, 12);\n      tiktok.next();\n    }\n  }\n], { maxSteps: 50, intervalMs: 600 });`
           }
         ]
       }

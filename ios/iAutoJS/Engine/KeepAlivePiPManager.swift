@@ -132,6 +132,20 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         }
     }
 
+    var isAudioKeepAliveEffective: Bool {
+        stateLock.lock()
+        let wanted = audioWanted
+        stateLock.unlock()
+        return isBackgroundAudioActive || wanted
+    }
+
+    var isLocationKeepAliveEffective: Bool {
+        stateLock.lock()
+        let wanted = locationWanted
+        stateLock.unlock()
+        return isLocationKeepAliveActive || wanted
+    }
+
     private var isAudioWanted: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -201,10 +215,8 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             guard let self = self, self.isAudioWanted else { return }
             if self.silentPlayer?.isPlaying != true {
                 if self.configureAudioSession() {
-                    if self.silentPlayer == nil {
+                    if self.silentPlayer == nil || self.silentPlayer?.play() != true {
                         self.startSilentAudioOnAudioQueue(rebuildPlayer: true)
-                    } else {
-                        self.silentPlayer?.play()
                     }
                     if self.silentPlayer?.isPlaying == true {
                         self.endTransientBackgroundShield()
@@ -237,7 +249,9 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             audioQueue.async { [weak self] in
                 guard let self = self, self.isAudioWanted else { return }
                 _ = self.configureAudioSession()
-                self.silentPlayer?.play()
+                if self.silentPlayer == nil || self.silentPlayer?.play() != true {
+                    self.startSilentAudioOnAudioQueue(rebuildPlayer: true)
+                }
                 if self.silentPlayer?.isPlaying == true {
                     self.endTransientBackgroundShield()
                     DispatchQueue.main.async { self.isBackgroundAudioActive = true }
@@ -271,16 +285,31 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     private func beginTransientBackgroundShield(reason: String) {
         let startBlock = { [weak self] in
             guard let self = self else { return }
-            self.endTransientBackgroundShieldOnMain()
-            var taskId: UIBackgroundTaskIdentifier = .invalid
-            taskId = UIApplication.shared.beginBackgroundTask(withName: "iAutoJS-\(reason)") { [weak self] in
-                self?.endTransientBackgroundShieldOnMain()
+            self.endTransientBackgroundShield()
+            var createdId: UIBackgroundTaskIdentifier = .invalid
+            createdId = UIApplication.shared.beginBackgroundTask(withName: "iAutoJS-\(reason)") { [weak self] in
+                if let self = self {
+                    self.endTransientBackgroundShield()
+                } else if createdId != .invalid {
+                    UIApplication.shared.endBackgroundTask(createdId)
+                }
             }
-            self.transientBgTask = taskId
-            if taskId != .invalid {
+            self.stateLock.lock()
+            self.transientBgTask = createdId
+            self.stateLock.unlock()
+            if createdId != .invalid {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 22.0) { [weak self] in
-                    guard let self = self, self.transientBgTask == taskId else { return }
-                    self.endTransientBackgroundShieldOnMain()
+                    guard let self = self else {
+                        UIApplication.shared.endBackgroundTask(createdId)
+                        return
+                    }
+                    self.stateLock.lock()
+                    let match = (self.transientBgTask == createdId)
+                    if match { self.transientBgTask = .invalid }
+                    self.stateLock.unlock()
+                    if match {
+                        UIApplication.shared.endBackgroundTask(createdId)
+                    }
                 }
             }
         }
@@ -292,19 +321,17 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     }
 
     private func endTransientBackgroundShield() {
+        stateLock.lock()
+        let taskId = transientBgTask
+        transientBgTask = .invalid
+        stateLock.unlock()
+        guard taskId != .invalid else { return }
         if Thread.isMainThread {
-            endTransientBackgroundShieldOnMain()
+            UIApplication.shared.endBackgroundTask(taskId)
         } else {
-            DispatchQueue.main.async { [weak self] in
-                self?.endTransientBackgroundShieldOnMain()
+            DispatchQueue.main.async {
+                UIApplication.shared.endBackgroundTask(taskId)
             }
-        }
-    }
-
-    private func endTransientBackgroundShieldOnMain() {
-        if transientBgTask != .invalid {
-            UIApplication.shared.endBackgroundTask(transientBgTask)
-            transientBgTask = .invalid
         }
     }
 
@@ -443,7 +470,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             timebaseOut: &timebase
         )
         if let tb = timebase {
-            CMTimebaseSetTime(tb, time: .zero)
+            CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
             CMTimebaseSetRate(tb, rate: 1.0)
             layer.controlTimebase = tb
         }

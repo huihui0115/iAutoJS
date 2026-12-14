@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v0.4.0 标准 MCP Server (stdio JSON-RPC 2.0)
+iAutoJS v0.5.0 标准 MCP Server (stdio JSON-RPC 2.0)
 兼容所有主流 AI 客户端：OpenAI Codex CLI、Claude Code、VS Code Cline/Roo Code (DeepSeek)、Cursor、Continue、Antigravity。
-同时自适应支持 newline-delimited JSON (MCP 2024-11-05+) 与分片安全的 Content-Length 帧头模式。
+同时自适应支持 newline-delimited JSON (MCP 2024-11-05+) 与分片安全的 Content-Length 帧头模式，并复用持久 USB/Wi-Fi 连接通道。
 """
 
+import atexit
 import json
 import subprocess
 import sys
@@ -14,11 +15,44 @@ from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 from iauto_client import IAutoClient, PROJECT_ROOT
+from iauto_project import (
+    build_install_payload_from_dir,
+    init_project_folder,
+    pack_project_folder,
+)
 
 SERVER_INFO = {
     "name": "iautojs-mcp",
-    "version": "0.4.0",
+    "version": "0.5.0",
 }
+
+_CLIENT_POOL: Dict[str, IAutoClient] = {}
+
+
+def _get_persistent_client(host: str) -> IAutoClient:
+    key = host or "__auto__"
+    client = _CLIENT_POOL.get(key)
+    if client is not None:
+        try:
+            client.request_json("GET", "/api/health", timeout=2)
+            return client
+        except Exception:
+            client.close()
+            _CLIENT_POOL.pop(key, None)
+    fresh = IAutoClient(host_override=host)
+    fresh.connect()
+    _CLIENT_POOL[key] = fresh
+    return fresh
+
+
+@atexit.register
+def _cleanup_client_pool() -> None:
+    for c in list(_CLIENT_POOL.values()):
+        try:
+            c.close()
+        except Exception:
+            pass
+    _CLIENT_POOL.clear()
 
 TOOLS_SCHEMA: List[Dict[str, Any]] = [
     {
@@ -53,7 +87,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "expression": {"type": "string", "description": "JavaScript expression using iAutoJS v0.4.0 Prelude API."},
+                "expression": {"type": "string", "description": "JavaScript expression using iAutoJS v0.5.0 Prelude API."},
                 "host": {"type": "string"}
             },
             "required": ["expression"],
@@ -144,6 +178,90 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "required": ["name"],
         },
     },
+    {
+        "name": "iauto_project_init",
+        "description": "Initialize or load a multi-file iAutoJS v0.5.0 project folder (`project.json`, `src/main.js`, `images/`, `ui/ui.json`, `jsconfig.json`) without overwriting existing files.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Project folder path."},
+                "code": {"type": "string", "description": "Server download code ID (e.g. '1001').", "default": "1001"},
+                "name": {"type": "string", "description": "Optional display name."}
+            },
+            "required": ["folder"],
+        },
+    },
+    {
+        "name": "iauto_project_run",
+        "description": "Push and run an entire multi-file project folder (`src/**/*.js` + `images/*` + `ui/ui.json`) in memory on the iPhone (auto-stopping any previous run and using incremental image hash caching), then return collected logs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Project folder path."},
+                "wait_seconds": {"type": "number", "default": 10},
+                "clear_logs": {"type": "boolean", "default": True},
+                "host": {"type": "string"}
+            },
+            "required": ["folder"],
+        },
+    },
+    {
+        "name": "iauto_project_pack",
+        "description": "Encrypt and pack a multi-file project folder into `build/<code_id>/` (`bundle.iaenc` + `ui.json` + `images/` + `manifest.json`) and sync to local `server_packages/<code_id>/`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Project folder path."},
+                "sync_to_local_server": {"type": "boolean", "default": True}
+            },
+            "required": ["folder"],
+        },
+    },
+    {
+        "name": "iauto_project_install",
+        "description": "Encrypt-pack and install a project folder directly into the iPhone's Package Center list (source protected & non-editable on phone).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Project folder or `build/<code>/` path."},
+                "host": {"type": "string"}
+            },
+            "required": ["folder"],
+        },
+    },
+    {
+        "name": "iauto_template_pull",
+        "description": "Pull newly cropped PNG templates from the iPhone's `data/templates/` into the local project's `images/` directory.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Local project folder path."},
+                "host": {"type": "string"}
+            },
+            "required": ["folder"],
+        },
+    },
+    {
+        "name": "iauto_package_list",
+        "description": "List all encrypted script packages currently installed on the iPhone.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"host": {"type": "string"}},
+        },
+    },
+    {
+        "name": "iauto_package_run",
+        "description": "Run an encrypted script package already installed on the iPhone by its code ID (e.g. '1001') with optional UI config overrides.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Installed package code ID."},
+                "ui_config": {"type": "object", "description": "Optional runtime UI config overrides."},
+                "host": {"type": "string"}
+            },
+            "required": ["code"],
+        },
+    },
 ]
 
 
@@ -162,105 +280,172 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
         )
         return f"exit_code={res.returncode}\n{res.stdout}\n{res.stderr}".strip()
 
-    with IAutoClient(host_override=host) as client:
-        if name == "iauto_status":
-            return json.dumps(client.get_status(), ensure_ascii=False, indent=2)
+    def _resolve_folder_arg(raw_folder: str) -> Path:
+        p = Path(str(raw_folder or ".").strip())
+        return p.resolve() if p.is_absolute() else (PROJECT_ROOT / p).resolve()
 
-        if name == "iauto_inspect_ui":
-            snap = client.capture_inspection(include_ocr=bool(args.get("include_ocr", False)), save_files=True)
-            lines = [
-                f"Device: {json.dumps(snap['device'], ensure_ascii=False)}",
-                f"Screenshot saved to: {snap['screenshotPath']}",
-                f"Visible key nodes ({len(snap['compactNodes'])} / {snap['totalNodes']}, {snap['costMs']}ms):",
-                *snap["compactNodes"],
-            ]
-            if snap["ocrItems"]:
-                lines.append(f"Vision OCR items ({len(snap['ocrItems'])}):")
-                lines.extend(json.dumps(x, ensure_ascii=False) for x in snap["ocrItems"])
-            return "\n".join(lines)
+    if name == "iauto_project_init":
+        folder = _resolve_folder_arg(args.get("folder", ""))
+        code = str(args.get("code", "1001") or "1001")
+        proj_name = str(args.get("name", "") or "").strip() or None
+        return json.dumps(init_project_folder(folder, code=code, name=proj_name), ensure_ascii=False, indent=2)
 
-        if name == "iauto_eval":
-            expr = str(args.get("expression", ""))
-            return json.dumps(client.eval_expression(expr), ensure_ascii=False, indent=2)
+    if name == "iauto_project_pack":
+        folder = _resolve_folder_arg(args.get("folder", ""))
+        sync_srv = bool(args.get("sync_to_local_server", True))
+        return json.dumps(pack_project_folder(folder, sync_to_local_server=sync_srv), ensure_ascii=False, indent=2)
 
-        if name == "iauto_crop_template":
-            tpl_name = str(args.get("name", "tpl.png"))
-            region = [float(x) for x in (args.get("region") or [0, 0, 32, 32])[:4]]
-            return json.dumps(client.crop_template_on_device(tpl_name, region), ensure_ascii=False, indent=2)
+    client = _get_persistent_client(host)
 
-        if name == "iauto_find_image":
-            tpl = str(args.get("template", ""))
-            p = Path(tpl)
-            if not p.is_absolute() and (PROJECT_ROOT / p).is_file():
+    if name == "iauto_status":
+        return json.dumps(client.get_status(), ensure_ascii=False, indent=2)
+
+    if name == "iauto_inspect_ui":
+        snap = client.capture_inspection(include_ocr=bool(args.get("include_ocr", False)), save_files=True)
+        lines = [
+            f"Device: {json.dumps(snap['device'], ensure_ascii=False)}",
+            f"Screenshot saved to: {snap['screenshotPath']}",
+            f"Visible key nodes ({len(snap['compactNodes'])} / {snap['totalNodes']}, {snap['costMs']}ms):",
+            *snap["compactNodes"],
+        ]
+        if snap["ocrItems"]:
+            lines.append(f"Vision OCR items ({len(snap['ocrItems'])}):")
+            lines.extend(json.dumps(x, ensure_ascii=False) for x in snap["ocrItems"])
+        return "\n".join(lines)
+
+    if name == "iauto_eval":
+        expr = str(args.get("expression", ""))
+        return json.dumps(client.eval_expression(expr), ensure_ascii=False, indent=2)
+
+    if name == "iauto_crop_template":
+        tpl_name = str(args.get("name", "tpl.png"))
+        region = [float(x) for x in (args.get("region") or [0, 0, 32, 32])[:4]]
+        return json.dumps(client.crop_template_on_device(tpl_name, region), ensure_ascii=False, indent=2)
+
+    if name == "iauto_find_image":
+        tpl = str(args.get("template", ""))
+        p = Path(tpl)
+        if not p.is_absolute() and (PROJECT_ROOT / p).is_file():
+            p = (PROJECT_ROOT / p).resolve()
+        if p.is_file():
+            remote_name = f"templates/{p.name}"
+            client.push_binary_file(remote_name, p.read_bytes())
+            tpl = remote_name
+        th = float(args.get("threshold", 0.82) or 0.82)
+        reg = args.get("region")
+        reg_list = [float(x) for x in reg[:4]] if isinstance(reg, list) and len(reg) >= 4 else None
+        return json.dumps(client.find_image_on_device(tpl, threshold=th, region=reg_list), ensure_ascii=False, indent=2)
+
+    if name == "iauto_run_script":
+        fp = str(args.get("file_path", "") or "").strip()
+        script_name = str(args.get("name", "ai_task.js") or "ai_task.js")
+        synced: List[str] = []
+        if fp:
+            p = Path(fp)
+            if not p.is_absolute():
                 p = (PROJECT_ROOT / p).resolve()
-            if p.is_file():
-                remote_name = f"templates/{p.name}"
-                client.push_binary_file(remote_name, p.read_bytes())
-                tpl = remote_name
-            th = float(args.get("threshold", 0.82) or 0.82)
-            reg = args.get("region")
-            reg_list = [float(x) for x in reg[:4]] if isinstance(reg, list) and len(reg) >= 4 else None
-            return json.dumps(client.find_image_on_device(tpl, threshold=th, region=reg_list), ensure_ascii=False, indent=2)
+            code = p.read_text(encoding="utf-8-sig")
+            script_name = p.name
+            synced = client.sync_local_dependencies(p)
+        else:
+            code = str(args.get("code", ""))
 
-        if name == "iauto_run_script":
-            fp = str(args.get("file_path", "") or "").strip()
-            script_name = str(args.get("name", "ai_task.js") or "ai_task.js")
-            synced: List[str] = []
-            if fp:
-                p = Path(fp)
-                if not p.is_absolute():
-                    p = (PROJECT_ROOT / p).resolve()
-                code = p.read_text(encoding="utf-8")
-                script_name = p.name
-                synced = client.sync_local_dependencies(p)
-            else:
-                code = str(args.get("code", ""))
+        if client.get_status().get("jsRunning"):
+            client.stop_script()
+            time.sleep(0.25)
 
-            start_res = client.run_script(code=code, name=script_name, clear_logs_first=True)
-            wait_sec = max(0.0, min(60.0, float(args.get("wait_seconds", 8) or 0)))
-            deadline = time.time() + wait_sec
-            while time.time() < deadline:
-                time.sleep(0.5)
-                if not client.get_status().get("jsRunning"):
-                    break
-            logs = [
-                f"[{x.get('timestamp')}] [{x.get('level')}] {x.get('message')}"
-                for x in client.get_logs(limit=120)
-            ]
-            return json.dumps(
-                {"started": start_res, "syncedDependencies": synced, "stillRunning": client.get_status().get("jsRunning"), "logs": logs},
-                ensure_ascii=False,
-                indent=2,
-            )
+        start_res = client.run_script(code=code, name=script_name, clear_logs_first=True)
+        wait_sec = max(0.0, min(60.0, float(args.get("wait_seconds", 8) or 0)))
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            time.sleep(0.5)
+            if not client.get_status().get("jsRunning"):
+                break
+        logs = [
+            f"[{x.get('timestamp')}] [{x.get('level')}] {x.get('message')}"
+            for x in client.get_logs(limit=120)
+        ]
+        return json.dumps(
+            {"started": start_res, "syncedDependencies": synced, "stillRunning": client.get_status().get("jsRunning"), "logs": logs},
+            ensure_ascii=False,
+            indent=2,
+        )
 
-        if name == "iauto_stop_script":
-            return json.dumps(client.stop_script(), ensure_ascii=False)
+    if name == "iauto_project_run":
+        folder = _resolve_folder_arg(args.get("folder", ""))
+        if not (folder / "project.json").is_file():
+            init_project_folder(folder)
+        clear_first = bool(args.get("clear_logs", True))
+        start_res, payload = client.run_debug_project_smart(folder, clear_logs_first=clear_first)
+        wait_sec = max(0.0, min(60.0, float(args.get("wait_seconds", 10) or 0)))
+        deadline = time.time() + wait_sec
+        while start_res.get("ok") and time.time() < deadline:
+            time.sleep(0.5)
+            if not client.get_status().get("jsRunning"):
+                break
+        logs = [
+            f"[{x.get('timestamp')}] [{x.get('level')}] {x.get('message')}"
+            for x in client.get_logs(limit=150)
+        ]
+        return json.dumps(
+            {
+                "started": start_res,
+                "project": payload.get("project"),
+                "moduleCount": len(payload.get("modules") or {}),
+                "sentImages": len(payload.get("imagesBase64") or {}),
+                "stillRunning": client.get_status().get("jsRunning"),
+                "logs": logs,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
 
-        if name == "iauto_get_logs":
-            if args.get("clear"):
-                client.request_json("POST", "/api/logs/clear")
-                return "Logs cleared."
-            limit = int(args.get("limit", 80) or 80)
-            lines = [
-                f"[{x.get('timestamp')}] [{x.get('level')}] {x.get('message')}"
-                for x in client.get_logs(limit=limit)
-            ]
-            return "\n".join(lines) if lines else "(no logs)"
+    if name == "iauto_project_install":
+        folder = _resolve_folder_arg(args.get("folder", ""))
+        payload = build_install_payload_from_dir(folder)
+        res = client.install_package_payload(payload)
+        return json.dumps(res, ensure_ascii=False, indent=2)
 
-        if name == "iauto_deploy_script":
-            fp = str(args.get("file_path", "") or "").strip()
-            target_name = str(args.get("name", "deployed.js"))
-            synced = []
-            if fp:
-                p = Path(fp)
-                if not p.is_absolute():
-                    p = (PROJECT_ROOT / p).resolve()
-                code = p.read_text(encoding="utf-8")
-                synced = client.sync_local_dependencies(p)
-            else:
-                code = str(args.get("code", ""))
-            res = client.deploy_script(name=target_name, code=code)
-            return json.dumps({"ok": res.get("ok"), "name": target_name, "syncedDependencies": synced}, ensure_ascii=False)
+    if name == "iauto_template_pull":
+        folder = _resolve_folder_arg(args.get("folder", ""))
+        return json.dumps(client.pull_templates_to_project(folder), ensure_ascii=False, indent=2)
+
+    if name == "iauto_package_list":
+        return json.dumps(client.list_installed_packages(), ensure_ascii=False, indent=2)
+
+    if name == "iauto_package_run":
+        pkg_code = str(args.get("code", "")).strip()
+        ui_cfg = args.get("ui_config") if isinstance(args.get("ui_config"), dict) else None
+        return json.dumps(client.run_installed_package(pkg_code, ui_config=ui_cfg), ensure_ascii=False, indent=2)
+
+    if name == "iauto_stop_script":
+        return json.dumps(client.stop_script(), ensure_ascii=False)
+
+    if name == "iauto_get_logs":
+        if args.get("clear"):
+            client.request_json("POST", "/api/logs/clear")
+            return "Logs cleared."
+        limit = int(args.get("limit", 80) or 80)
+        lines = [
+            f"[{x.get('timestamp')}] [{x.get('level')}] {x.get('message')}"
+            for x in client.get_logs(limit=limit)
+        ]
+        return "\n".join(lines) if lines else "(no logs)"
+
+    if name == "iauto_deploy_script":
+        fp = str(args.get("file_path", "") or "").strip()
+        target_name = str(args.get("name", "deployed.js"))
+        synced = []
+        if fp:
+            p = Path(fp)
+            if not p.is_absolute():
+                p = (PROJECT_ROOT / p).resolve()
+            code = p.read_text(encoding="utf-8-sig")
+            synced = client.sync_local_dependencies(p)
+        else:
+            code = str(args.get("code", ""))
+        res = client.deploy_script(name=target_name, code=code)
+        return json.dumps({"ok": res.get("ok"), "name": target_name, "syncedDependencies": synced}, ensure_ascii=False)
 
     raise ValueError(f"Unknown tool: {name}")
 

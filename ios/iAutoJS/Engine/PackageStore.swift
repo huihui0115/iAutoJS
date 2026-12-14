@@ -12,7 +12,7 @@ import Security
 /// 已安装脚本包清单 (manifest.json)
 struct InstalledPackageManifest: Identifiable, Codable, Equatable {
     var formatVersion: Int = 1
-    let code: String
+    var code: String
     var name: String
     var version: String
     var description: String
@@ -146,6 +146,13 @@ final class PackageStore: ObservableObject {
     private let ioLock = NSLock()
     private let downloadStateLock = NSLock()
     private var downloadBusyFlag: Bool = false
+    private var snapshotCache: [InstalledPackageManifest] = []
+
+    func packagesSnapshot() -> [InstalledPackageManifest] {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        return snapshotCache
+    }
 
     static var packagesRootURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -159,7 +166,7 @@ final class PackageStore: ObservableObject {
         self.lastInputCode = UserDefaults.standard.string(forKey: Self.lastCodeKey) ?? "1001"
         self.selectedPackageCode = UserDefaults.standard.string(forKey: Self.selectedPkgKey) ?? ""
         reloadInstalledPackages()
-        if packages.isEmpty {
+        if packagesSnapshot().isEmpty {
             seedBuiltinEncryptedDemoPackage()
             reloadInstalledPackages()
         }
@@ -394,11 +401,15 @@ final class PackageStore: ObservableObject {
         for dir in dirs {
             let mfURL = dir.appendingPathComponent("manifest.json")
             if let data = try? Data(contentsOf: mfURL),
-               let mf = try? JSONDecoder().decode(InstalledPackageManifest.self, from: data) {
+               var mf = try? JSONDecoder().decode(InstalledPackageManifest.self, from: data) {
+                if let dirCode = Self.sanitizePackageCode(dir.lastPathComponent) {
+                    mf.code = dirCode
+                }
                 loaded.append(mf)
             }
         }
         loaded.sort { $0.code < $1.code }
+        snapshotCache = loaded
         ioLock.unlock()
 
         let apply = {
@@ -424,37 +435,71 @@ final class PackageStore: ObservableObject {
     }
 
     func loadUISchema(forCode code: String) -> PackageUISchema {
-        let fallback = packages.first(where: { $0.code == code })?.name ?? "脚本 #\(code)"
+        let fallback = packagesSnapshot().first(where: { $0.code == code })?.name ?? "脚本 #\(code)"
         guard let pkgDir = Self.packageDirectoryURL(forCode: code) else {
             return PackageUISchema(title: fallback, subtitle: "", items: [])
         }
         let uiURL = pkgDir.appendingPathComponent("ui.json")
+        ioLock.lock()
         let data = try? Data(contentsOf: uiURL)
+        ioLock.unlock()
         return PackageUISchema.parse(from: data, fallbackTitle: fallback)
+    }
+
+    private static func normalizeConfigValue(_ raw: Any?, for field: PackageUIField) -> Any {
+        guard let raw = raw, !(raw is NSNull) else {
+            switch field.type {
+            case "switch": return false
+            case "number": return 0
+            case "select": return field.options.first ?? ""
+            default: return ""
+            }
+        }
+        switch field.type {
+        case "switch":
+            if let b = raw as? Bool { return b }
+            if let n = raw as? NSNumber { return n.boolValue }
+            if let s = raw as? String { return ["true", "1", "yes", "on"].contains(s.lowercased()) }
+            return false
+        case "number":
+            if let n = raw as? NSNumber { return n }
+            if let s = raw as? String, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), d.isFinite {
+                return d
+            }
+            return 0
+        case "select":
+            let s = String(describing: raw)
+            if !field.options.isEmpty && !field.options.contains(s) {
+                return field.options.first ?? s
+            }
+            return s
+        default:
+            return String(describing: raw)
+        }
     }
 
     func loadMergedUserConfig(forCode code: String) -> [String: Any] {
         let schema = loadUISchema(forCode: code)
         var merged: [String: Any] = [:]
+        var fieldsByKey: [String: PackageUIField] = [:]
         for item in schema.items where item.type != "label" && !item.key.isEmpty {
-            if let def = item.defaultValue {
-                merged[item.key] = def
-            } else {
-                switch item.type {
-                case "switch": merged[item.key] = false
-                case "number": merged[item.key] = 0
-                case "select": merged[item.key] = item.options.first ?? ""
-                default: merged[item.key] = ""
-                }
-            }
+            fieldsByKey[item.key] = item
+            merged[item.key] = Self.normalizeConfigValue(item.defaultValue, for: item)
         }
 
         if let pkgDir = Self.packageDirectoryURL(forCode: code) {
             let cfgURL = pkgDir.appendingPathComponent("user_config.json")
-            if let data = try? Data(contentsOf: cfgURL),
+            ioLock.lock()
+            let data = try? Data(contentsOf: cfgURL)
+            ioLock.unlock()
+            if let data = data,
                let saved = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                for (k, v) in saved {
-                    merged[k] = v
+                for (k, v) in saved where !(v is NSNull) {
+                    if let field = fieldsByKey[k] {
+                        merged[k] = Self.normalizeConfigValue(v, for: field)
+                    } else {
+                        merged[k] = v
+                    }
                 }
             }
         }
@@ -463,12 +508,15 @@ final class PackageStore: ObservableObject {
 
     @discardableResult
     func saveUserConfig(forCode code: String, values: [String: Any]) -> Bool {
+        let sanitized = values.filter { !($0.value is NSNull) }
         guard let pkgDir = Self.packageDirectoryURL(forCode: code),
-              JSONSerialization.isValidJSONObject(values),
-              let data = try? JSONSerialization.data(withJSONObject: values, options: [.prettyPrinted]) else {
+              JSONSerialization.isValidJSONObject(sanitized),
+              let data = try? JSONSerialization.data(withJSONObject: sanitized, options: [.prettyPrinted]) else {
             return false
         }
         let cfgURL = pkgDir.appendingPathComponent("user_config.json")
+        ioLock.lock()
+        defer { ioLock.unlock() }
         do {
             try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
             try data.write(to: cfgURL, options: .atomic)
@@ -483,6 +531,7 @@ final class PackageStore: ObservableObject {
 
     static func normalizeServerHTTPBase(_ rawURL: String) -> String {
         var s = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
         if s.lowercased().hasPrefix("ws://") {
             s = "http://" + String(s.dropFirst(5))
         } else if s.lowercased().hasPrefix("wss://") {
@@ -490,8 +539,27 @@ final class PackageStore: ObservableObject {
         } else if !s.lowercased().hasPrefix("http://") && !s.lowercased().hasPrefix("https://") {
             s = "http://" + s
         }
-        if let wsRange = s.range(of: "/ws/") {
-            s = String(s[..<wsRange.lowerBound])
+        if var comps = URLComponents(string: s), comps.host != nil {
+            comps.query = nil
+            comps.fragment = nil
+            var path = comps.path
+            if let wsRange = path.range(of: "/ws/") {
+                path = String(path[..<wsRange.lowerBound])
+            } else if path.hasSuffix("/ws") {
+                path = String(path.dropLast(3))
+            }
+            if let pkgRange = path.range(of: "/packages/") {
+                path = String(path[..<pkgRange.lowerBound])
+            } else if path.hasSuffix("/packages") {
+                path = String(path.dropLast(9))
+            }
+            while path.hasSuffix("/") {
+                path.removeLast()
+            }
+            comps.path = path
+            if let built = comps.string {
+                s = built
+            }
         }
         while s.hasSuffix("/") {
             s.removeLast()
@@ -502,12 +570,22 @@ final class PackageStore: ObservableObject {
     func downloadAndInstallPackage(
         byCode rawCode: String,
         serverBaseOverride: String? = nil,
+        authToken: String? = nil,
         completion: ((Bool, String) -> Void)? = nil
     ) {
+        let invokeCompletionOnMain: (Bool, String) -> Void = { ok, msg in
+            guard let cb = completion else { return }
+            if Thread.isMainThread {
+                cb(ok, msg)
+            } else {
+                DispatchQueue.main.async { cb(ok, msg) }
+            }
+        }
+
         guard let safeCode = Self.sanitizePackageCode(rawCode) else {
             let msg = "脚本编号格式无效（仅支持字母、数字、横线）"
             DispatchQueue.main.async { self.downloadStatusMessage = "⚠️ " + msg }
-            completion?(false, msg)
+            invokeCompletionOnMain(false, msg)
             return
         }
 
@@ -515,14 +593,14 @@ final class PackageStore: ObservableObject {
         guard !base.isEmpty, URL(string: base) != nil else {
             let msg = "服务器地址格式无效"
             DispatchQueue.main.async { self.downloadStatusMessage = "⚠️ " + msg }
-            completion?(false, msg)
+            invokeCompletionOnMain(false, msg)
             return
         }
 
         downloadStateLock.lock()
         if downloadBusyFlag {
             downloadStateLock.unlock()
-            completion?(false, "已有脚本包正在下载中，请稍候")
+            invokeCompletionOnMain(false, "已有脚本包正在下载中，请稍候")
             return
         }
         downloadBusyFlag = true
@@ -543,19 +621,19 @@ final class PackageStore: ObservableObject {
                 self.downloadStateLock.lock()
                 self.downloadBusyFlag = false
                 self.downloadStateLock.unlock()
+                if ok {
+                    LogStore.shared.info("脚本包 #\(safeCode) 下载安装成功: \(msg)")
+                } else {
+                    LogStore.shared.error("脚本包 #\(safeCode) 下载失败: \(msg)")
+                }
                 DispatchQueue.main.async {
                     self.isDownloading = false
                     self.downloadStatusMessage = (ok ? "✅ " : "⚠️ ") + msg
                     if ok {
                         self.selectedPackageCode = safeCode
                     }
+                    completion?(ok, msg)
                 }
-                if ok {
-                    LogStore.shared.info("脚本包 #\(safeCode) 下载安装成功: \(msg)")
-                } else {
-                    LogStore.shared.error("脚本包 #\(safeCode) 下载失败: \(msg)")
-                }
-                completion?(ok, msg)
             }
 
             guard let manifestURL = URL(string: "\(base)/packages/\(safeCode)/manifest.json") else {
@@ -563,11 +641,13 @@ final class PackageStore: ObservableObject {
                 return
             }
 
-            guard let mfData = Self.syncFetchData(url: manifestURL, timeoutSec: 12),
+            guard let mfData = Self.syncFetchData(url: manifestURL, authToken: authToken, timeoutSec: 12),
                   var mf = try? JSONDecoder().decode(InstalledPackageManifest.self, from: mfData) else {
                 finish(false, "未找到编号 #\(safeCode) 或服务器未响应 (\(base))")
                 return
             }
+            // 强制将清单内的编号对齐为请求的目录编号，杜绝服务端 manifest.code 不一致引发后续找不到包
+            mf.code = safeCode
 
             if mf.files.isEmpty {
                 mf.files = ["ui.json", "bundle.iaenc"]
@@ -599,9 +679,8 @@ final class PackageStore: ObservableObject {
                 DispatchQueue.main.async {
                     self.downloadStatusMessage = "正在下载 #\(safeCode): \(relFile)..."
                 }
-                guard let fileData = Self.syncFetchData(url: fileURL, timeoutSec: 25) else {
+                guard let fileData = Self.syncFetchData(url: fileURL, authToken: authToken, timeoutSec: 25) else {
                     if relFile == "ui.json" {
-                        // ui.json 允许缺省，自动补空表单
                         downloadedFiles.append((destURL, Data("{}".utf8)))
                         continue
                     }
@@ -620,7 +699,6 @@ final class PackageStore: ObservableObject {
             self.ioLock.lock()
             do {
                 try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
-                // 清理旧的 images 子目录残留，但完整保留 user_config.json
                 let oldImagesDir = pkgDir.appendingPathComponent("images", isDirectory: true)
                 if FileManager.default.fileExists(atPath: oldImagesDir.path) {
                     try? FileManager.default.removeItem(at: oldImagesDir)
@@ -643,9 +721,13 @@ final class PackageStore: ObservableObject {
         }
     }
 
-    private static func syncFetchData(url: URL, timeoutSec: Double) -> Data? {
+    private static func syncFetchData(url: URL, authToken: String? = nil, timeoutSec: Double) -> Data? {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSec)
         req.httpMethod = "GET"
+        if let tk = authToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tk.isEmpty {
+            req.setValue("Bearer \(tk)", forHTTPHeaderField: "Authorization")
+            req.setValue(tk, forHTTPHeaderField: "X-IAuto-Token")
+        }
         let sem = DispatchSemaphore(value: 0)
         var outData: Data?
         let task = URLSession.shared.dataTask(with: req) { data, resp, err in
@@ -765,19 +847,22 @@ final class PackageStore: ObservableObject {
             return .failure(NSError(domain: "PackageStore", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的脚本编号: \(code)"]))
         }
         let bundleURL = pkgDir.appendingPathComponent("bundle.iaenc")
-        guard let encData = try? Data(contentsOf: bundleURL),
+        ioLock.lock()
+        let encData = try? Data(contentsOf: bundleURL)
+        ioLock.unlock()
+        guard let encData = encData,
               let decoded = Self.decryptBundleIAENC(data: encData, code: safeCode) else {
             return .failure(NSError(domain: "PackageStore", code: 404, userInfo: [NSLocalizedDescriptionKey: "无法读取或解密脚本包 #\(safeCode)"]))
         }
 
         var finalCfg = loadMergedUserConfig(forCode: safeCode)
         if let over = overrideUIConfig {
-            for (k, v) in over {
+            for (k, v) in over where !(v is NSNull) {
                 finalCfg[k] = v
             }
         }
 
-        let pkgName = packages.first(where: { $0.code == safeCode })?.name ?? "脚本#\(safeCode)"
+        let pkgName = packagesSnapshot().first(where: { $0.code == safeCode })?.name ?? "脚本#\(safeCode)"
         let execCtx = JSExecutionPackageContext(
             packageCode: safeCode,
             packageDirURL: pkgDir,
@@ -847,11 +932,11 @@ final class PackageStore: ObservableObject {
               }
               ensureCountry(cfg.country || "US");
               startApp("tiktok", 3500);
-              const total = Math.max(1, Number(cfg.watchCount || 10));
+              const total = Math.max(1, Number(cfg.watchCount ?? 10));
               for (let i = 1; i <= total && !isStopped(); i++) {
                 toast("正在浏览第 " + i + "/" + total + " 条视频");
                 tiktok.watch(6, 13);
-                if (chance(Number(cfg.likeProb || 0.15))) tiktok.like();
+                if (chance(Number(cfg.likeProb ?? 0.15))) tiktok.like();
                 tiktok.next();
                 if (!waitPageChange(30000)) {
                   toast("页面 30 秒无变化，自动重启 TikTok 恢复！");

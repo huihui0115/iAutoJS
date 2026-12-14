@@ -380,15 +380,22 @@ pub unsafe extern "C" fn iauto_self_activate_rp(
     };
 
     let major = if ios_major_version == 0 { 17 } else { ios_major_version };
-    match rt.block_on(self_activate_rp_flow(
-        host_addr,
-        port,
-        scope_id,
-        pairing_path,
-        target_pid,
-        major,
-        auth_cb,
-    )) {
+    match rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(18),
+            self_activate_rp_flow(
+                host_addr,
+                port,
+                scope_id,
+                pairing_path,
+                target_pid,
+                major,
+                auth_cb,
+            ),
+        )
+        .await
+        .map_err(|_| "本机 CDTunnel 自激活总耗时超过 18s 超时，已安全中止".to_string())?
+    }) {
         Ok((session_uuid, rsd_count)) => {
             (*out).session_uuid = to_cstr(session_uuid);
             (*out).rsd_service_count = rsd_count;
@@ -469,18 +476,18 @@ async fn connect_via_socks5_relay(
         0x04 => 16 + 2,
         0x03 => {
             let mut dlen = [0u8; 1];
-            stream
-                .read_exact(&mut dlen)
+            tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut dlen))
                 .await
+                .map_err(|_| "读取反射域名长度超时".to_string())?
                 .map_err(|e| e.to_string())?;
             (dlen[0] as usize) + 2
         }
         other => return Err(format!("未知的反射地址类型: {other}")),
     };
     let mut rest = vec![0u8; skip_len];
-    stream
-        .read_exact(&mut rest)
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut rest))
         .await
+        .map_err(|_| "读取反射绑定地址超时".to_string())?
         .map_err(|e| format!("读取反射绑定地址失败: {e}"))?;
 
     Ok(stream)
@@ -868,14 +875,21 @@ pub unsafe extern "C" fn iauto_self_activate_lockdown(
         }
     };
 
-    match rt.block_on(self_activate_lockdown_flow(
-        host_addr,
-        port,
-        pairing_path,
-        target_pid,
-        ios_major_version,
-        auth_cb,
-    )) {
+    match rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(18),
+            self_activate_lockdown_flow(
+                host_addr,
+                port,
+                pairing_path,
+                target_pid,
+                ios_major_version,
+                auth_cb,
+            ),
+        )
+        .await
+        .map_err(|_| "本机 Lockdown 自激活总耗时超过 18s 超时，已安全中止".to_string())?
+    }) {
         Ok(session_uuid) => {
             (*out).session_uuid = to_cstr(session_uuid);
             0

@@ -97,6 +97,11 @@
         "icon": "$(globe)"
       },
       {
+        "command": "iautojs.pullTemplatesToProject",
+        "title": "iAutoJS: 从手机同步新截小图到工程 images/ 目录",
+        "icon": "$(cloud-download)"
+      },
+      {
         "command": "iautojs.deviceMenu",
         "title": "iAutoJS: 设备连接与 USB 一键激活菜单",
         "icon": "$(plug)"
@@ -174,8 +179,8 @@
       "properties": {
         "iautojs.frameworkRoot": {
           "type": "string",
-          "default": "f:\\ios自动化",
-          "description": "iAutoJS 框架根目录路径（包含 .venv、types/iauto.d.ts 与 tools/iauto_cli.py）"
+          "default": "",
+          "description": "可选：自定义 iAutoJS 框架根目录路径（留空则自动探测当前工作区或插件目录）"
         },
         "iautojs.currentProjectFolder": {
           "type": "string",

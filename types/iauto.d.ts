@@ -24,6 +24,11 @@ interface PointPt {
 }
 
 type RegionTuple = [number, number, number, number];
+type RegionInput = RegionTuple | { x: number; y: number; width: number; height: number };
+type TrajectoryPoint = [number, number] | [number, number, number] | (PointPt & { pauseMs?: number });
+
+/** 内置海外与常用 iOS 应用简称 -> Bundle ID 映射表 */
+declare const APP_MAP: Record<string, string | string[]>;
 
 type BuiltinAppName =
   | "tiktok"
@@ -161,6 +166,8 @@ interface PageFingerprint {
 declare function capturePageFingerprint(): PageFingerprint;
 /** 比对当前页面相比之前记录的指纹 `prevFp` 是否发生了变化 */
 declare function hasPageChangedSince(prevFp: PageFingerprint): boolean;
+/** 基于动作前预先采集的基准指纹 `baseFp`，等待指定时长内页面发生变化（有变化立即返回 true，超时无变化返回 false） */
+declare function waitPageChangeSince(baseFp: PageFingerprint, timeoutMs?: number): boolean;
 /** 观察指定时长（默认 30000ms = 30秒）内当前页面是否有变化：有变化立即返回 true；一直冻死无变化返回 false */
 declare function waitPageChange(timeoutMs?: number): boolean;
 
@@ -169,8 +176,8 @@ declare function waitPageChange(timeoutMs?: number): boolean;
 // ============================================================================
 
 declare function swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): boolean;
-/** 按自定义多点连续轨迹平滑拖动（不抬手），专用于过拼图滑块验证码或复杂手势 */
-declare function swipePath(points: Array<[number, number] | PointPt>, durationMs?: number): boolean;
+/** 按自定义多点连续轨迹平滑拖动（支持 [x, y] 或带悬停毫秒数的 [x, y, pauseMs]），专用于过拼图滑块验证码或复杂悬停手势 */
+declare function swipePath(points: TrajectoryPoint[], durationMs?: number): boolean;
 /** 拟人变速微抖动拖动滑块（自动带轻微 Y 轴真人手抖与末端微回拉） */
 declare function dragSlider(startX: number, startY: number, distanceX: number, durationMs?: number): boolean;
 declare function swipeUp(ratio?: number, durationMs?: number): boolean;
@@ -215,13 +222,13 @@ declare function vibrate(): void;
 
 /** 毫秒级检测当前手机 VPN 是否处于已连接状态 */
 declare function isVpnActive(): boolean;
-declare function getVpnInfo(): { active: boolean; interfaces: string[] };
+declare function getVpnInfo(): { active: boolean; interfaces: string[]; loopbackActive: boolean };
 
 interface VpnToggleOptions {
   /** "auto" (默认优先小火箭协议秒切，兜底系统设置 VPN 开关) | "shadowrocket" | "settings" */
   via?: "auto" | "shadowrocket" | "settings";
-  /** 切换完成后自动切回的应用名或包名，如 "tiktok" */
-  returnApp?: BuiltinAppName;
+  /** 切换完成后自动切回的应用名或包名（默认自动切回原业务 App，传 false 则停留在设置页） */
+  returnApp?: BuiltinAppName | false;
 }
 /** 一键开启手机 VPN 并复核连接状态 */
 declare function vpnOn(options?: VpnToggleOptions): boolean;
@@ -296,24 +303,26 @@ interface ImageMatchResult extends RectPt {
 }
 
 interface ImageMatchOptions {
-  region?: RegionTuple;
+  region?: RegionInput;
   threshold?: number;
+  similarity?: number;
   limit?: number;
+  maxResults?: number;
   templateScale?: number;
   multiScale?: boolean;
   /** 供 clickImageRandom 使用的边缘安全内缩比例（默认 0.18） */
   paddingRatio?: number;
 }
 
-declare function findImage(templatePath: string, options?: ImageMatchOptions | RegionTuple | number): ImageMatchResult | null;
-declare function findAllImages(templatePath: string, options?: ImageMatchOptions | RegionTuple | number): ImageMatchResult[];
-declare function existsImage(templatePath: string, options?: ImageMatchOptions | RegionTuple | number): boolean;
+declare function findImage(templatePath: string, options?: ImageMatchOptions | RegionInput | number): ImageMatchResult | null;
+declare function findAllImages(templatePath: string, options?: ImageMatchOptions | RegionInput | number): ImageMatchResult[];
+declare function existsImage(templatePath: string, options?: ImageMatchOptions | RegionInput | number): boolean;
 declare function waitImage(templatePath: string, timeoutMs?: number | ImageMatchOptions, options?: ImageMatchOptions): ImageMatchResult | null;
 declare function clickImage(templatePath: string, timeoutMs?: number | ImageMatchOptions, options?: ImageMatchOptions): boolean;
 /** 找到小图后，在该图片的有效矩形区域内随机生成落点点击（防风控检测） */
 declare function clickImageRandom(templatePath: string, timeoutMs?: number | ImageMatchOptions, options?: ImageMatchOptions): boolean;
 /** 原生识别当前屏幕（或指定区域）内的二维码/条形码内容 */
-declare function scanQRCode(region?: RegionTuple): string | null;
+declare function scanQRCode(region?: RegionInput): string | null;
 
 interface ScreenshotSaveResult {
   ok: boolean;
@@ -325,10 +334,10 @@ interface ScreenshotSaveResult {
   bytes?: number;
   error?: string;
 }
-declare function screenshot(savePath?: string, region?: RegionTuple, quality?: number): ScreenshotSaveResult;
+declare function screenshot(savePath?: string, region?: RegionInput, quality?: number): ScreenshotSaveResult;
 
 interface OCROptions {
-  region?: RegionTuple;
+  region?: RegionInput;
   mode?: "fast" | "accurate";
   fast?: boolean;
   color?: string;
@@ -337,25 +346,26 @@ interface OCROptions {
 
 declare function setOcrLang(langs: string | string[]): void;
 declare function setOcrMode(mode: "fast" | "accurate"): void;
-declare function ocrAll(regionOrOptions?: RegionTuple | OCROptions): OCRItem[];
-declare function ocrFind(text: string, timeoutMs?: number, regionOrOptions?: RegionTuple | OCROptions): OCRItem | null;
-declare function ocrClick(text: string, timeoutMs?: number, regionOrOptions?: RegionTuple | OCROptions): boolean;
+declare function ocrAll(regionOrOptions?: RegionInput | OCROptions): OCRItem[];
+declare function ocrFind(text: string, timeoutMs?: number, regionOrOptions?: RegionInput | OCROptions): OCRItem | null;
+declare function ocrClick(text: string, timeoutMs?: number, regionOrOptions?: RegionInput | OCROptions): boolean;
 
 declare function getColor(x: number, y: number): string;
+/** 比对单点颜色（支持 "#RRGGBB" 或带独立三通道偏色 "#RRGGBB-#DRDGDB"） */
 declare function matchColor(x: number, y: number, hexColor: string, similarity?: number): boolean;
-declare function findColor(hexColor: string, region?: RegionTuple, similarity?: number): PointPt | null;
+declare function findColor(hexColor: string, region?: RegionInput | null, similarity?: number): PointPt | null;
 declare function findColors(
   firstHex: string,
   offsets: Array<[number, number, string]> | string,
-  region?: RegionTuple,
+  region?: RegionInput | null,
   similarity?: number
 ): PointPt | null;
-declare function clickColor(hexColor: string, region?: RegionTuple | null, similarity?: number): boolean;
-/** 多点找色并自动点击命中位置（offsets 格式如 `"12|4|#FFFFFF,-8|10|#161823"`） */
+declare function clickColor(hexColor: string, region?: RegionInput | null, similarity?: number): boolean;
+/** 多点找色并自动点击命中位置（支持 "#RRGGBB-#DRDGDB" 偏色语法，offsets 格式如 `"12|4|#FFFFFF,-8|10|#161823-101010"`） */
 declare function clickColors(
   firstHex: string,
   offsets: Array<[number, number, string]> | string,
-  region?: RegionTuple | null,
+  region?: RegionInput | null,
   similarity?: number
 ): boolean;
 
@@ -421,7 +431,7 @@ interface ThreadHandle {
 
 interface ThreadsSuite {
   /** 在独立的原生后台线程与独立 JS 虚拟机中并行运行函数 `fn`（主脚本停止时所有子线程自动安全销毁） */
-  start(fn: () => void): ThreadHandle;
+  start(fn: () => void): ThreadHandle | null;
   /** 线程安全地写入跨线程共享变量（自动支持对象/数组/布尔/数字 JSON 序列化） */
   setShared(key: string, value: any): void;
   /** 线程安全地读取跨线程共享变量 */
@@ -452,8 +462,10 @@ declare function waitUntil(timeHHMM: string): boolean;
 interface ToastOptions {
   /** 后台跨 App 运行时是否在屏幕顶部弹出原生胶囊通知横幅（默认 true） */
   banner?: boolean;
-  /** 显示时长毫秒数（默认 2500） */
+  /** 显示时长毫秒数（默认 2500，与 durationMs 等价） */
   duration?: number;
+  /** 显示时长毫秒数（默认 2500） */
+  durationMs?: number;
 }
 /** 手机悬浮弹窗提示：在 iAutoJS 内显示底部安卓风黑底气泡，跨 App 在 TikTok 内显示顶部原生胶囊横幅（不抢焦点） */
 declare function toast(message: string, optionsOrDurationMs?: number | ToastOptions): boolean;
@@ -619,6 +631,8 @@ interface DeviceInfo {
   readonly pixelWidth: number;
   readonly pixelHeight: number;
   readonly pid: number;
+  readonly appBundleId: string;
+  readonly appName: string;
   readonly driverActive: boolean;
 
   health(): DeviceHealthInfo;
@@ -638,7 +652,7 @@ interface GestureAPI {
   longPress(x: number, y: number, durationMs?: number): boolean;
   swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): boolean;
   swipeNorm(nx1: number, ny1: number, nx2: number, ny2: number, durationMs?: number): boolean;
-  swipePath(points: Array<[number, number] | PointPt>, durationMs?: number): boolean;
+  swipePath(points: TrajectoryPoint[], durationMs?: number): boolean;
   pressKey(key: "home" | "volumeUp" | "volumeDown" | "lock"): boolean;
   inputText(text: string): boolean;
 }
@@ -691,6 +705,20 @@ interface PiPAPI {
   setStatus(statusText: string): void;
 }
 
+interface SystemAPI {
+  getClipboard(): string;
+  setClipboard(text: string): boolean;
+  vibrate(): void;
+  saveToAlbum(source: string): boolean;
+  saveImageToAlbum(source: string): boolean;
+  saveVideoToAlbum(source: string, timeoutSec?: number): boolean;
+  cleanAlbum(keepLastN?: number): number;
+  clearAllPhotos(): number;
+  modifyFileMD5(dataFilePath: string): string;
+  totp(base32Secret: string): string;
+  totpRemaining(): number;
+}
+
 declare function node(): NodeSelector;
 declare function log(...args: any[]): void;
 declare function sleep(ms: number): void;
@@ -705,3 +733,4 @@ declare const watcher: WatcherAPI;
 declare const storage: StorageAPI;
 declare const http: HttpAPI;
 declare const pip: PiPAPI;
+declare const sys: SystemAPI;

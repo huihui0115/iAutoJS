@@ -28,11 +28,12 @@ BUNDLE_MAGIC_V2 = b"IAPKG2"
 PBKDF2_ROUNDS = 12_000
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
-_REGEX_PRECEDING_KEYWORDS = {
+_REGEX_EXPR_KEYWORDS = {
     "return", "throw", "case", "delete", "void", "typeof",
     "instanceof", "in", "of", "new", "yield", "await", "else", "do",
 }
-_REGEX_PRECEDING_PUNCT = set("([{:;,=?!&|^~+-*%<>")
+_REGEX_CTRL_PAREN_KEYWORDS = {"if", "while", "for", "with", "switch", "catch"}
+_REGEX_PRECEDING_PUNCT = set("([{:;,=?!&|^~*%<>")
 
 
 def _derive_root_secret_bytes() -> bytes:
@@ -58,51 +59,83 @@ def sanitize_package_code(raw_code: str) -> str:
 
 def strip_js_comments_safe(code: str) -> str:
     """
-    词法状态机级 JS 注释安全剥离器：
-    100% 保护双引号/单引号字符串、模板字面量 `...` 以及含 // 或 /* 的正则表达式字面量（如 /^https?:\\/\\//）！
+    词法状态机级 JS 注释安全剥离器（1:1 严格保留源代码行号）：
+    1. 完整支持双引号、单引号以及含嵌套 `${ ... }` 表达式栈的模板字符串 `` `...` ``；
+    2. 精准区分后缀自增/自减 (`i++ / total` 为除法) 与二元加减 (`a + /re/.test(s)` 为正则)；
+    3. 精准区分控制流圆括号 (`if (ok) /re/.test(s)` 为正则) 与普通调用圆括号 (`fn() / 2` 为除法)；
+    4. 所有单行与多行注释剥离后严格保留原始换行符数量，确保真机异常行号与源码 100% 对齐！
     """
     n = len(code)
     out: List[str] = []
     i = 0
-    prev_word = ""
-    prev_non_space = ""
+
+    # Token 类别: INIT | OP | KW_EXPR | KW_CTRL | IDENT | NUM | CLOSE_PAREN | CLOSE_CTRL_PAREN | CLOSE_OTHER | POSTFIX | LIT
+    prev_kind = "INIT"
+    # 圆括号栈: True 表示该 '(' 由 if/while/for/with/switch/catch 引导，闭合 ')' 后允许紧跟正则字面量
+    paren_stack: List[bool] = []
+    # 模板字符串嵌套栈: 记录进入 `${` 时当前外层普通 `{` 的深度，遇到匹配 `}` 时自动回到模板字符串扫描
+    tpl_brace_stack: List[int] = []
+    brace_depth = 0
 
     def can_start_regex() -> bool:
-        if not prev_non_space:
-            return True
-        if prev_non_space in _REGEX_PRECEDING_PUNCT:
-            return True
-        if prev_word in _REGEX_PRECEDING_KEYWORDS:
-            return True
-        return False
+        return prev_kind in ("INIT", "OP", "KW_EXPR", "CLOSE_CTRL_PAREN")
+
+    def scan_template_tail(pos: int) -> int:
+        nonlocal prev_kind
+        while pos < n:
+            c = code[pos]
+            if c == "\\" and (pos + 1) < n:
+                out.append(c)
+                out.append(code[pos + 1])
+                pos += 2
+                continue
+            if c == "$" and (pos + 1) < n and code[pos + 1] == "{":
+                out.append("${")
+                tpl_brace_stack.append(brace_depth)
+                prev_kind = "OP"
+                return pos + 2
+            out.append(c)
+            pos += 1
+            if c == "`":
+                prev_kind = "LIT"
+                return pos
+        prev_kind = "LIT"
+        return pos
 
     while i < n:
         ch = code[i]
         nxt = code[i + 1] if (i + 1) < n else ""
 
-        # 1. 单行注释 //
+        # 0. 若当前位于模板字符串 `${ ... }` 插值内部且遇到配对闭合 '}'，立即回到外层模板字符串继续扫描
+        if ch == "}" and tpl_brace_stack and brace_depth == tpl_brace_stack[-1]:
+            tpl_brace_stack.pop()
+            out.append("}")
+            i = scan_template_tail(i + 1)
+            continue
+
+        # 1. 单行注释 //（剥离注释文本但保留行尾换行符，守恒行号）
         if ch == "/" and nxt == "/":
             i += 2
             while i < n and code[i] not in ("\n", "\r"):
                 i += 1
             continue
 
-        # 2. 多行注释 /* ... */
+        # 2. 多行注释 /* ... */（原样输出内部包含的换行符，非换行处补单个空格防粘连标识符）
         if ch == "/" and nxt == "*":
             i += 2
-            has_newline = False
+            newlines = 0
             while i < n:
                 if code[i] == "\n":
-                    has_newline = True
+                    newlines += 1
                 if code[i] == "*" and (i + 1) < n and code[i + 1] == "/":
                     i += 2
                     break
                 i += 1
-            out.append("\n" if has_newline else " ")
+            out.append("\n" * newlines if newlines > 0 else " ")
             continue
 
-        # 3. 单引号 / 双引号 / 模板字符串
-        if ch in ('"', "'", "`"):
+        # 3. 单引号 / 双引号字符串
+        if ch in ('"', "'"):
             quote = ch
             out.append(ch)
             i += 1
@@ -116,11 +149,16 @@ def strip_js_comments_safe(code: str) -> str:
                 i += 1
                 if c == quote:
                     break
-            prev_non_space = quote
-            prev_word = ""
+            prev_kind = "LIT"
             continue
 
-        # 4. 正则表达式字面量 /.../flags（含 [...] 字符类保护，绝不把 /^https?:\/\// 误判为注释！）
+        # 4. 模板字符串 `...`（支持任意层 `${ ... }` 嵌套）
+        if ch == "`":
+            out.append(ch)
+            i = scan_template_tail(i + 1)
+            continue
+
+        # 5. 正则表达式字面量 /.../flags（含 [...] 字符类保护）
         if ch == "/" and can_start_regex():
             out.append(ch)
             i += 1
@@ -138,7 +176,7 @@ def strip_js_comments_safe(code: str) -> str:
                     in_charset = False
                 elif c == "/" and not in_charset:
                     i += 1
-                    while i < n and (code[i].isalpha()):
+                    while i < n and code[i].isalpha():
                         out.append(code[i])
                         i += 1
                     break
@@ -146,31 +184,99 @@ def strip_js_comments_safe(code: str) -> str:
                     i += 1
                     break
                 i += 1
-            prev_non_space = "/"
-            prev_word = ""
+            prev_kind = "LIT"
             continue
 
-        # 5. 普通标识符 / 数字 / 运算符
-        if ch.isalpha() or ch == "_" or ch == "$":
+        # 6. 自增 ++ / 自减 -- 与二元 + / -
+        if ch in ("+", "-"):
+            if nxt == ch:
+                out.append(ch + ch)
+                i += 2
+                # 若紧跟在操作数之后则为后缀 i++ / i--（其后 '/' 为除法）；否则为前缀 ++i（操作数尚未出现）
+                if prev_kind in ("IDENT", "NUM", "CLOSE_PAREN", "CLOSE_OTHER", "LIT"):
+                    prev_kind = "POSTFIX"
+                else:
+                    prev_kind = "OP"
+                continue
+            out.append(ch)
+            i += 1
+            prev_kind = "OP"
+            continue
+
+        # 7. 圆括号与花括号配对追踪
+        if ch == "(":
+            out.append(ch)
+            paren_stack.append(prev_kind == "KW_CTRL")
+            prev_kind = "OP"
+            i += 1
+            continue
+
+        if ch == ")":
+            out.append(ch)
+            is_ctrl = paren_stack.pop() if paren_stack else False
+            prev_kind = "CLOSE_CTRL_PAREN" if is_ctrl else "CLOSE_PAREN"
+            i += 1
+            continue
+
+        if ch == "{":
+            brace_depth += 1
+            out.append(ch)
+            prev_kind = "OP"
+            i += 1
+            continue
+
+        if ch == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+            out.append(ch)
+            # 代码块闭合 '}' 后换行的新语句允许以正则开头，对象字面量闭合作为保守 OP/INIT 兼容语句起点正则
+            prev_kind = "OP"
+            i += 1
+            continue
+
+        if ch == "]":
+            out.append(ch)
+            prev_kind = "CLOSE_OTHER"
+            i += 1
+            continue
+
+        # 8. 标识符与关键字
+        if ch.isalpha() or ch in ("_", "$"):
             start = i
             while i < n and (code[i].isalnum() or code[i] in ("_", "$")):
                 i += 1
             word = code[start:i]
             out.append(word)
-            prev_word = word
-            prev_non_space = word[-1]
+            if word in _REGEX_EXPR_KEYWORDS:
+                prev_kind = "KW_EXPR"
+            elif word in _REGEX_CTRL_PAREN_KEYWORDS:
+                prev_kind = "KW_CTRL"
+            else:
+                prev_kind = "IDENT"
             continue
 
+        # 9. 数字字面量
+        if ch.isdigit():
+            start = i
+            while i < n and (code[i].isalnum() or code[i] in (".", "_")):
+                i += 1
+            out.append(code[start:i])
+            prev_kind = "NUM"
+            continue
+
+        # 10. 空白与其他标点运算符
         out.append(ch)
         if not ch.isspace():
-            prev_non_space = ch
-            prev_word = ""
+            if ch in _REGEX_PRECEDING_PUNCT or ch == "/":
+                prev_kind = "OP"
+            else:
+                prev_kind = "CLOSE_OTHER"
         i += 1
 
     stripped = "".join(out)
-    lines = [ln.rstrip() for ln in stripped.splitlines()]
-    compact = "\n".join(ln for ln in lines if ln.strip())
-    return (compact + "\n") if compact else ""
+    # 仅去除每行尾部多余空白，严格保留所有空行与原始行号 1:1 映射！
+    lines = [ln.rstrip() for ln in stripped.split("\n")]
+    return "\n".join(lines)
 
 
 def _derive_keys_v2(code: str, salt: bytes) -> Tuple[bytes, bytes]:
@@ -401,11 +507,11 @@ exports.runWarmupTask = function (cfg) {
   ensureCountry(cfg.country || "US");
   startApp("tiktok", 3500);
 
-  const total = Math.max(1, Number(cfg.maxCount || 20));
+  const total = Math.max(1, Number(cfg.maxCount ?? 20));
   for (let i = 1; i <= total && !isStopped(); i++) {
     toast("正在刷第 " + i + "/" + total + " 条视频");
     tiktok.watch(6, 14);
-    if (chance(Number(cfg.likeRate || 0.15))) {
+    if (chance(Number(cfg.likeRate ?? 0.15))) {
       tiktok.like();
     }
     tiktok.next();
@@ -530,13 +636,18 @@ def extract_default_ui_config(ui_obj: Dict[str, Any]) -> Dict[str, Any]:
     return cfg
 
 
-def build_debug_payload(folder_path: Path) -> Dict[str, Any]:
-    """组装开发期局域网/USB 直发手机内存运行的载荷（多 JS + images + ui 默认参数）"""
+def build_debug_payload(
+    folder_path: Path,
+    cached_image_hashes: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """
+    组装开发期局域网/USB 直发手机内存运行的载荷（多 JS + images + ui 默认参数）。
+    若提供 cached_image_hashes，仅对新增或内容变更的小图编码 Base64，实现毫秒级增量热推！
+    """
     folder = Path(folder_path).resolve()
     proj, ui_obj, modules, image_files = _collect_project_assets(folder)
     ui_cfg = extract_default_ui_config(ui_obj)
 
-    # 若工程根目录有 debug_config.json 可覆盖本地调试参数
     dbg_cfg_file = folder / "debug_config.json"
     if dbg_cfg_file.is_file():
         try:
@@ -545,15 +656,25 @@ def build_debug_payload(folder_path: Path) -> Dict[str, Any]:
             pass
 
     images_b64: Dict[str, str] = {}
+    current_hashes: Dict[str, str] = {}
+    incremental = cached_image_hashes is not None
     for rel_img, img_p in image_files.items():
-        images_b64[rel_img] = base64.b64encode(img_p.read_bytes()).decode("ascii")
+        raw_bytes = img_p.read_bytes()
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        current_hashes[rel_img] = digest
+        if incremental and cached_image_hashes.get(rel_img) == digest:
+            continue
+        images_b64[rel_img] = base64.b64encode(raw_bytes).decode("ascii")
 
-    return {
+    payload: Dict[str, Any] = {
         "project": proj,
         "modules": modules,
         "imagesBase64": images_b64,
         "uiConfig": ui_cfg,
+        "incrementalImages": incremental,
+        "expectedImages": list(current_hashes.keys()),
     }
+    return payload, current_hashes
 
 
 def pack_project_folder(

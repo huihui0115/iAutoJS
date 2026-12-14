@@ -20,8 +20,15 @@ NS_ASSUME_NONNULL_BEGIN
                     orientation:(NSInteger)orientation
     NS_SWIFT_NAME(updateCachedScreen(width:height:scale:orientation:));
 
-/// 清空已缓存的无障碍节点句柄映射（脚本停止或内存告警时释放）
+/// 清空已缓存的无障碍节点句柄映射（脚本停止时释放）
 + (void)clearCachedAXElements;
+
+/// 裁剪无障碍节点句柄环形缓存至指定上限（运行期内存自愈使用，避免误清当前锁帧句柄）
++ (void)trimCachedAXElementsToLimit:(NSUInteger)limit
+    NS_SWIFT_NAME(trimCachedAXElements(toLimit:));
+
+/// 获取最近观测到的前台被测应用根窗口逻辑尺寸（自动感知前台横屏游戏/视频宽高）
++ (CGSize)currentActiveForegroundScreenSizePt;
 
 /// 主动通知 libmalloc 释放空闲脏页物理内存回系统内核（防 2GB 老机型 Jetsam 强杀）
 + (void)relieveMemoryPressure;

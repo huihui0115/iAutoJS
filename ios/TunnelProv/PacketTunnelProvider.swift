@@ -17,11 +17,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var fakeIpValue: UInt32 = 0
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
-        if let devIp = options?["TunnelDeviceIP"] as? String, !devIp.isEmpty {
+        let protoCfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        if let devIp = (options?["TunnelDeviceIP"] as? String) ?? (protoCfg?["TunnelDeviceIP"] as? String), !devIp.isEmpty {
             tunnelDeviceIp = devIp
         }
-        if let fakeIp = options?["TunnelFakeIP"] as? String, !fakeIp.isEmpty {
+        if let fakeIp = (options?["TunnelFakeIP"] as? String) ?? (protoCfg?["TunnelFakeIP"] as? String), !fakeIp.isEmpty {
             tunnelFakeIp = fakeIp
+        }
+        if let mask = (options?["TunnelSubnetMask"] as? String) ?? (protoCfg?["TunnelSubnetMask"] as? String), !mask.isEmpty {
+            tunnelSubnetMask = mask
         }
 
         deviceIpValue = Self.ipToUInt32(tunnelDeviceIp)

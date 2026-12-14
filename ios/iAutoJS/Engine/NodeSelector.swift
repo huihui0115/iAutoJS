@@ -108,9 +108,16 @@ struct CoordinateMapper {
 
     static func current() -> CoordinateMapper {
         let snap = DeviceMetricsCache.shared.snapshot
+        var widthPt = snap.widthPt
+        var heightPt = snap.heightPt
+        let fgSize = SelfRunnerBridge.currentActiveForegroundScreenSizePt()
+        if fgSize.width >= 200.0 && fgSize.height >= 200.0 {
+            widthPt = Double(fgSize.width)
+            heightPt = Double(fgSize.height)
+        }
         return CoordinateMapper(
-            screenWidthPt: snap.widthPt,
-            screenHeightPt: snap.heightPt,
+            screenWidthPt: widthPt,
+            screenHeightPt: heightPt,
             scale: snap.scale
         )
     }
@@ -134,9 +141,26 @@ struct CoordinateMapper {
     }
 }
 
-/// 原生节点树全局裁剪参数与 90ms 动作感知微缓存 + withSnapshot 作用域锁帧管理器
+/// 线程局部 withSnapshot 节点帧容器（彻底隔离主脚本与 threads.start 子线程的锁帧快照）
+private final class ThreadLockedNodeFrame: NSObject {
+    var depthCount: Int = 0
+    var nodes: [UINode] = []
+    var visibleNodes: [UINode] = []
+    var capturedMaxDepth: Int = 0
+    var capturedIncludeSB: Bool = false
+
+    func clearFrameKeepDepth() {
+        nodes.removeAll()
+        visibleNodes.removeAll()
+        capturedMaxDepth = 0
+        capturedIncludeSB = false
+    }
+}
+
+/// 原生节点树全局裁剪参数与 90ms 动作感知微缓存 + withSnapshot 线程局部锁帧管理器
 final class NodeSnapshotCache {
     static let shared = NodeSnapshotCache()
+    private static let tlsFrameKey = "com.iautojs.tls.nodeLockedFrame"
 
     private let lock = NSLock()
     private var defaultMaxDepth: Int = 28
@@ -149,8 +173,6 @@ final class NodeSnapshotCache {
     private var cachedTimestamp: TimeInterval = 0
     private var cachedDepth: Int = 0
     private var cachedIncludeSB: Bool = false
-    /// 按线程标识独立追踪 withSnapshot 锁帧深度，防止主脚本与 threads.start 子线程互相提前解锁
-    private var threadLockDepths: [ObjectIdentifier: Int] = [:]
 
     /// 极短微缓存窗口：消除同一 JS 判断语句连续多次 exists/findOne 造成的重复 AX IPC
     private let microCacheTTL: TimeInterval = 0.090
@@ -161,7 +183,21 @@ final class NodeSnapshotCache {
         }
     }
 
+    private static func currentThreadFrame(createIfMissing: Bool) -> ThreadLockedNodeFrame? {
+        let dict = Thread.current.threadDictionary
+        if let existing = dict[tlsFrameKey] as? ThreadLockedNodeFrame {
+            return existing
+        }
+        guard createIfMissing else { return nil }
+        let created = ThreadLockedNodeFrame()
+        dict[tlsFrameKey] = created
+        return created
+    }
+
     func updateTreeOptions(maxDepth: Int?, maxNodes: Int?, maxChildren: Int?, includeSpringBoard: Bool?) {
+        if let tls = Self.currentThreadFrame(createIfMissing: false) {
+            tls.clearFrameKeepDepth()
+        }
         lock.lock()
         if let d = maxDepth, d >= 1 { defaultMaxDepth = min(64, d) }
         if let n = maxNodes, n >= 20 { defaultMaxNodes = min(3000, n) }
@@ -179,36 +215,28 @@ final class NodeSnapshotCache {
         return (defaultMaxDepth, defaultMaxNodes, defaultMaxChildren, defaultIncludeSpringBoard)
     }
 
-    /// 进入 withSnapshot 锁帧区间：按当前线程独立计数锁定节点树
+    /// 进入 withSnapshot 锁帧区间：按当前线程 TLS 独立计数并冻结当前线程专属快照
     func lockSnapshot() {
-        let tid = ObjectIdentifier(Thread.current)
-        lock.lock()
-        threadLockDepths[tid, default: 0] += 1
-        lock.unlock()
+        if let tls = Self.currentThreadFrame(createIfMissing: true) {
+            tls.depthCount += 1
+        }
     }
 
     /// 退出 withSnapshot 锁帧区间
     func unlockSnapshot() {
-        let tid = ObjectIdentifier(Thread.current)
-        lock.lock()
-        if let cur = threadLockDepths[tid] {
-            if cur <= 1 {
-                threadLockDepths.removeValue(forKey: tid)
-            } else {
-                threadLockDepths[tid] = cur - 1
-            }
+        guard let tls = Self.currentThreadFrame(createIfMissing: false) else { return }
+        if tls.depthCount <= 1 {
+            tls.depthCount = 0
+            tls.clearFrameKeepDepth()
+            Thread.current.threadDictionary.removeObject(forKey: Self.tlsFrameKey)
+        } else {
+            tls.depthCount -= 1
         }
-        if threadLockDepths.isEmpty {
-            cachedNodes.removeAll()
-            cachedVisibleNodes.removeAll()
-            cachedTimestamp = 0
-        }
-        lock.unlock()
     }
 
     func resetAllLocks() {
+        Thread.current.threadDictionary.removeObject(forKey: Self.tlsFrameKey)
         lock.lock()
-        threadLockDepths.removeAll()
         cachedNodes.removeAll()
         cachedVisibleNodes.removeAll()
         cachedTimestamp = 0
@@ -217,27 +245,31 @@ final class NodeSnapshotCache {
 
     /// 任何点击、滑动、输入、按键、切 App 动作触发时立即失效缓存，杜绝脏读旧界面
     func invalidate(forceEvenIfLocked: Bool = false) {
-        lock.lock()
-        if forceEvenIfLocked || threadLockDepths.isEmpty {
-            cachedNodes.removeAll()
-            cachedVisibleNodes.removeAll()
-            cachedTimestamp = 0
+        if forceEvenIfLocked, let tls = Self.currentThreadFrame(createIfMissing: false) {
+            tls.clearFrameKeepDepth()
         }
+        lock.lock()
+        cachedNodes.removeAll()
+        cachedVisibleNodes.removeAll()
+        cachedTimestamp = 0
         lock.unlock()
     }
 
     func readCachedIfValid(requiredDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool = false) -> [UINode]? {
-        let tid = ObjectIdentifier(Thread.current)
+        if let tls = Self.currentThreadFrame(createIfMissing: false), tls.depthCount > 0 {
+            if !tls.nodes.isEmpty,
+               tls.capturedMaxDepth >= requiredDepth,
+               (!includeSpringBoard || tls.capturedIncludeSB) {
+                return visibleOnly ? tls.visibleNodes : tls.nodes
+            }
+        }
+
         lock.lock()
         defer { lock.unlock() }
         guard !cachedNodes.isEmpty else { return nil }
         guard cachedDepth >= requiredDepth else { return nil }
         if includeSpringBoard && !cachedIncludeSB { return nil }
 
-        let currentThreadLocked = (threadLockDepths[tid] ?? 0) > 0
-        if currentThreadLocked {
-            return visibleOnly ? cachedVisibleNodes : cachedNodes
-        }
         let age = ProcessInfo.processInfo.systemUptime - cachedTimestamp
         if age >= 0 && age <= microCacheTTL {
             return visibleOnly ? cachedVisibleNodes : cachedNodes
@@ -248,6 +280,12 @@ final class NodeSnapshotCache {
     func storeSnapshot(_ nodes: [UINode], depth: Int, includeSpringBoard: Bool) {
         guard !nodes.isEmpty else { return }
         let vis = nodes.filter { $0.visible }
+        if let tls = Self.currentThreadFrame(createIfMissing: false), tls.depthCount > 0 {
+            tls.nodes = nodes
+            tls.visibleNodes = vis
+            tls.capturedMaxDepth = depth
+            tls.capturedIncludeSB = includeSpringBoard
+        }
         lock.lock()
         cachedNodes = nodes
         cachedVisibleNodes = vis

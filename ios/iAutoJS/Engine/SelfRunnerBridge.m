@@ -22,14 +22,19 @@
 @implementation SelfRunnerBridge
 
 static NSLock *sAXElementCacheLock = nil;
+static NSRecursiveLock *sXCTestDriverLock = nil;
 static NSMutableDictionary<NSString *, id> *sRecentAXElementMap = nil;
 static NSMutableArray<NSString *> *sRecentAXElementOrder = nil;
 static uint64_t sNextNodeUIDCounter = 1000;
-static const NSUInteger kMaxCachedAXElements = 1800;
+static const NSUInteger kMaxCachedAXElements = 3200;
 static NSString *sLastForegroundSummary = @"";
+static NSDictionary<NSString *, id> *sCachedForegroundInfo = nil;
+static CFAbsoluteTime sCachedForegroundInfoTime = 0;
 
 static double sCachedScreenWidthPt = 375.0;
 static double sCachedScreenHeightPt = 667.0;
+static double sObservedForegroundWidthPt = 0.0;
+static double sObservedForegroundHeightPt = 0.0;
 static double sCachedScreenScale = 2.0;
 static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
@@ -37,8 +42,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         sAXElementCacheLock = [[NSLock alloc] init];
-        sRecentAXElementMap = [NSMutableDictionary dictionaryWithCapacity:512];
-        sRecentAXElementOrder = [NSMutableArray arrayWithCapacity:512];
+        sXCTestDriverLock = [[NSRecursiveLock alloc] init];
+        sRecentAXElementMap = [NSMutableDictionary dictionaryWithCapacity:1024];
+        sRecentAXElementOrder = [NSMutableArray arrayWithCapacity:1024];
     });
 }
 
@@ -71,6 +77,15 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     return sz;
 }
 
++ (CGSize)currentActiveForegroundScreenSizePt {
+    [self ensureAXCacheInitialized];
+    [sAXElementCacheLock lock];
+    double w = (sObservedForegroundWidthPt >= 280.0) ? sObservedForegroundWidthPt : sCachedScreenWidthPt;
+    double h = (sObservedForegroundHeightPt >= 280.0) ? sObservedForegroundHeightPt : sCachedScreenHeightPt;
+    [sAXElementCacheLock unlock];
+    return CGSizeMake((CGFloat)w, (CGFloat)h);
+}
+
 + (NSString *)nextMonotonicNodeUID {
     [self ensureAXCacheInitialized];
     [sAXElementCacheLock lock];
@@ -81,11 +96,13 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 }
 
 + (void)mergeAXElementsIntoRingCache:(NSDictionary<NSString *, id> *)newEntries
-                  foregroundProcess:(nullable NSString *)firstProc {
+                         orderedUIDs:(nullable NSArray<NSString *> *)orderedUIDs
+                   foregroundProcess:(nullable NSString *)firstProc {
     if (newEntries.count == 0 && firstProc.length == 0) { return; }
     [self ensureAXCacheInitialized];
     [sAXElementCacheLock lock];
-    for (NSString *uid in newEntries) {
+    NSArray<NSString *> *keysToInsert = (orderedUIDs.count > 0) ? orderedUIDs : newEntries.allKeys;
+    for (NSString *uid in keysToInsert) {
         id elem = newEntries[uid];
         if (elem != nil) {
             if (sRecentAXElementMap[uid] == nil) {
@@ -104,6 +121,21 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     }
     if (firstProc.length > 0 && ![firstProc isEqualToString:@"SpringBoard"]) {
         sLastForegroundSummary = firstProc;
+    }
+    [sAXElementCacheLock unlock];
+}
+
++ (void)trimCachedAXElementsToLimit:(NSUInteger)limit {
+    [self ensureAXCacheInitialized];
+    NSUInteger safeLimit = MAX((NSUInteger)128, limit);
+    [sAXElementCacheLock lock];
+    if (sRecentAXElementOrder.count > safeLimit) {
+        NSUInteger overflow = sRecentAXElementOrder.count - safeLimit;
+        for (NSUInteger i = 0; i < overflow; i++) {
+            NSString *oldUid = sRecentAXElementOrder[i];
+            [sRecentAXElementMap removeObjectForKey:oldUid];
+        }
+        [sRecentAXElementOrder removeObjectsInRange:NSMakeRange(0, overflow)];
     }
     [sAXElementCacheLock unlock];
 }
@@ -211,6 +243,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
 + (NSDictionary<NSString *, id> *)detectVPNStatus {
     NSMutableArray<NSString *> *ipv4TunnelIfaces = [NSMutableArray array];
+    NSMutableArray<NSString *> *ipv6GlobalTunnelIfaces = [NSMutableArray array];
     BOOL loopbackTunnelActive = NO;
     struct ifaddrs *interfaces = NULL;
     if (getifaddrs(&interfaces) == 0) {
@@ -219,24 +252,34 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             if (cursor->ifa_addr != NULL && cursor->ifa_name != NULL) {
                 unsigned int flags = cursor->ifa_flags;
                 BOOL isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0;
-                if (isUp && cursor->ifa_addr->sa_family == AF_INET) {
-                    NSString *ifName = [NSString stringWithUTF8String:cursor->ifa_name];
-                    if ([ifName hasPrefix:@"utun"] ||
-                        [ifName hasPrefix:@"ppp"] ||
-                        [ifName hasPrefix:@"ipsec"] ||
-                        [ifName hasPrefix:@"tun"] ||
-                        [ifName hasPrefix:@"tap"]) {
-                        char ipBuf[INET_ADDRSTRLEN] = {0};
-                        struct sockaddr_in *sin4 = (struct sockaddr_in *)cursor->ifa_addr;
-                        NSString *ip4 = @"";
-                        if (inet_ntop(AF_INET, &(sin4->sin_addr), ipBuf, sizeof(ipBuf)) != NULL) {
-                            ip4 = [NSString stringWithUTF8String:ipBuf];
-                        }
-                        // 排除 10.7.0.x 本机自激活回环虚拟网卡，避免将 StosVPN / 内置回环误判为外部代理 VPN
-                        if ([ip4 hasPrefix:@"10.7.0."]) {
-                            loopbackTunnelActive = YES;
-                        } else if (![ipv4TunnelIfaces containsObject:ifName]) {
-                            [ipv4TunnelIfaces addObject:ifName];
+                NSString *ifName = [NSString stringWithUTF8String:cursor->ifa_name];
+                BOOL isTunPrefix = [ifName hasPrefix:@"utun"] ||
+                                   [ifName hasPrefix:@"ppp"] ||
+                                   [ifName hasPrefix:@"ipsec"] ||
+                                   [ifName hasPrefix:@"tun"] ||
+                                   [ifName hasPrefix:@"tap"];
+                if (isUp && isTunPrefix && cursor->ifa_addr->sa_family == AF_INET) {
+                    char ipBuf[INET_ADDRSTRLEN] = {0};
+                    struct sockaddr_in *sin4 = (struct sockaddr_in *)cursor->ifa_addr;
+                    NSString *ip4 = @"";
+                    if (inet_ntop(AF_INET, &(sin4->sin_addr), ipBuf, sizeof(ipBuf)) != NULL) {
+                        ip4 = [NSString stringWithUTF8String:ipBuf];
+                    }
+                    // 排除 10.7.0.x 本机自激活回环虚拟网卡，避免将 StosVPN / 内置回环误判为外部代理 VPN
+                    if ([ip4 hasPrefix:@"10.7.0."]) {
+                        loopbackTunnelActive = YES;
+                    } else if (![ipv4TunnelIfaces containsObject:ifName]) {
+                        [ipv4TunnelIfaces addObject:ifName];
+                    }
+                } else if (isUp && isTunPrefix && cursor->ifa_addr->sa_family == AF_INET6) {
+                    char ip6Buf[INET6_ADDRSTRLEN] = {0};
+                    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)cursor->ifa_addr;
+                    if (inet_ntop(AF_INET6, &(sin6->sin6_addr), ip6Buf, sizeof(ip6Buf)) != NULL) {
+                        NSString *ip6 = [[NSString stringWithUTF8String:ip6Buf] lowercaseString];
+                        if (ip6.length > 0 && ![ip6 hasPrefix:@"fe80:"] && ![ip6 isEqualToString:@"::1"]) {
+                            if (![ipv6GlobalTunnelIfaces containsObject:ifName]) {
+                                [ipv6GlobalTunnelIfaces addObject:ifName];
+                            }
                         }
                     }
                 }
@@ -262,11 +305,10 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         }
     }
 
-    // 真实代理 VPN (如 Shadowrocket / Stash / Quantumult X / 系统 VPN) 激活时必定分配非 10.7.0.x 的 AF_INET 隧道地址或处于 __SCOPED__
     BOOL isActive = (ipv4TunnelIfaces.count > 0);
     if (!isActive && scopedTunnelIfaces.count > 0 && !loopbackTunnelActive) {
         for (NSString *k in scopedTunnelIfaces) {
-            if ([k hasPrefix:@"ppp"] || [k hasPrefix:@"ipsec"] || [k hasPrefix:@"tun"] || [k hasPrefix:@"tap"]) {
+            if ([k hasPrefix:@"ppp"] || [k hasPrefix:@"ipsec"] || [k hasPrefix:@"tun"] || [k hasPrefix:@"tap"] || [ipv6GlobalTunnelIfaces containsObject:k]) {
                 isActive = YES;
                 break;
             }
@@ -300,6 +342,15 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 }
 
 + (NSDictionary<NSString *, id> *)inspectEmbeddedProvisioning {
+    static NSDictionary<NSString *, id> *sCachedProvisioning = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sCachedProvisioning = [self parseEmbeddedProvisioningOnce];
+    });
+    return sCachedProvisioning ?: @{ @"found": @NO };
+}
+
++ (NSDictionary<NSString *, id> *)parseEmbeddedProvisioningOnce {
     NSString *path = [[NSBundle mainBundle] pathForResource:@"embedded" ofType:@"mobileprovision"];
     if (path.length == 0) {
         return @{
@@ -454,6 +505,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 }
 
 + (NSDictionary<NSString *, id> *)probeSelfRunnerLoadWithSessionUUID:(nullable NSString *)sessionUUID {
+    [self ensureAXCacheInitialized];
+    [sXCTestDriverLock lock];
+    @try {
     NSString *uuid = (sessionUUID.length > 0) ? [sessionUUID uppercaseString] : [[[NSUUID UUID] UUIDString] uppercaseString];
 
     // 写入与 testmanagerd 握手所需的关键环境变量（兼容 iOS 15 - 27）
@@ -550,6 +604,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         @"classes": classStatus,
         @"discoveredXCTClasses": [self discoverLoadedXCTestClassNames]
     };
+    } @finally {
+        [sXCTestDriverLock unlock];
+    }
 }
 
 + (nullable id)sharedDaemonSession {
@@ -823,6 +880,11 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     SEL frameSel = NSSelectorFromString(@"frame");
     if ([snapshot respondsToSelector:frameSel]) {
         frame = ((CGRect (*)(id, SEL))objc_msgSend)(snapshot, frameSel);
+        if (CGRectIsNull(frame) || CGRectIsInfinite(frame) ||
+            !isfinite(frame.origin.x) || !isfinite(frame.origin.y) ||
+            !isfinite(frame.size.width) || !isfinite(frame.size.height)) {
+            frame = CGRectZero;
+        }
     }
 
     BOOL enabled = YES;
@@ -837,13 +899,19 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         selected = ((BOOL (*)(id, SEL))objc_msgSend)(snapshot, selectedSel);
     }
 
-    // 根节点若为 Application，记录其应用名/标识作为前台摘要与进程名
+    // 根节点若为 Application，记录其应用名/标识作为前台摘要与进程名，并实时捕获前台真实窗口宽高（适配横屏视频/游戏）
     NSString *resolvedProcess = processName;
     if (depth == 0 && elemType == 2 && ![processName isEqualToString:@"SpringBoard"]) {
         if (identifier.length > 0) {
             resolvedProcess = identifier;
         } else if (label.length > 0) {
             resolvedProcess = label;
+        }
+        if (frame.size.width >= 280.0 && frame.size.height >= 280.0) {
+            [sAXElementCacheLock lock];
+            sObservedForegroundWidthPt = frame.size.width;
+            sObservedForegroundHeightPt = frame.size.height;
+            [sAXElementCacheLock unlock];
         }
     }
 
@@ -958,6 +1026,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                                                        maxNodes:(NSInteger)maxNodes
                                                     maxChildren:(NSInteger)maxChildren
                                              includeSpringBoard:(BOOL)includeSpringBoard {
+    [self ensureAXCacheInitialized];
+    [sXCTestDriverLock lock];
     @autoreleasepool {
     NSDate *start = [NSDate date];
     @try {
@@ -966,13 +1036,14 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             return @{ @"ok": @NO, @"message": @"无法获取 XCAXClient_iOS（请先加载 XCUIAutomation 并建立 DaemonSession）" };
         }
 
-        // 仅在首次抓树时加载无障碍子系统并收紧 AX IPC 超时至 1.5s，防止被测前台 App 短暂卡顿拖慢自动化循环
+        // 仅在首次成功加载无障碍子系统后缓存状态，并收紧 AX IPC 超时至 1.5s
         static BOOL sAXSubsystemLoaded = NO;
         if (!sAXSubsystemLoaded) {
+            BOOL loadOk = YES;
             SEL loadAXSel = NSSelectorFromString(@"loadAccessibility:");
             if ([axClient respondsToSelector:loadAXSel]) {
                 NSError *loadErr = nil;
-                ((BOOL (*)(id, SEL, NSError * __autoreleasing *))objc_msgSend)(axClient, loadAXSel, &loadErr);
+                loadOk = ((BOOL (*)(id, SEL, NSError * __autoreleasing *))objc_msgSend)(axClient, loadAXSel, &loadErr);
             }
             SEL timeoutSel = NSSelectorFromString(@"_setAXTimeout:");
             if ([axClient respondsToSelector:timeoutSel]) {
@@ -980,7 +1051,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                     ((void (*)(id, SEL, double))objc_msgSend)(axClient, timeoutSel, 1.5);
                 } @catch (NSException *ignored) {}
             }
-            sAXSubsystemLoaded = YES;
+            if (loadOk) {
+                sAXSubsystemLoaded = YES;
+            }
         }
 
         // 跨版本兼容：iOS 17-27 为 requestSnapshotForElement:...，iOS 15-16 为 snapshotForElement:...
@@ -1018,30 +1091,49 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         }
 
         NSMutableArray *targets = [NSMutableArray array];
+        NSMutableSet<NSNumber *> *seenPids = [NSMutableSet set];
+        SEL pidSel = NSSelectorFromString(@"processIdentifier");
+        void (^appendUniqueTarget)(id) = ^(id elem) {
+            if (elem == nil) { return; }
+            if ([elem respondsToSelector:pidSel]) {
+                int pid = ((int (*)(id, SEL))objc_msgSend)(elem, pidSel);
+                if (pid > 0) {
+                    if ([seenPids containsObject:@(pid)]) { return; }
+                    [seenPids addObject:@(pid)];
+                }
+            } else if ([targets containsObject:elem]) {
+                return;
+            }
+            [targets addObject:elem];
+        };
+
         id activeApps = ((id (*)(id, SEL))objc_msgSend)(axClient, activeSel);
         if ([activeApps isKindOfClass:[NSArray class]]) {
-            [targets addObjectsFromArray:(NSArray *)activeApps];
+            for (id item in (NSArray *)activeApps) { appendUniqueTarget(item); }
         }
         if (targets.count == 0) {
             SEL fallbackActive = NSSelectorFromString(@"activeApplications");
             if ([axClient respondsToSelector:fallbackActive]) {
                 id fallback = ((id (*)(id, SEL))objc_msgSend)(axClient, fallbackActive);
                 if ([fallback isKindOfClass:[NSArray class]]) {
-                    [targets addObjectsFromArray:(NSArray *)fallback];
-                }
-            }
-        }
-        if (includeSpringBoard) {
-            SEL sysSel = NSSelectorFromString(@"systemApplication");
-            if ([axClient respondsToSelector:sysSel]) {
-                id sysApp = ((id (*)(id, SEL))objc_msgSend)(axClient, sysSel);
-                if (sysApp != nil) {
-                    [targets addObject:sysApp];
+                    for (id item in (NSArray *)fallback) { appendUniqueTarget(item); }
                 }
             }
         }
 
-        [self ensureAXCacheInitialized];
+        id sysApp = nil;
+        int sysAppPid = -1;
+        SEL sysSel = NSSelectorFromString(@"systemApplication");
+        if ([axClient respondsToSelector:sysSel]) {
+            sysApp = ((id (*)(id, SEL))objc_msgSend)(axClient, sysSel);
+            if (sysApp != nil && [sysApp respondsToSelector:pidSel]) {
+                sysAppPid = ((int (*)(id, SEL))objc_msgSend)(sysApp, pidSel);
+            }
+        }
+        if (includeSpringBoard && sysApp != nil) {
+            appendUniqueTarget(sysApp);
+        }
+
         NSMutableDictionary<NSString *, id> *localAXMap = [NSMutableDictionary dictionary];
         NSMutableArray<NSMutableDictionary<NSString *, id> *> *nodes = [NSMutableArray array];
         NSMutableArray<NSString *> *errors = [NSMutableArray array];
@@ -1049,6 +1141,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
         for (NSUInteger idx = 0; idx < targets.count; idx++) {
             id axElem = targets[idx];
+            int elemPid = ([axElem respondsToSelector:pidSel]) ? ((int (*)(id, SEL))objc_msgSend)(axElem, pidSel) : 0;
+            BOOL isSpringBoardElem = (sysApp != nil && (axElem == sysApp || [axElem isEqual:sysApp] || (sysAppPid > 0 && elemPid == sysAppPid)));
+
             NSError *err = nil;
             id snapshot = ((id (*)(id, SEL, id, id, id, NSError * __autoreleasing *))objc_msgSend)(
                 axClient, snapSel, axElem, attrs, params, &err
@@ -1057,14 +1152,16 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 [errors addObject:err.localizedDescription ?: [err description]];
             }
             if (snapshot != nil) {
-                NSString *procName = (includeSpringBoard && idx == targets.count - 1 && targets.count > 1)
+                NSString *procName = isSpringBoardElem
                     ? @"SpringBoard"
                     : [NSString stringWithFormat:@"ActiveApp_%lu", (unsigned long)idx];
+                // 为 SpringBoard 独立预留 120 个保底节点配额，防止业务 App 长列表耗尽 nodeLimit 导致系统权限弹窗漏抓
+                NSInteger effectiveMaxNodes = isSpringBoardElem ? MAX(nodeLimit, (NSInteger)nodes.count + 120) : nodeLimit;
                 [self collectSnapshot:snapshot
                             parentUid:@""
                                 depth:0
                              maxDepth:depthLimit
-                             maxNodes:nodeLimit
+                             maxNodes:effectiveMaxNodes
                           processName:procName
                             axMapInto:localAXMap
                                  into:nodes];
@@ -1072,10 +1169,21 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         }
 
         if (nodes.count > 0) {
-            NSString *firstProc = [nodes.firstObject[@"process"] isKindOfClass:[NSString class]]
-                ? nodes.firstObject[@"process"]
-                : nil;
-            [self mergeAXElementsIntoRingCache:localAXMap foregroundProcess:firstProc];
+            NSMutableArray<NSString *> *orderedUIDs = [NSMutableArray arrayWithCapacity:nodes.count];
+            NSString *firstNonSBProc = nil;
+            for (NSDictionary *nd in nodes) {
+                NSString *u = nd[@"uid"];
+                if ([u isKindOfClass:[NSString class]] && u.length > 0) {
+                    [orderedUIDs addObject:u];
+                }
+                if (firstNonSBProc == nil) {
+                    NSString *p = nd[@"process"];
+                    if ([p isKindOfClass:[NSString class]] && p.length > 0 && ![p isEqualToString:@"SpringBoard"]) {
+                        firstNonSBProc = p;
+                    }
+                }
+            }
+            [self mergeAXElementsIntoRingCache:localAXMap orderedUIDs:orderedUIDs foregroundProcess:firstNonSBProc];
         }
 
         NSInteger costMs = (NSInteger)([[NSDate date] timeIntervalSinceDate:start] * 1000.0);
@@ -1116,6 +1224,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             @"message": [NSString stringWithFormat:@"XCAXClient 异常 %@: %@", exception.name, exception.reason ?: @""],
             @"fallback": fallback
         };
+    } @finally {
+        [sXCTestDriverLock unlock];
     }
     } // @autoreleasepool
 }
@@ -1246,7 +1356,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                             axMapInto:localAXMap
                                  into:nodes];
                 if (nodes.count > 0) {
-                    [self mergeAXElementsIntoRingCache:localAXMap foregroundProcess:nil];
+                    [self mergeAXElementsIntoRingCache:localAXMap orderedUIDs:nil foregroundProcess:nil];
                     break;
                 }
             }
@@ -1271,40 +1381,83 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     }
 }
 
-/// 统一派发 XCSynthesizedEventRecord：优先 record.synthesizeWithError:，失败则回退 daemonSession.synthesizeEvent:completion:
-+ (BOOL)dispatchSynthesizedRecord:(id)record errorOut:(NSString * _Nonnull * _Nonnull)errorOut {
-    SEL synthSel = NSSelectorFromString(@"synthesizeWithError:");
-    if ([record respondsToSelector:synthSel]) {
-        NSError *err = nil;
-        BOOL ok = ((BOOL (*)(id, SEL, NSError * __autoreleasing *))objc_msgSend)(record, synthSel, &err);
-        if (ok) {
-            *errorOut = @"";
-            return YES;
+/// 统一派发 XCSynthesizedEventRecord：优先 record.synthesizeWithError:，失败则回退 XCUIDevice.eventSynthesizer 或 daemonSession.synthesizeEvent:completion:
++ (BOOL)dispatchSynthesizedRecord:(id)record
+                 expectedDuration:(NSTimeInterval)expectedDuration
+                         errorOut:(NSString * _Nonnull * _Nonnull)errorOut {
+    [self ensureAXCacheInitialized];
+    [sXCTestDriverLock lock];
+    @try {
+        SEL synthSel = NSSelectorFromString(@"synthesizeWithError:");
+        if ([record respondsToSelector:synthSel]) {
+            NSError *err = nil;
+            BOOL ok = ((BOOL (*)(id, SEL, NSError * __autoreleasing *))objc_msgSend)(record, synthSel, &err);
+            if (ok) {
+                *errorOut = @"";
+                return YES;
+            }
+            *errorOut = err ? (err.localizedDescription ?: [err description]) : @"synthesizeWithError 返回 NO";
         }
-        *errorOut = err ? (err.localizedDescription ?: [err description]) : @"synthesizeWithError 返回 NO";
-    }
 
-    // 回退路径：经由 XCTRunnerDaemonSession.synthesizeEvent:completion:
-    id session = [self sharedDaemonSession];
-    SEL sessSynthSel = NSSelectorFromString(@"synthesizeEvent:completion:");
-    if (session != nil && [session respondsToSelector:sessSynthSel]) {
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block BOOL callbackOk = NO;
-        __block NSString *callbackErr = @"";
-        void (^completion)(NSError * _Nullable) = ^(NSError * _Nullable err) {
-            callbackOk = (err == nil);
-            callbackErr = err ? (err.localizedDescription ?: [err description]) : @"";
-            dispatch_semaphore_signal(sem);
-        };
-        ((void (*)(id, SEL, id, id))objc_msgSend)(session, sessSynthSel, record, completion);
-        long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)));
-        if (waitRes == 0) {
-            *errorOut = callbackErr;
-            return callbackOk;
+        NSTimeInterval waitTimeout = MAX(5.0, expectedDuration + 4.0);
+        SEL sessSynthSel = NSSelectorFromString(@"synthesizeEvent:completion:");
+
+        // 回退路径 1：XCUIDevice.sharedDevice.eventSynthesizer (iOS 17-27)
+        id dev = [self sharedXCUIDevice];
+        SEL evSynthPropSel = NSSelectorFromString(@"eventSynthesizer");
+        if (dev != nil && [dev respondsToSelector:evSynthPropSel]) {
+            id evSynth = ((id (*)(id, SEL))objc_msgSend)(dev, evSynthPropSel);
+            if (evSynth != nil && [evSynth respondsToSelector:sessSynthSel]) {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block BOOL cbOk = NO;
+                __block NSString *cbErr = @"";
+                void (^completion)(BOOL, NSError * _Nullable) = ^(BOOL res, NSError * _Nullable err) {
+                    cbOk = res && (err == nil);
+                    cbErr = err ? (err.localizedDescription ?: [err description]) : @"";
+                    dispatch_semaphore_signal(sem);
+                };
+                NSInteger argCnt = [self expectedCompletionBlockArgCountForTarget:evSynth selector:sessSynthSel];
+                if (argCnt == 1) {
+                    void (^completion1)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+                        cbOk = (err == nil);
+                        cbErr = err ? (err.localizedDescription ?: [err description]) : @"";
+                        dispatch_semaphore_signal(sem);
+                    };
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(evSynth, sessSynthSel, record, completion1);
+                } else {
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(evSynth, sessSynthSel, record, completion);
+                }
+                if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitTimeout * NSEC_PER_SEC))) == 0 && cbOk) {
+                    *errorOut = @"";
+                    return YES;
+                }
+                if (cbErr.length > 0) { *errorOut = cbErr; }
+            }
         }
-        *errorOut = @"synthesizeEvent:completion: 等待超时 (>5s)";
+
+        // 回退路径 2：经由 XCTRunnerDaemonSession.synthesizeEvent:completion:
+        id session = [self sharedDaemonSession];
+        if (session != nil && [session respondsToSelector:sessSynthSel]) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block BOOL callbackOk = NO;
+            __block NSString *callbackErr = @"";
+            void (^completion)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+                callbackOk = (err == nil);
+                callbackErr = err ? (err.localizedDescription ?: [err description]) : @"";
+                dispatch_semaphore_signal(sem);
+            };
+            ((void (*)(id, SEL, id, id))objc_msgSend)(session, sessSynthSel, record, completion);
+            long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitTimeout * NSEC_PER_SEC)));
+            if (waitRes == 0) {
+                *errorOut = callbackErr;
+                return callbackOk;
+            }
+            *errorOut = @"synthesizeEvent:completion: 等待超时";
+        }
+        return NO;
+    } @finally {
+        [sXCTestDriverLock unlock];
     }
-    return NO;
 }
 
 + (NSDictionary<NSString *, id> *)synthesizeTapAtX:(double)x
@@ -1321,12 +1474,10 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         SEL initTouchSel = NSSelectorFromString(@"initForTouchAtPoint:offset:");
         SEL liftSel = NSSelectorFromString(@"liftUpAtOffset:");
         SEL addPathSel = NSSelectorFromString(@"addPointerEventPath:");
-        SEL synthSel = NSSelectorFromString(@"synthesizeWithError:");
 
         if (![pathCls instancesRespondToSelector:initTouchSel] ||
             ![pathCls instancesRespondToSelector:liftSel] ||
-            ![recCls instancesRespondToSelector:addPathSel] ||
-            ![recCls instancesRespondToSelector:synthSel]) {
+            ![recCls instancesRespondToSelector:addPathSel]) {
             return @{
                 @"ok": @NO,
                 @"message": @"触控合成类缺少预期 selector",
@@ -1353,7 +1504,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         ((void (*)(id, SEL, id))objc_msgSend)(record, addPathSel, path);
 
         NSString *errMsg = @"";
-        BOOL ok = [self dispatchSynthesizedRecord:record errorOut:&errMsg];
+        BOOL ok = [self dispatchSynthesizedRecord:record expectedDuration:holdSec errorOut:&errMsg];
         return @{
             @"ok": @(ok),
             @"x": @(x),
@@ -1387,13 +1538,11 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         SEL moveSel = NSSelectorFromString(@"moveToPoint:atOffset:");
         SEL liftSel = NSSelectorFromString(@"liftUpAtOffset:");
         SEL addPathSel = NSSelectorFromString(@"addPointerEventPath:");
-        SEL synthSel = NSSelectorFromString(@"synthesizeWithError:");
 
         if (![pathCls instancesRespondToSelector:initTouchSel] ||
             ![pathCls instancesRespondToSelector:moveSel] ||
             ![pathCls instancesRespondToSelector:liftSel] ||
-            ![recCls instancesRespondToSelector:addPathSel] ||
-            ![recCls instancesRespondToSelector:synthSel]) {
+            ![recCls instancesRespondToSelector:addPathSel]) {
             return @{ @"ok": @NO, @"message": @"滑动合成缺少预期 selector" };
         }
 
@@ -1435,7 +1584,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         ((void (*)(id, SEL, id))objc_msgSend)(record, addPathSel, path);
 
         NSString *errMsg = @"";
-        BOOL ok = [self dispatchSynthesizedRecord:record errorOut:&errMsg];
+        BOOL ok = [self dispatchSynthesizedRecord:record expectedDuration:totalSec errorOut:&errMsg];
         return @{
             @"ok": @(ok),
             @"error": errMsg
@@ -1475,44 +1624,73 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         }
 
         NSMutableArray<NSValue *> *cgPoints = [NSMutableArray arrayWithCapacity:points.count];
+        NSMutableArray<NSNumber *> *explicitPausesSec = [NSMutableArray arrayWithCapacity:points.count];
         for (NSArray<NSNumber *> *pair in points) {
             if ([pair isKindOfClass:[NSArray class]] && pair.count >= 2) {
                 CGPoint p = CGPointMake((CGFloat)[pair[0] doubleValue], (CGFloat)[pair[1] doubleValue]);
                 [cgPoints addObject:[NSValue valueWithCGPoint:p]];
+                double pauseSec = (pair.count >= 3) ? MAX(0.0, [pair[2] doubleValue] / 1000.0) : 0.0;
+                [explicitPausesSec addObject:@(pauseSec)];
             }
         }
         if (cgPoints.count < 2) {
             return @{ @"ok": @NO, @"message": @"有效坐标点不足 2 个" };
         }
 
-        double totalDist = 0.0;
+        // 为相邻重合悬停点（如全面屏底部上滑悬停呼出多任务）赋予等效 110pt 的时间权重，确保产生 ~260ms 真实驻留而非 0ms
+        NSMutableArray<NSNumber *> *segWeights = [NSMutableArray arrayWithCapacity:cgPoints.count];
+        double totalWeight = 0.0;
         for (NSUInteger i = 1; i < cgPoints.count; i++) {
             CGPoint a = [cgPoints[i - 1] CGPointValue];
             CGPoint b = [cgPoints[i] CGPointValue];
-            totalDist += hypot(b.x - a.x, b.y - a.y);
+            double dist = hypot(b.x - a.x, b.y - a.y);
+            double w = (dist < 0.8) ? 110.0 : dist;
+            [segWeights addObject:@(w)];
+            totalWeight += w;
         }
-        if (totalDist < 1.0) { totalDist = 1.0; }
+        if (totalWeight < 1.0) { totalWeight = 1.0; }
 
-        NSTimeInterval totalSec = MAX(0.10, (double)durationMs / 1000.0);
+        NSTimeInterval moveBudgetSec = MAX(0.10, (double)durationMs / 1000.0);
         CGPoint p0 = [cgPoints[0] CGPointValue];
         id path = ((id (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)([pathCls alloc], initTouchSel, p0, 0.0);
 
-        double accDist = 0.0;
+        NSTimeInterval lastOffset = 0.0;
+        double accWeight = 0.0;
+        NSTimeInterval extraPauseAccum = [explicitPausesSec[0] doubleValue];
+        if (extraPauseAccum > 0.005) {
+            lastOffset += extraPauseAccum;
+            ((void (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)(path, moveSel, p0, lastOffset);
+        }
+
         for (NSUInteger i = 1; i < cgPoints.count; i++) {
             CGPoint a = [cgPoints[i - 1] CGPointValue];
             CGPoint b = [cgPoints[i] CGPointValue];
             double segLen = hypot(b.x - a.x, b.y - a.y);
-            NSInteger subSteps = MAX(1, (NSInteger)ceil(segLen / 10.0));
+            double segW = [segWeights[i - 1] doubleValue];
+            NSInteger subSteps = (segLen < 0.8) ? 5 : MAX(1, (NSInteger)ceil(segLen / 10.0));
             for (NSInteger s = 1; s <= subSteps; s++) {
                 double ratio = (double)s / (double)subSteps;
-                CGPoint interp = CGPointMake(a.x + (b.x - a.x) * (CGFloat)ratio, a.y + (b.y - a.y) * (CGFloat)ratio);
-                double curDist = accDist + segLen * ratio;
-                NSTimeInterval t = totalSec * (curDist / totalDist);
+                // 原地悬停段加入 0.15pt 亚像素微颤，维持 iOS HID 手势识别器的驻留判定且时间戳严格单调递增
+                CGFloat jitter = (segLen < 0.8 && (s % 2 == 1)) ? 0.15 : 0.0;
+                CGPoint interp = CGPointMake(a.x + (b.x - a.x) * (CGFloat)ratio + jitter, a.y + (b.y - a.y) * (CGFloat)ratio);
+                double curW = accWeight + segW * ratio;
+                NSTimeInterval t = extraPauseAccum + moveBudgetSec * (curW / totalWeight);
+                if (t <= lastOffset + 0.006) {
+                    t = lastOffset + 0.006;
+                }
+                lastOffset = t;
                 ((void (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)(path, moveSel, interp, t);
             }
-            accDist += segLen;
+            accWeight += segW;
+            double ptPause = [explicitPausesSec[i] doubleValue];
+            if (ptPause > 0.005) {
+                extraPauseAccum += ptPause;
+                lastOffset += ptPause;
+                ((void (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)(path, moveSel, b, lastOffset);
+            }
         }
-        ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(path, liftSel, totalSec + 0.025);
+        NSTimeInterval liftAt = lastOffset + 0.03;
+        ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(path, liftSel, liftAt);
 
         id record = nil;
         SEL initNameSel = NSSelectorFromString(@"initWithName:interfaceOrientation:");
@@ -1526,7 +1704,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         ((void (*)(id, SEL, id))objc_msgSend)(record, addPathSel, path);
 
         NSString *errMsg = @"";
-        BOOL ok = [self dispatchSynthesizedRecord:record errorOut:&errMsg];
+        BOOL ok = [self dispatchSynthesizedRecord:record expectedDuration:liftAt errorOut:&errMsg];
         return @{ @"ok": @(ok), @"points": @(cgPoints.count), @"error": errMsg };
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
@@ -1535,9 +1713,10 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 }
 
 + (NSDictionary<NSString *, id> *)performSemanticClickWithNodeUID:(NSString *)nodeUID {
+    [self ensureAXCacheInitialized];
+    [sXCTestDriverLock lock];
     @autoreleasepool {
     @try {
-        [self ensureAXCacheInitialized];
         id axElem = nil;
         [sAXElementCacheLock lock];
         axElem = sRecentAXElementMap[nodeUID];
@@ -1612,6 +1791,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         return @{ @"ok": @NO, @"nodeUID": nodeUID, @"message": @"AXPress 语义点击未被目标控件接受" };
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
+    } @finally {
+        [sXCTestDriverLock unlock];
     }
     } // @autoreleasepool
 }
@@ -1629,17 +1810,25 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         }
 
         SEL initTextSel = NSSelectorFromString(@"initForTextInput");
-        SEL typeTextSel = NSSelectorFromString(@"typeText:atOffset:typingSpeed:shouldRedact:");
+        SEL typeText4Sel = NSSelectorFromString(@"typeText:atOffset:typingSpeed:shouldRedact:");
+        SEL typeText3Sel = NSSelectorFromString(@"typeText:atOffset:typingSpeed:");
         SEL addPathSel = NSSelectorFromString(@"addPointerEventPath:");
 
+        BOOL has4Arg = [pathCls instancesRespondToSelector:typeText4Sel];
+        BOOL has3Arg = [pathCls instancesRespondToSelector:typeText3Sel];
         if (![pathCls instancesRespondToSelector:initTextSel] ||
-            ![pathCls instancesRespondToSelector:typeTextSel] ||
+            (!has4Arg && !has3Arg) ||
             ![recCls instancesRespondToSelector:addPathSel]) {
             return @{ @"ok": @NO, @"message": @"当前系统 XCPointerEventPath 不支持 typeText 合成" };
         }
 
         id path = ((id (*)(id, SEL))objc_msgSend)([pathCls alloc], initTextSel);
-        ((void (*)(id, SEL, id, double, NSUInteger, BOOL))objc_msgSend)(path, typeTextSel, text, 0.0, 60, NO);
+        if (has4Arg) {
+            ((void (*)(id, SEL, id, double, NSUInteger, BOOL))objc_msgSend)(path, typeText4Sel, text, 0.0, 60, NO);
+        } else {
+            // 兼容早期 iOS 15.x (iPhone 6s Plus / 7) 3 参数方法签名
+            ((void (*)(id, SEL, id, double, NSUInteger))objc_msgSend)(path, typeText3Sel, text, 0.0, 60);
+        }
 
         id record = nil;
         SEL initNameSel = NSSelectorFromString(@"initWithName:interfaceOrientation:");
@@ -1653,7 +1842,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         ((void (*)(id, SEL, id))objc_msgSend)(record, addPathSel, path);
 
         NSString *errMsg = @"";
-        BOOL ok = [self dispatchSynthesizedRecord:record errorOut:&errMsg];
+        NSTimeInterval estDur = MAX(0.5, (double)text.length / 32.0);
+        BOOL ok = [self dispatchSynthesizedRecord:record expectedDuration:estDur errorOut:&errMsg];
         return @{
             @"ok": @(ok),
             @"length": @(text.length),
@@ -1666,6 +1856,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 }
 
 + (nullable UIImage *)captureScreenshotImage {
+    [self ensureAXCacheInitialized];
+    [sXCTestDriverLock lock];
     @autoreleasepool {
     @try {
         Class screenCls = NSClassFromString(@"XCUIScreen");
@@ -1696,6 +1888,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         return nil;
     } @catch (NSException *ignored) {
         return nil;
+    } @finally {
+        [sXCTestDriverLock unlock];
     }
     } // @autoreleasepool
 }
@@ -1726,10 +1920,53 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     return jpegOut;
 }
 
+/// 从遵循的 ObjC 协议 Extended Type Encoding 中精确反射 completion block 的参数个数（1=(NSError*), 2=(BOOL, NSError*)），彻底杜绝跨签名读 ARM64 x2 脏寄存器
++ (NSInteger)expectedCompletionBlockArgCountForTarget:(nullable id)target selector:(SEL)sel {
+    if (target == nil || sel == NULL) { return 0; }
+    Class cur = [target class];
+    while (cur != Nil) {
+        unsigned int pCount = 0;
+        Protocol * __unsafe_unretained *protos = class_copyProtocolList(cur, &pCount);
+        if (protos != NULL) {
+            for (unsigned int i = 0; i < pCount; i++) {
+                for (int req = 0; req <= 1; req++) {
+                    struct objc_method_description desc = protocol_getMethodDescription(protos[i], sel, req == 1, YES);
+                    if (desc.types != NULL) {
+                        const char *blkSig = strstr(desc.types, "@?<");
+                        if (blkSig != NULL) {
+                            const char *afterBlockSelf = strstr(blkSig + 3, "@?");
+                            if (afterBlockSelf != NULL) {
+                                char firstParam = afterBlockSelf[2];
+                                free(protos);
+                                if (firstParam == 'B' || firstParam == 'c') { return 2; }
+                                if (firstParam == '@') { return 1; }
+                            }
+                        }
+                    }
+                }
+            }
+            free(protos);
+        }
+        cur = class_getSuperclass(cur);
+    }
+    return 0;
+}
+
++ (void)invalidateForegroundInfoMicroCache {
+    [self ensureAXCacheInitialized];
+    [sAXElementCacheLock lock];
+    sCachedForegroundInfo = nil;
+    sCachedForegroundInfoTime = 0;
+    [sAXElementCacheLock unlock];
+}
+
 + (NSDictionary<NSString *, id> *)launchApplicationWithBundleID:(NSString *)bundleID {
     if (bundleID.length == 0) {
         return @{ @"ok": @NO, @"message": @"bundleID 不能为空" };
     }
+    [self ensureAXCacheInitialized];
+    [self invalidateForegroundInfoMicroCache];
+    [sXCTestDriverLock lock];
     @try {
         id session = [self sharedDaemonSession];
         SEL launchSel = NSSelectorFromString(@"launchApplicationWithPath:bundleID:arguments:environment:completion:");
@@ -1737,19 +1974,27 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             __block BOOL ok = NO;
             __block NSString *errMsg = @"";
-            // 注意：XCTRunnerDaemonSession 该回调签名为 void (^)(BOOL launched, NSError * _Nullable error)
-            void (^completion)(BOOL, NSError * _Nullable) = ^(BOOL launched, NSError * _Nullable err) {
-                ok = launched && (err == nil);
-                errMsg = err ? (err.localizedDescription ?: [err description]) : @"";
-                dispatch_semaphore_signal(sem);
-            };
-            ((void (*)(id, SEL, id, id, id, id, id))objc_msgSend)(session, launchSel, nil, bundleID, @[], @{}, completion);
+            NSInteger argCnt = [self expectedCompletionBlockArgCountForTarget:session selector:launchSel];
+            if (argCnt == 1) {
+                void (^completion1)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+                    ok = (err == nil);
+                    errMsg = err ? (err.localizedDescription ?: [err description]) : @"";
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, id, id, id, id))objc_msgSend)(session, launchSel, nil, bundleID, @[], @{}, completion1);
+            } else {
+                void (^completion2)(BOOL, NSError * _Nullable) = ^(BOOL launched, NSError * _Nullable err) {
+                    ok = launched && (err == nil);
+                    errMsg = err ? (err.localizedDescription ?: [err description]) : @"";
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, id, id, id, id))objc_msgSend)(session, launchSel, nil, bundleID, @[], @{}, completion2);
+            }
             long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)));
             if (waited != 0) {
                 return @{ @"ok": @NO, @"message": @"启动应用等待超时 (>8s)" };
             }
             if (ok) {
-                [self ensureAXCacheInitialized];
                 [sAXElementCacheLock lock];
                 sLastForegroundSummary = bundleID;
                 [sAXElementCacheLock unlock];
@@ -1770,6 +2015,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         return @{ @"ok": @NO, @"message": @"DaemonSession 未就绪或不支持 launchApplication" };
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
+    } @finally {
+        [sXCTestDriverLock unlock];
     }
 }
 
@@ -1777,23 +2024,36 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     if (bundleID.length == 0) {
         return @{ @"ok": @NO, @"message": @"bundleID 不能为空" };
     }
+    [self ensureAXCacheInitialized];
+    [self invalidateForegroundInfoMicroCache];
+    [sXCTestDriverLock lock];
     @try {
-        // 1. 优先尝试 DaemonSession XPC 异步终止（使用无 ARC retain 的标量回调兼容单参/双参签名，且不阻塞主线程）
         id session = [self sharedDaemonSession];
         SEL sessTermSel = NSSelectorFromString(@"terminateApplicationWithBundleID:pid:completion:");
         if (session != nil && [session respondsToSelector:sessTermSel]) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             __block BOOL ok = NO;
-            void (^completion)(uintptr_t, uintptr_t) = ^(uintptr_t a1, uintptr_t a2) {
-                if (a1 == 0 || a1 == 1) {
-                    ok = (a1 == 1) || (a2 == 0);
-                } else {
-                    // 单参 (NSError *) 且非空指针表示出错
-                    ok = NO;
-                }
-                dispatch_semaphore_signal(sem);
-            };
-            ((void (*)(id, SEL, id, int, id))objc_msgSend)(session, sessTermSel, bundleID, 0, completion);
+            NSInteger argCnt = [self expectedCompletionBlockArgCountForTarget:session selector:sessTermSel];
+            if (argCnt == 2) {
+                void (^completion2)(BOOL, NSError * _Nullable) = ^(BOOL terminated, NSError * _Nullable err) {
+                    ok = terminated && (err == nil);
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, int, id))objc_msgSend)(session, sessTermSel, bundleID, 0, completion2);
+            } else if (argCnt == 1) {
+                void (^completion1)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+                    ok = (err == nil);
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, int, id))objc_msgSend)(session, sessTermSel, bundleID, 0, completion1);
+            } else {
+                // 单寄存器安全判定（绝不读取未初始化的 x2 寄存器）
+                void (^completionSafe)(uintptr_t) = ^(uintptr_t a1) {
+                    ok = (a1 == 0 || a1 == 1);
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, int, id))objc_msgSend)(session, sessTermSel, bundleID, 0, completionSafe);
+            }
             long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)));
             if (waited == 0 && ok) {
                 return @{ @"ok": @YES, @"bundleID": bundleID, @"via": @"DaemonSession" };
@@ -1833,33 +2093,56 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         return @{ @"ok": @NO, @"bundleID": bundleID, @"message": @"当前环境不支持或超时未能终止应用" };
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
+    } @finally {
+        [sXCTestDriverLock unlock];
     }
 }
 
 + (NSDictionary<NSString *, id> *)openURLString:(NSString *)urlString {
+    if (urlString.length == 0) {
+        return @{ @"ok": @NO, @"message": @"URL 不能为空" };
+    }
     NSURL *url = [NSURL URLWithString:urlString];
+    if (url == nil) {
+        // 兼容 iOS 15-16 对含中文或空格 URL 未自动百分号编码
+        NSString *encoded = [urlString stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+        if (encoded.length > 0) {
+            url = [NSURL URLWithString:encoded];
+        }
+    }
     if (url == nil) {
         return @{ @"ok": @NO, @"message": @"URL 格式无效" };
     }
+    [self ensureAXCacheInitialized];
+    [self invalidateForegroundInfoMicroCache];
+    [sXCTestDriverLock lock];
     @try {
-        // 1. 优先尝试 DaemonSession 跨进程打开 URL（标量 block 参数避免跨 iOS 版本单参/双参 ARC retain 崩溃）
         id session = [self sharedDaemonSession];
         SEL openSel = NSSelectorFromString(@"openDefaultApplicationForURL:completion:");
         if (session != nil && [session respondsToSelector:openSel]) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             __block BOOL ok = NO;
-            void (^completion)(uintptr_t, uintptr_t) = ^(uintptr_t a1, uintptr_t a2) {
-                if (a1 == 1) {
-                    ok = (a2 == 0);
-                } else if (a1 == 0) {
-                    // 兼容单参 (NSError *err == nil) 与双参 (BOOL opened == NO)
-                    ok = (a2 == 0);
-                } else {
-                    ok = NO;
-                }
-                dispatch_semaphore_signal(sem);
-            };
-            ((void (*)(id, SEL, id, id))objc_msgSend)(session, openSel, url, completion);
+            NSInteger argCnt = [self expectedCompletionBlockArgCountForTarget:session selector:openSel];
+            if (argCnt == 2) {
+                void (^completion2)(BOOL, NSError * _Nullable) = ^(BOOL opened, NSError * _Nullable err) {
+                    ok = opened && (err == nil);
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, id))objc_msgSend)(session, openSel, url, completion2);
+            } else if (argCnt == 1) {
+                void (^completion1)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+                    ok = (err == nil);
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, id))objc_msgSend)(session, openSel, url, completion1);
+            } else {
+                // 单寄存器安全判定（绝不读 x2 脏寄存器）
+                void (^completionSafe)(uintptr_t) = ^(uintptr_t a1) {
+                    ok = (a1 == 1);
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, id))objc_msgSend)(session, openSel, url, completionSafe);
+            }
             long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)));
             if (waited == 0 && ok) {
                 return @{ @"ok": @YES, @"url": urlString, @"via": @"DaemonSession" };
@@ -1893,6 +2176,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         return @{ @"ok": @(uiOpened), @"url": urlString, @"via": @"UIApplication" };
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
+    } @finally {
+        [sXCTestDriverLock unlock];
     }
 }
 
@@ -1939,6 +2224,15 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 + (NSDictionary<NSString *, id> *)foregroundApplicationInfo {
     @autoreleasepool {
     [self ensureAXCacheInitialized];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    [sAXElementCacheLock lock];
+    NSDictionary<NSString *, id> *recentInfo = (sCachedForegroundInfo != nil && (now - sCachedForegroundInfoTime) < 0.25) ? sCachedForegroundInfo : nil;
+    [sAXElementCacheLock unlock];
+    if (recentInfo != nil) {
+        return recentInfo;
+    }
+
+    [sXCTestDriverLock lock];
     NSString *selfBid = [[NSBundle mainBundle] bundleIdentifier] ?: @"com.iautojs.runner";
     @try {
         id axClient = [self sharedAXClient];
@@ -1951,7 +2245,12 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             if ([activeApps isKindOfClass:[NSArray class]]) {
                 NSArray *arr = (NSArray *)activeApps;
                 if (arr.count == 0) {
-                    return @{ @"bundleId": @"com.apple.springboard", @"name": @"SpringBoard", @"pid": @0 };
+                    NSDictionary *sbInfo = @{ @"bundleId": @"com.apple.springboard", @"name": @"SpringBoard", @"pid": @0 };
+                    [sAXElementCacheLock lock];
+                    sCachedForegroundInfo = sbInfo;
+                    sCachedForegroundInfoTime = now;
+                    [sAXElementCacheLock unlock];
+                    return sbInfo;
                 }
                 id firstElem = arr.firstObject;
                 int pid = 0;
@@ -1960,7 +2259,12 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                     pid = ((int (*)(id, SEL))objc_msgSend)(firstElem, pidSel);
                 }
                 if (pid == [self currentProcessID]) {
-                    return @{ @"bundleId": selfBid, @"name": @"iAutoJS", @"pid": @(pid) };
+                    NSDictionary *selfInfo = @{ @"bundleId": selfBid, @"name": @"iAutoJS", @"pid": @(pid) };
+                    [sAXElementCacheLock lock];
+                    sCachedForegroundInfo = selfInfo;
+                    sCachedForegroundInfoTime = now;
+                    [sAXElementCacheLock unlock];
+                    return selfInfo;
                 }
 
                 // 1. 尝试直接从 XCAccessibilityElement 或极浅 1 层快照读取 identifier / label
@@ -2019,14 +2323,22 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 if (foundBid.length == 0) {
                     foundBid = foundLabel.length > 0 ? foundLabel : [NSString stringWithFormat:@"pid.%d", pid];
                 }
-                return @{
+                NSDictionary *outInfo = @{
                     @"bundleId": foundBid,
                     @"name": foundLabel.length > 0 ? foundLabel : foundBid,
                     @"pid": @(pid)
                 };
+                [sAXElementCacheLock lock];
+                sCachedForegroundInfo = outInfo;
+                sCachedForegroundInfoTime = CFAbsoluteTimeGetCurrent();
+                [sAXElementCacheLock unlock];
+                return outInfo;
             }
         }
-    } @catch (NSException *ignored) {}
+    } @catch (NSException *ignored) {
+    } @finally {
+        [sXCTestDriverLock unlock];
+    }
 
     [sAXElementCacheLock lock];
     NSString *fallback = sLastForegroundSummary;
@@ -2042,23 +2354,42 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 }
 
 + (NSDictionary<NSString *, id> *)pressHardwareButtonNamed:(NSString *)buttonName {
+    [self ensureAXCacheInitialized];
+    [self invalidateForegroundInfoMicroCache];
+    [sXCTestDriverLock lock];
     @try {
         id dev = [self sharedXCUIDevice];
         if (dev == nil) {
             return @{ @"ok": @NO, @"message": @"XCUIDevice.sharedDevice 不可用" };
         }
-        NSString *lower = [buttonName lowercaseString];
+        NSString *lower = [[buttonName ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlinesCharacterSet]] lowercaseString];
         if ([lower isEqualToString:@"lock"]) {
             SEL lockSel = NSSelectorFromString(@"pressLockButton");
             if ([dev respondsToSelector:lockSel]) {
                 ((void (*)(id, SEL))objc_msgSend)(dev, lockSel);
                 return @{ @"ok": @YES, @"button": @"lock" };
             }
+            // iOS 15-27 备选私有静音按键 selector (_silentPressButton: 4 = Lock/Power)
+            SEL silentSel = NSSelectorFromString(@"_silentPressButton:");
+            if ([dev respondsToSelector:silentSel]) {
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, silentSel, 4);
+                return @{ @"ok": @YES, @"button": @"lock", @"via": @"_silentPressButton" };
+            }
+            return @{ @"ok": @NO, @"button": @"lock", @"message": @"当前系统 XCUIDevice 不支持锁屏键合成" };
         }
+
         // XCUIDeviceButton: 1=home, 2=volumeUp, 3=volumeDown
-        NSInteger btnCode = 1;
-        if ([lower isEqualToString:@"volumeup"]) { btnCode = 2; }
-        else if ([lower isEqualToString:@"volumedown"]) { btnCode = 3; }
+        NSInteger btnCode = 0;
+        if ([lower isEqualToString:@"home"]) {
+            btnCode = 1;
+        } else if ([lower isEqualToString:@"volumeup"] || [lower isEqualToString:@"volume_up"]) {
+            btnCode = 2;
+        } else if ([lower isEqualToString:@"volumedown"] || [lower isEqualToString:@"volume_down"]) {
+            btnCode = 3;
+        } else {
+            return @{ @"ok": @NO, @"button": lower, @"message": [NSString stringWithFormat:@"不支持的物理按键名: %@", buttonName] };
+        }
+
         SEL pressSel = NSSelectorFromString(@"pressButton:");
         if ([dev respondsToSelector:pressSel]) {
             ((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, pressSel, btnCode);
@@ -2067,6 +2398,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         return @{ @"ok": @NO, @"message": @"XCUIDevice 不响应 pressButton:" };
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
+    } @finally {
+        [sXCTestDriverLock unlock];
     }
 }
 

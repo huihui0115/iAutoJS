@@ -94,9 +94,10 @@ async def ws_read_frame(
     reader: asyncio.StreamReader,
     max_frame_bytes: int = MAX_WS_FRAME_BYTES,
     timeout_sec: float = WS_READ_TIMEOUT_SEC,
-) -> Optional[tuple[int, bytes]]:
+) -> Optional[tuple[bool, int, bytes]]:
     hdr = await asyncio.wait_for(reader.readexactly(2), timeout=timeout_sec)
     b1, b2 = hdr[0], hdr[1]
+    fin = (b1 & 0x80) != 0
     opcode = b1 & 0x0F
     masked = (b2 & 0x80) != 0
     length = b2 & 0x7F
@@ -111,7 +112,7 @@ async def ws_read_frame(
     if masked:
         for i in range(length):
             data[i] ^= mask_key[i & 3]
-    return opcode, bytes(data)
+    return fin, opcode, bytes(data)
 
 
 async def ws_send_frame(writer: asyncio.StreamWriter, opcode: int, payload: bytes) -> None:
@@ -277,18 +278,53 @@ async def handle_client(
 
         await agent.send_json("server.welcome", {"serverVersion": "0.5.0"})
 
+        # 支持 RFC 6455 分片帧重组 (URLSessionWebSocketTask 发送 >16KB 验证码大截图时会自动拆为 FIN=0 + opcode=0x0 延续帧)
+        frag_opcode: Optional[int] = None
+        frag_buf = bytearray()
+
         while True:
             frame = await ws_read_frame(reader)
             if frame is None:
                 break
-            opcode, data = frame
+            fin, raw_opcode, raw_data = frame
             agent.last_seen = time.time()
 
-            if opcode == 0x8:
+            # 控制帧 (Close/Ping/Pong) 可随时穿插在数据分片帧之间，必须立即响应且不破坏分片缓冲
+            if raw_opcode == 0x8:
                 break
-            if opcode == 0x9:
-                await agent.send_frame_locked(0xA, data[:125])
+            if raw_opcode == 0x9:
+                await agent.send_frame_locked(0xA, raw_data[:125])
                 continue
+            if raw_opcode == 0xA:
+                continue
+
+            if not fin:
+                if raw_opcode != 0x0:
+                    frag_opcode = raw_opcode
+                    frag_buf.clear()
+                elif frag_opcode is None:
+                    raise ValueError("收到孤立的 WebSocket 延续帧 (opcode=0x0)")
+                if len(frag_buf) + len(raw_data) > MAX_WS_FRAME_BYTES:
+                    raise ValueError("WebSocket 分片重组后总大小超过 16MB 上限")
+                frag_buf.extend(raw_data)
+                continue
+
+            if raw_opcode == 0x0:
+                if frag_opcode is None:
+                    raise ValueError("收到孤立的 WebSocket 结尾延续帧")
+                if len(frag_buf) + len(raw_data) > MAX_WS_FRAME_BYTES:
+                    raise ValueError("WebSocket 分片重组后总大小超过 16MB 上限")
+                frag_buf.extend(raw_data)
+                opcode = frag_opcode
+                data = bytes(frag_buf)
+                frag_opcode = None
+                frag_buf.clear()
+            else:
+                frag_opcode = None
+                frag_buf.clear()
+                opcode = raw_opcode
+                data = raw_data
+
             if opcode == 0x2:
                 if len(data) > 16 and data[:4] == b"IAJS":
                     _, mode, w_pt, h_pt = struct.unpack("!BBHH", data[4:10])

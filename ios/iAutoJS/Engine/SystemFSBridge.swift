@@ -30,6 +30,73 @@ import UIKit
 @objc final class JSSystemBridge: NSObject, JSSystemExport {
     private static let albumTrackerLock = NSLock()
     private static let albumRecordRelPath = ".iauto_album_assets.json"
+    var isCancelledCheck: (() -> Bool)?
+
+    private static func inferExtension(fromMimeType mime: String?, fallback: String) -> String {
+        guard let m = mime?.lowercased() else { return fallback }
+        if m.contains("png") { return "png" }
+        if m.contains("webp") { return "webp" }
+        if m.contains("gif") { return "gif" }
+        if m.contains("heic") || m.contains("heif") { return "heic" }
+        if m.contains("jpeg") || m.contains("jpg") { return "jpg" }
+        if m.contains("quicktime") { return "mov" }
+        if m.contains("mp4") || m.contains("mpeg4") { return "mp4" }
+        if m.contains("x-m4v") { return "m4v" }
+        return fallback
+    }
+
+    /// 启动仅针对 iOS SpringBoard 真实系统相册删除确认框的精准点击猎手（严禁误点前台普通 App 按钮）
+    private static func startSpringBoardDeleteConfirmHunter() -> (() -> Void) {
+        let stopLock = NSLock()
+        var active = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            for _ in 0..<50 {
+                Thread.sleep(forTimeInterval: 0.32)
+                stopLock.lock()
+                let alive = active
+                stopLock.unlock()
+                if !alive { break }
+
+                let snap = SelfRunnerBridge.dumpForegroundNodes(
+                    maxDepth: 12,
+                    maxNodes: 260,
+                    maxChildren: 45,
+                    includeSpringBoard: true
+                )
+                guard let rawNodes = snap["nodes"] as? [[String: Any]] else { continue }
+                for item in rawNodes {
+                    let proc = (item["process"] as? String) ?? ""
+                    guard proc == "SpringBoard" else { continue }
+                    let visible = (item["visible"] as? Bool) ?? true
+                    guard visible else { continue }
+                    let nType = (item["type"] as? String) ?? ""
+                    guard nType == "Button" else { continue }
+
+                    let label = ((item["label"] as? String) ?? (item["title"] as? String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !label.isEmpty else { continue }
+                    let lower = label.lowercased()
+                    let hasZhDelete = label.contains("删除") || label.contains("刪除")
+                    let hasEnDelete = (lower == "delete" || lower.hasPrefix("delete ") || lower.hasPrefix("delete("))
+                    let isCancelOrNeg = label.contains("不") || label.contains("取消") ||
+                                        lower.contains("don't") || lower.contains("dont") || lower.contains("cancel")
+                    if (hasZhDelete || hasEnDelete) && !isCancelOrNeg {
+                        let x = ((item["x"] as? Double) ?? 0) + ((item["width"] as? Double) ?? 0) * 0.5
+                        let y = ((item["y"] as? Double) ?? 0) + ((item["height"] as? Double) ?? 0) * 0.5
+                        if x > 0 && y > 0 {
+                            _ = SelfRunnerBridge.synthesizeTap(x: x, y: y, durationMs: 45)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        return {
+            stopLock.lock()
+            active = false
+            stopLock.unlock()
+        }
+    }
 
     func getClipboard() -> String {
         if Thread.isMainThread {
@@ -124,26 +191,54 @@ import UIKit
 
         let targetFileURL: URL
         if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+            if isCancelledCheck?() == true { return false }
             guard let remoteURL = URL(string: trimmed) else { return false }
             let dlSem = DispatchSemaphore(value: 0)
             var downloadedURL: URL?
+            var statusErrMsg: String?
             let defaultExt = (forceKind == "image") ? "jpg" : "mp4"
-            let ext = remoteURL.pathExtension.isEmpty ? defaultExt : remoteURL.pathExtension
-            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("iauto_\(UUID().uuidString).\(ext)")
+            let rawUrlExt = remoteURL.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            let task = URLSession.shared.downloadTask(with: remoteURL) { tmpURL, _, err in
-                if err == nil, let tmpURL = tmpURL {
-                    try? FileManager.default.moveItem(at: tmpURL, to: dest)
-                    downloadedURL = dest
+            let task = URLSession.shared.downloadTask(with: remoteURL) { tmpURL, resp, err in
+                defer { dlSem.signal() }
+                if let err = err {
+                    statusErrMsg = err.localizedDescription
+                    return
                 }
-                dlSem.signal()
+                if let httpResp = resp as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+                    statusErrMsg = "HTTP \(httpResp.statusCode)"
+                    return
+                }
+                guard let tmpURL = tmpURL else { return }
+                let mime = (resp as? HTTPURLResponse)?.mimeType ?? resp?.mimeType
+                let finalExt = rawUrlExt.isEmpty ? Self.inferExtension(fromMimeType: mime, fallback: defaultExt) : rawUrlExt
+                let dest = FileManager.default.temporaryDirectory.appendingPathComponent("iauto_\(UUID().uuidString).\(finalExt)")
+                do {
+                    try FileManager.default.moveItem(at: tmpURL, to: dest)
+                    downloadedURL = dest
+                } catch {
+                    statusErrMsg = error.localizedDescription
+                }
             }
             task.resume()
-            if dlSem.wait(timeout: .now() + Double(timeoutSec)) == .timedOut {
+            let deadline = ProcessInfo.processInfo.systemUptime + Double(max(5, timeoutSec))
+            var finished = false
+            while ProcessInfo.processInfo.systemUptime < deadline {
+                if isCancelledCheck?() == true {
+                    task.cancel()
+                    return false
+                }
+                if dlSem.wait(timeout: .now() + 0.08) == .success {
+                    finished = true
+                    break
+                }
+            }
+            if !finished {
                 task.cancel()
             }
             guard let dl = downloadedURL else {
-                LogStore.shared.error("下载远程媒体入相册失败或超时: \(trimmed)")
+                let reason = statusErrMsg ?? (finished ? "响应为空" : "下载超时")
+                LogStore.shared.error("下载远程媒体入相册失败 (\(reason)): \(trimmed)")
                 return false
             }
             tempCleanupURL = dl
@@ -162,7 +257,7 @@ import UIKit
         } else {
             // 严格限制目录边界（仅在 JS 脚本运行时允许读取当前包内的媒体，防止外部 HTTP API 越权导出已安装加密包私有模板图）
             var resolvedLocal: URL?
-            if allowActivePackageImages, let pkgImgDir = VisionEngine.activePackageImagesDirectory {
+            if allowActivePackageImages, let pkgImgDir = VisionEngine.currentEffectivePackageImagesDirectory {
                 let pkgRoot = pkgImgDir.deletingLastPathComponent().standardizedFileURL.path
                 let pkgPrefix = pkgRoot.hasSuffix("/") ? pkgRoot : (pkgRoot + "/")
                 let imgRoot = pkgImgDir.standardizedFileURL.path
@@ -220,19 +315,32 @@ import UIKit
         return saveOk
     }
 
-    /// 精准清理通过 saveToAlbum 导入的历史自动化素材与临时缓存（保护 16GB/32GB iPhone 7 不爆存储，绝不触碰非脚本相册照片）
+    /// 精准清理通过 saveToAlbum 导入的历史自动化素材与陈旧临时缓存（保护 16GB/32GB iPhone 7 不爆存储，绝不触碰非脚本相册照片）
     /// JS 调用: sys.cleanAlbum(keepLastN?) -> 返回清理的相册条目数
     func cleanAlbum() -> Int {
+        if isCancelledCheck?() == true { return 0 }
         let args = (JSContext.currentArguments() as? [JSValue]) ?? []
         let keepLast = (args.first != nil && !args[0].isUndefined && !args[0].isNull)
             ? max(0, Int(args[0].toInt32()))
             : 0
+        return cleanAlbum(keepLastCount: keepLast)
+    }
 
-        // 顺手清理 tmp 目录下残留的 iauto_* 临时媒体文件
+    func cleanAlbum(keepLastCount: Int) -> Int {
+        let keepLast = max(0, keepLastCount)
+
+        // 仅清理 tmp 目录下超过 10 分钟的陈旧 iauto_* 临时媒体文件，避免误删并发线程正在下载中的文件
         let tmpDir = FileManager.default.temporaryDirectory
-        if let tmpItems = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+        let now = Date()
+        if let tmpItems = try? FileManager.default.contentsOfDirectory(
+            at: tmpDir,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        ) {
             for item in tmpItems where item.lastPathComponent.hasPrefix("iauto_") {
-                try? FileManager.default.removeItem(at: item)
+                let mtime = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if now.timeIntervalSince(mtime) > 600.0 {
+                    try? FileManager.default.removeItem(at: item)
+                }
             }
         }
 
@@ -247,6 +355,10 @@ import UIKit
             Self.saveRecordedAssetIds(remainingIds)
             return 0
         }
+
+        // 启动 SpringBoard 确认弹窗自动点击猎手，解决 iOS 删除相册资产弹出系统确认框卡住 30s 的问题
+        let stopHunter = Self.startSpringBoardDeleteConfirmHunter()
+        defer { stopHunter() }
 
         let delSem = DispatchSemaphore(value: 0)
         var delOk = false
@@ -271,6 +383,7 @@ import UIKit
 
     /// 删除系统相册中的【全部照片与视频】，并在后台联动原生节点自动点击 iOS SpringBoard 弹出的『删除 / Delete』确认框！
     func clearAllPhotos() -> Int {
+        if isCancelledCheck?() == true { return 0 }
         let authSem = DispatchSemaphore(value: 0)
         var authorized = false
         if #available(iOS 14, *) {
@@ -294,37 +407,8 @@ import UIKit
         let totalCount = allAssets.count
         guard totalCount > 0 else { return 0 }
 
-        // 启动后台临时猎手：自动点掉 iOS 系统弹出的 "允许删除 N 张照片吗？ -> [删除 / Delete]" 弹窗
-        let stopWatcherLock = NSLock()
-        var watcherActive = true
-        DispatchQueue.global(qos: .userInitiated).async {
-            for _ in 0..<45 {
-                Thread.sleep(forTimeInterval: 0.35)
-                stopWatcherLock.lock()
-                let alive = watcherActive
-                stopWatcherLock.unlock()
-                if !alive { break }
-
-                let snap = SelfRunnerBridge.dumpForegroundNodes(maxDepth: 12, maxNodes: 250, maxChildren: 40, includeSpringBoard: true)
-                guard let rawNodes = snap["nodes"] as? [[String: Any]] else { continue }
-                for item in rawNodes {
-                    let nType = (item["type"] as? String) ?? ""
-                    guard nType == "Button" else { continue }
-                    let label = ((item["label"] as? String) ?? (item["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let lower = label.lowercased()
-                    let isConfirmDelete = (label.contains("删除") || lower == "delete" || lower.hasPrefix("delete ")) &&
-                                          !label.contains("不") && !lower.contains("don't") && !lower.contains("cancel")
-                    if isConfirmDelete {
-                        let x = ((item["x"] as? Double) ?? 0) + ((item["width"] as? Double) ?? 0) * 0.5
-                        let y = ((item["y"] as? Double) ?? 0) + ((item["height"] as? Double) ?? 0) * 0.5
-                        if x > 0 && y > 0 {
-                            _ = SelfRunnerBridge.synthesizeTap(x: x, y: y, durationMs: 45)
-                            break
-                        }
-                    }
-                }
-            }
-        }
+        let stopHunter = Self.startSpringBoardDeleteConfirmHunter()
+        defer { stopHunter() }
 
         let delSem = DispatchSemaphore(value: 0)
         var delOk = false
@@ -339,10 +423,6 @@ import UIKit
         })
         _ = delSem.wait(timeout: .now() + 25.0)
 
-        stopWatcherLock.lock()
-        watcherActive = false
-        stopWatcherLock.unlock()
-
         if delOk {
             Self.saveRecordedAssetIds([])
             LogStore.shared.info("已清空系统相册全部内容，共删除 \(totalCount) 项媒体文件")
@@ -351,26 +431,44 @@ import UIKit
         return 0
     }
 
-    /// 向媒体文件尾部安全追加 8 字节随机盐并以 64KB 流式分块计算新 MD5（零内存峰值，500MB 大视频也不会触发苹果 7 2GB RAM Jetsam 强杀）
+    /// 向媒体文件尾部安全追加去重数据（MP4/MOV 写入合法 16 字节 ISO BMFF `free` Box，其余格式追加 8 字节随机盐）并流式计算新 MD5
     func modifyFileMD5(_ path: String) -> String {
+        if isCancelledCheck?() == true { return "" }
         guard let url = JSFileSystemBridge.resolveSafeDataURL(path),
-              url != JSFileSystemBridge.dataRootURL,
-              FileManager.default.fileExists(atPath: url.path) else {
-            LogStore.shared.warn("modifyFileMD5 未找到文件: \(path)")
+              url != JSFileSystemBridge.dataRootURL else {
+            LogStore.shared.warn("modifyFileMD5 路径无效: \(path)")
             return ""
         }
-        do {
-            var randomSalt = [UInt8](repeating: 0, count: 8)
-            for i in 0..<8 { randomSalt[i] = UInt8.random(in: 0...255) }
-            let writeHandle = try FileHandle(forWritingTo: url)
-            writeHandle.seekToEndOfFile()
-            writeHandle.write(Data(randomSalt))
-            try writeHandle.close()
+        return JSFileSystemBridge.withFileLock {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                LogStore.shared.warn("modifyFileMD5 未找到文件: \(path)")
+                return ""
+            }
+            do {
+                var randomSalt = [UInt8](repeating: 0, count: 8)
+                for i in 0..<8 { randomSalt[i] = UInt8.random(in: 0...255) }
 
-            return try JSCryptoBridge.streamingMD5Hex(of: url)
-        } catch {
-            LogStore.shared.error("modifyFileMD5 失败: \(error.localizedDescription)")
-            return ""
+                let ext = url.pathExtension.lowercased()
+                let tailBytes: Data
+                if ["mp4", "mov", "m4v"].contains(ext) {
+                    // 标准 16 字节 MP4/QuickTime free Atom Box: [size=16 (Big-Endian)] + ['f','r','e','e'] + [8B salt]
+                    var box: [UInt8] = [0x00, 0x00, 0x00, 0x10, 0x66, 0x72, 0x65, 0x65]
+                    box.append(contentsOf: randomSalt)
+                    tailBytes = Data(box)
+                } else {
+                    tailBytes = Data(randomSalt)
+                }
+
+                let writeHandle = try FileHandle(forWritingTo: url)
+                writeHandle.seekToEndOfFile()
+                writeHandle.write(tailBytes)
+                try writeHandle.close()
+
+                return try JSCryptoBridge.streamingMD5Hex(of: url)
+            } catch {
+                LogStore.shared.error("modifyFileMD5 失败: \(error.localizedDescription)")
+                return ""
+            }
         }
     }
 
@@ -496,6 +594,12 @@ import UIKit
     private static let fileOpLock = NSRecursiveLock()
     private weak var scriptStore: ScriptStore?
 
+    static func withFileLock<T>(_ body: () throws -> T) rethrows -> T {
+        fileOpLock.lock()
+        defer { fileOpLock.unlock() }
+        return try body()
+    }
+
     init(scriptStore: ScriptStore? = nil) {
         self.scriptStore = scriptStore
     }
@@ -585,7 +689,6 @@ import UIKit
     }
 
     static func writeBase64File(relativePath: String, base64String: String) -> Bool {
-        guard let url = resolveSafeDataURL(relativePath), url != dataRootURL else { return false }
         let cleanB64: String
         if let comma = base64String.firstIndex(of: ",") {
             cleanB64 = String(base64String[base64String.index(after: comma)...])
@@ -593,17 +696,23 @@ import UIKit
             cleanB64 = base64String
         }
         guard let data = Data(base64Encoded: cleanB64, options: .ignoreUnknownCharacters) else { return false }
+        return writeRawData(relativePath: relativePath, data: data)
+    }
+
+    static func writeRawData(relativePath: String, data: Data) -> Bool {
+        guard let url = resolveSafeDataURL(relativePath), url != dataRootURL else { return false }
         fileOpLock.lock()
         defer { fileOpLock.unlock() }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
-            if relativePath.contains("template") || url.pathExtension.lowercased() == "png" {
+            let extLower = url.pathExtension.lowercased()
+            if relativePath.contains("template") || extLower == "png" || extLower == "jpg" || extLower == "jpeg" {
                 VisionEngine.clearCaches()
             }
             return true
         } catch {
-            LogStore.shared.error("writeBase64(\(relativePath)) 失败: \(error.localizedDescription)")
+            LogStore.shared.error("写入二进制文件(\(relativePath))失败: \(error.localizedDescription)")
             return false
         }
     }

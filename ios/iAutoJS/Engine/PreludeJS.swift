@@ -156,11 +156,16 @@ enum PreludeJS {
   }
 
   function waitUntil(timeStr) {
-    const parts = String(timeStr || "").trim().split(":");
-    if (parts.length < 2) return false;
-    const hh = Math.min(23, Math.max(0, parseInt(parts[0], 10) || 0));
-    const mm = Math.min(59, Math.max(0, parseInt(parts[1], 10) || 0));
-    const ss = parts.length >= 3 ? Math.min(59, Math.max(0, parseInt(parts[2], 10) || 0)) : 0;
+    const clean = String(timeStr || "").trim();
+    const match = /^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(clean);
+    if (!match) return false;
+    const rawH = parseInt(match[1], 10);
+    const rawM = parseInt(match[2], 10);
+    const rawS = match[3] !== undefined ? parseInt(match[3], 10) : 0;
+    if (isNaN(rawH) || isNaN(rawM) || isNaN(rawS) || rawH < 0 || rawH > 23 || rawM < 0 || rawM > 59 || rawS < 0 || rawS > 59) {
+      return false;
+    }
+    const hh = rawH, mm = rawM, ss = rawS;
 
     const now = new Date();
     const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, ss, 0);
@@ -294,7 +299,7 @@ enum PreludeJS {
 
   /**
    * Anti-Risk Full-Bounds Random Click:
-   * Uniformly picks a safe random point across the inner area of `bounds` (excluding `paddingRatio` border margin).
+   * Intersects `bounds` with visible screen first, then uniformly picks a safe random point across the inner area.
    */
   function tapRectRandomRange(bounds, paddingRatio) {
     if (!bounds) return false;
@@ -302,15 +307,21 @@ enum PreludeJS {
     const h = Number(bounds.height || 0);
     const bx = (bounds.x !== undefined) ? Number(bounds.x) : (Number(bounds.centerX || 0) - w * 0.5);
     const by = (bounds.y !== undefined) ? Number(bounds.y) : (Number(bounds.centerY || 0) - h * 0.5);
-    if (w <= 2 || h <= 2) {
-      return tapPointHuman(bx + w * 0.5, by + h * 0.5, 1.5);
+    const visX0 = Math.max(2, bx);
+    const visY0 = Math.max(2, by);
+    const visX1 = Math.min(device.width - 2, bx + w);
+    const visY1 = Math.min(device.height - 2, by + h);
+    const vw = visX1 - visX0;
+    const vh = visY1 - visY0;
+    if (vw <= 2 || vh <= 2) {
+      const cx = Math.max(2, Math.min(device.width - 2, bx + w * 0.5));
+      const cy = Math.max(2, Math.min(device.height - 2, by + h * 0.5));
+      return tapPointHuman(cx, cy, 1.5);
     }
     const pad = Math.min(0.45, Math.max(0.05, Number(paddingRatio === undefined ? 0.18 : paddingRatio)));
-    const rx = bx + w * randFloat(pad, 1.0 - pad);
-    const ry = by + h * randFloat(pad, 1.0 - pad);
-    const clampedX = Math.max(1, Math.min(device.width - 1, rx));
-    const clampedY = Math.max(1, Math.min(device.height - 1, ry));
-    return gesture.tap(clampedX, clampedY, randInt(38, 84));
+    const rx = visX0 + vw * randFloat(pad, 1.0 - pad);
+    const ry = visY0 + vh * randFloat(pad, 1.0 - pad);
+    return gesture.tap(rx, ry, randInt(38, 84));
   }
 
   function tapPointHuman(x, y, jitterPt) {
@@ -410,7 +421,7 @@ enum PreludeJS {
     const ms = (timeoutMs === undefined) ? 8000 : Math.max(0, Number(timeoutMs));
     const deadline = Date.now() + ms;
     do {
-      const all = node().maxDepth(20).findAll();
+      const all = node().maxDepth(24).findAll();
       for (let i = 0; i < targets.length; i++) {
         const kw = String(targets[i]);
         for (let j = 0; j < all.length; j++) {
@@ -428,7 +439,7 @@ enum PreludeJS {
     const ms = (timeoutMs === undefined) ? 8000 : Math.max(0, Number(timeoutMs));
     const deadline = Date.now() + ms;
     do {
-      const all = node().maxDepth(20).findAll();
+      const all = node().maxDepth(24).findAll();
       const allHit = targets.every(function (kw) {
         const s = String(kw);
         return all.some(function (n) { return nodeMatchesKeyword(n, s); });
@@ -535,7 +546,7 @@ enum PreludeJS {
 
   function clickAny(targets) {
     if (!Array.isArray(targets) || targets.length === 0) return false;
-    const all = node().maxDepth(20).findAll();
+    const all = node().maxDepth(24).findAll();
     for (let i = 0; i < targets.length; i++) {
       const kw = String(targets[i]);
       for (let j = 0; j < all.length; j++) {
@@ -629,22 +640,28 @@ enum PreludeJS {
     return false;
   }
 
+  function waitPageChangeSince(baseFp, timeoutMs) {
+    if (!baseFp || typeof baseFp !== "object") return waitPageChange(timeoutMs);
+    if (hasPageChangedSince(baseFp)) return true;
+    const ms = (timeoutMs === undefined) ? 30000 : Math.max(300, Number(timeoutMs));
+    const deadline = Date.now() + ms;
+    while (!isStopped() && Date.now() < deadline) {
+      sleep(Math.min(700, Math.max(120, deadline - Date.now())));
+      if (hasPageChangedSince(baseFp)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Monitor page over `timeoutMs` (default 30000ms = 30s):
    * Returns `true` immediately as soon as the UI tree or visual canvas changes;
    * Returns `false` if the screen stays completely frozen/unchanged for the entire duration.
    */
   function waitPageChange(timeoutMs) {
-    const ms = (timeoutMs === undefined) ? 30000 : Math.max(400, Number(timeoutMs));
     const baseFp = capturePageFingerprint();
-    const deadline = Date.now() + ms;
-    while (!isStopped() && Date.now() < deadline) {
-      sleep(Math.min(750, Math.max(120, deadline - Date.now())));
-      if (hasPageChangedSince(baseFp)) {
-        return true;
-      }
-    }
-    return false;
+    return waitPageChangeSince(baseFp, timeoutMs);
   }
 
   // --- Spatial Relative Element Lookup (rightOf / leftOf / below / above / near) ---
@@ -822,6 +839,9 @@ enum PreludeJS {
     let field = null;
     if (maybeText === undefined) {
       text = String(targetOrText ?? "");
+      field = node().type("TextField").findOne(0)
+        || node().type("TextView").findOne(0)
+        || node().type("SearchField").findOne(0);
     } else {
       field = isNodeObject(targetOrText) ? targetOrText : wait(targetOrText, 3000);
       if (!field) return false;
@@ -830,27 +850,35 @@ enum PreludeJS {
       text = String(maybeText ?? "");
     }
     setClipboard(text);
-    if (field) {
+    if (field && field.bounds) {
       gesture.longPress(field.bounds.centerX, field.bounds.centerY, 620);
       sleepRandom(300, 480);
     }
-    if (clickAny(["Paste", "粘贴"])) {
+    if (clickAny(["Paste", "粘贴", "貼上"])) {
       return true;
     }
     return gesture.inputText(text);
   }
 
   function clearInput(target) {
-    let existingLen = 30;
+    let existingLen = 36;
     if (target !== undefined) {
       const el = isNodeObject(target) ? target : wait(target, 2500);
       if (!el) return false;
-      existingLen = Math.max(30, String(el.value || el.text || "").length + 6);
-      tapRectHuman(el.bounds, 2);
-      sleepRandom(220, 360);
+      existingLen = Math.max(36, String(el.value || el.text || "").length + 8);
+      const b = el.bounds || {};
+      // 点击输入框右侧尾端（优先点中内置清除 ⊗ 按钮或将光标定位在文本末尾）
+      if (b.width > 44) {
+        tapPointHuman(b.x + b.width - 14, b.centerY, 1.5);
+      } else {
+        tapRectHuman(b, 2);
+      }
+      sleepRandom(200, 340);
+      const afterVal = String((wait(target, 0) || {}).value || "");
+      if (afterVal === "") return true;
     }
-    if (clickAny(["Clear text", "清除文本"])) return true;
-    return gesture.inputText("\b".repeat(Math.min(120, existingLen)));
+    if (clickAny(["Clear text", "清除文本", "清除文字"])) return true;
+    return gesture.inputText("\b".repeat(Math.min(140, existingLen)));
   }
 
   // =========================================================================
@@ -907,30 +935,37 @@ enum PreludeJS {
    * - Automatically double-presses Home button on iPhone 7 / 6s Plus, or bottom-edge hover-drag on Face ID iPhones;
    * - Automatically detects & skips iAutoJS's own card so the runner never kills itself!
    */
-  function clearRecentApps(maxCount) {
-    const limit = Math.max(1, Number(maxCount === undefined ? 6 : maxCount));
-    const w = device.width;
-    const h = device.height;
-    const hasHome = Boolean(device && device.hasHomeButton);
-
+  function triggerAppSwitcherGesture(w, h, hasHome) {
     if (hasHome) {
       gesture.pressKey("home");
       sleep(85);
       gesture.pressKey("home");
     } else {
-      // Bottom-edge drag up + pause to trigger iOS Face ID App Switcher
+      // 全面屏底部上滑并停顿 260ms 唤起后台多任务卡片
       swipePath([
         [w * 0.5, h - 3],
         [w * 0.5, h * 0.78],
-        [w * 0.5, h * 0.62],
-        [w * 0.5, h * 0.62]
+        [w * 0.5, h * 0.62, 260]
       ], 680);
     }
-    sleep(950);
+    sleep(900);
+  }
+
+  function clearRecentApps(maxCount) {
+    const limit = Math.max(1, Number(maxCount === undefined ? 6 : maxCount));
+    const w = device.width;
+    const h = device.height;
+    const hasHome = Boolean(device && device.hasHomeButton);
+    const selfBid = String((device && device.appBundleId) || "com.iautojs").toLowerCase();
+    const selfName = String((device && device.appName) || "iautojs").toLowerCase();
+
+    triggerAppSwitcherGesture(w, h, hasHome);
 
     let cleared = 0;
     let skippedSelf = 0;
-    for (let step = 0; step < limit + 2 && cleared < limit && !isStopped(); step++) {
+    let retriedInvoke = false;
+
+    for (let step = 0; step < limit + 3 && cleared < limit && !isStopped(); step++) {
       const nodes = node().includeSystemAlerts(true).maxDepth(16).findAll();
       let centerHasSelf = false;
       let anyCardFound = false;
@@ -938,25 +973,34 @@ enum PreludeJS {
       for (let i = 0; i < nodes.length; i++) {
         const n = nodes[i];
         const b = n.bounds || {};
-        const txt = `${n.id || ""} ${n.label || ""} ${n.title || ""} ${n.text || ""}`;
-        if (b.width > w * 0.32 && b.height > h * 0.25) {
+        const txtLower = `${n.id || ""} ${n.label || ""} ${n.title || ""} ${n.text || ""}`.toLowerCase();
+        // 排除全屏桌面容器本身，匹配真实应用切换卡片
+        if (b.width > w * 0.30 && b.width < w * 0.96 && b.height > h * 0.22 && b.height < h * 0.92) {
           anyCardFound = true;
         }
-        if (/iAutoJS|com\.iautojs/i.test(txt)) {
-          if (b.centerX >= w * 0.18 && b.centerX <= w * 0.82) {
-            centerHasSelf = true;
-          }
+        const isSelfText = txtLower.indexOf("iautojs") !== -1
+          || txtLower.indexOf("com.iautojs") !== -1
+          || (selfBid && txtLower.indexOf(selfBid) !== -1)
+          || (selfName && txtLower.indexOf(selfName) !== -1);
+        if (isSelfText && b.centerX >= w * 0.16 && b.centerX <= w * 0.84) {
+          centerHasSelf = true;
         }
       }
 
-      if (!anyCardFound && step > 0) {
+      if (!anyCardFound) {
+        if (step === 0 && !retriedInvoke) {
+          retriedInvoke = true;
+          triggerAppSwitcherGesture(w, h, hasHome);
+          step--;
+          continue;
+        }
+        // 未检测到后台卡片（可能已全部清空或未进入切换器），立即退出，绝不在桌面上盲滑！
         break;
       }
 
       if (centerHasSelf) {
         skippedSelf++;
         if (skippedSelf >= 2) break;
-        // Shift switcher carousel sideways so iAutoJS card moves out of center
         gesture.swipe(w * 0.22, h * 0.52, w * 0.82, h * 0.52, 260);
         sleep(480);
         continue;
@@ -1022,22 +1066,48 @@ enum PreludeJS {
     return isVpnActive() === expected;
   }
 
+  function isSwitchNodeOn(sw) {
+    if (!sw) return false;
+    const valStr = String(sw.value ?? "").trim().toLowerCase();
+    return valStr === "1" || valStr === "true" || valStr === "on" || valStr === "已开启" || valStr === "開啟";
+  }
+
+  function tapSwitchToggle(sw) {
+    if (!sw || !sw.bounds) return false;
+    const b = sw.bounds;
+    // iOS 设置中的 Switch 控件 bounds 往往横跨整行，必须点击右侧滑块主体位置才能可靠切换
+    if (b.width > 95) {
+      return tapPointHuman(b.x + b.width - 28, b.centerY, 2.0);
+    }
+    return tapRectHuman(b, 2);
+  }
+
   function setVpn(enable, options) {
     const target = Boolean(enable);
-    const opts = Object.assign({ via: "auto", returnApp: "" }, options || {});
+    const rawOpts = options || {};
+    const prevApp = currentApp();
+    let returnTarget = "";
+    if (rawOpts.returnApp === false) {
+      returnTarget = "";
+    } else if (typeof rawOpts.returnApp === "string" && rawOpts.returnApp.trim()) {
+      returnTarget = rawOpts.returnApp.trim();
+    } else if (prevApp && prevApp.indexOf("Preferences") === -1 && prevApp.toLowerCase().indexOf("iautojs") === -1) {
+      returnTarget = prevApp;
+    }
+
     if (isVpnActive() === target) {
-      if (opts.returnApp) openApp(opts.returnApp, 1000);
+      if (returnTarget && currentApp() !== returnTarget) openApp(returnTarget, 1000);
       return true;
     }
 
-    const via = String(opts.via || "auto").toLowerCase();
+    const via = String(rawOpts.via || "auto").toLowerCase();
 
     // Channel 1: Instant Shadowrocket URL Scheme (0.5s toggle)
     if (via === "auto" || via === "shadowrocket") {
       const scheme = target ? "shadowrocket://connect" : "shadowrocket://disconnect";
       if (app.openURL(scheme)) {
         if (waitVpnState(target, 3800)) {
-          if (opts.returnApp) openApp(opts.returnApp, 1200);
+          if (returnTarget) openApp(returnTarget, 1200);
           return true;
         }
       }
@@ -1051,7 +1121,6 @@ enum PreludeJS {
         sleep(1300);
       }
 
-      // Find VPN Switch directly on Settings home or inside VPN detail page
       let vpnSwitch = findRightOf("VPN", "Switch") || node().type("Switch").textContains("VPN").findOne(1200);
       if (!vpnSwitch) {
         if (click("VPN", 1800)) {
@@ -1061,18 +1130,16 @@ enum PreludeJS {
       }
 
       if (vpnSwitch) {
-        const valStr = String(vpnSwitch.value || "").toLowerCase();
-        const isSwitchOn = (valStr === "1" || valStr === "true" || valStr === "on");
-        if (isSwitchOn !== target) {
-          tapRectHuman(vpnSwitch.bounds, 2);
+        if (isSwitchNodeOn(vpnSwitch) !== target) {
+          tapSwitchToggle(vpnSwitch);
         }
         const ok = waitVpnState(target, 5500);
-        if (opts.returnApp) openApp(opts.returnApp, 1200);
+        if (returnTarget) openApp(returnTarget, 1200);
         return ok;
       }
     }
 
-    if (opts.returnApp) openApp(opts.returnApp, 1000);
+    if (returnTarget) openApp(returnTarget, 1000);
     return isVpnActive() === target;
   }
 
@@ -1088,17 +1155,23 @@ enum PreludeJS {
       sleep(1400);
     }
 
+    const airplaneKeywords = ["飞行模式", "飛航模式", "Airplane Mode", "Aeroplane Mode", "Airplane", "Aeroplane", "機内モード"];
     const findAirplaneSwitch = function () {
-      return node().type("Switch").textContains("飞行模式").findOne(800)
-        || node().type("Switch").textContains("Airplane").findOne(800)
-        || findRightOf("飞行模式", "Switch")
-        || findRightOf("Airplane Mode", "Switch");
+      for (let i = 0; i < airplaneKeywords.length; i++) {
+        const kw = airplaneKeywords[i];
+        const hit = node().type("Switch").textContains(kw).findOne(0) || findRightOf(kw, "Switch");
+        if (hit) return hit;
+      }
+      return null;
     };
 
     let sw = findAirplaneSwitch();
-    if (!sw) {
-      swipeDown(0.5);
-      sleep(600);
+    // 若系统设置停留在二级子页面，先尝试左滑退回设置根页并滚回顶部
+    for (let attempt = 0; !sw && attempt < 2 && !isStopped(); attempt++) {
+      back();
+      sleep(550);
+      swipeDown(0.55);
+      sleep(550);
       sw = findAirplaneSwitch();
     }
     if (!sw) {
@@ -1106,20 +1179,32 @@ enum PreludeJS {
       return false;
     }
 
-    // Turn ON Airplane Mode
-    if (String(sw.value || "") !== "1") {
-      tapRectHuman(sw.bounds, 2);
+    // 1. 开启飞行模式并严格确认已处于开启态
+    if (!isSwitchNodeOn(sw)) {
+      tapSwitchToggle(sw);
+      sleep(550);
+      const verifyOn = findAirplaneSwitch();
+      if (verifyOn && !isSwitchNodeOn(verifyOn)) {
+        tapSwitchToggle(verifyOn);
+      }
     }
     log(`[resetCellularIP] Airplane Mode ON for ${offSec}s to release base-station IP...`);
     sleep(offSec * 1000);
 
-    // Turn OFF Airplane Mode
-    const swOff = findAirplaneSwitch() || sw;
-    tapRectHuman(swOff.bounds, 2);
+    // 2. 关闭飞行模式并严格确认已关闭（绝不误将未开启切为断网）
+    let swOff = findAirplaneSwitch() || sw;
+    if (isSwitchNodeOn(swOff)) {
+      tapSwitchToggle(swOff);
+      sleep(600);
+      const verifyOff = findAirplaneSwitch();
+      if (verifyOff && isSwitchNodeOn(verifyOff)) {
+        tapSwitchToggle(verifyOff);
+      }
+    }
     log("[resetCellularIP] Airplane Mode OFF, waiting for cellular registration...");
     sleep(4500);
 
-    if (prevApp && prevApp.indexOf("Preferences") === -1 && prevApp.indexOf("iautojs") === -1) {
+    if (prevApp && prevApp.indexOf("Preferences") === -1 && prevApp.toLowerCase().indexOf("iautojs") === -1) {
       openApp(prevApp, 1200);
     }
     return true;
@@ -1270,21 +1355,21 @@ enum PreludeJS {
     if (typeof offsets !== "string" || !offsets.trim()) return [];
     return offsets.split(",").map(function (seg) {
       const p = seg.trim().split("|");
-      return p.length >= 3 ? [Number(p[0]), Number(p[1]), p[2].split("-")[0]] : null;
+      return p.length >= 3 ? [Number(p[0]), Number(p[1]), p[2].trim()] : null;
     }).filter(Boolean);
   }
 
   function getColor(x, y) { return images.getColor(x, y); }
-  function matchColor(x, y, hex, sim) { return images.matchColor(x, y, String(hex).split("-")[0], sim || 0.92); }
+  function matchColor(x, y, hex, sim) { return images.matchColor(x, y, String(hex), sim || 0.92); }
   function findColor(hex, region, sim) {
     const opts = { similarity: sim || 0.92 };
     if (region) opts.region = region;
-    return images.findColor(String(hex).split("-")[0], opts);
+    return images.findColor(String(hex), opts);
   }
   function findColors(firstHex, offsets, region, sim) {
     const opts = { similarity: sim || 0.92 };
     if (region) opts.region = region;
-    return images.findMultiColor(String(firstHex).split("-")[0], parseOffsets(offsets), opts);
+    return images.findMultiColor(String(firstHex), parseOffsets(offsets), opts);
   }
   function clickColor(hex, region, sim) {
     const pt = findColor(hex, region, sim);
@@ -1386,12 +1471,18 @@ enum PreludeJS {
     return stack.join("/");
   }
 
-  function loadRawModuleSource(normKey) {
+  function loadRawModuleBundle(normKey) {
     if (__privateReadModuleScript) {
       const hit = __privateReadModuleScript(normKey);
-      if (hit) return hit;
+      if (hit) {
+        if (typeof hit === "string") return { resolvedPath: normKey, code: hit };
+        if (typeof hit === "object" && hit.code) {
+          return { resolvedPath: String(hit.resolvedPath || normKey), code: String(hit.code) };
+        }
+      }
     }
-    return __fsNative.readScript(normKey);
+    const fallbackCode = __fsNative.readScript(normKey);
+    return fallbackCode ? { resolvedPath: normKey, code: fallbackCode } : null;
   }
 
   function createRequire(currentDir) {
@@ -1400,17 +1491,30 @@ enum PreludeJS {
       if (!normKey) throw new Error("Empty require() path");
       if (__moduleCache[normKey]) return __moduleCache[normKey].exports;
 
-      const code = loadRawModuleSource(normKey);
-      if (!code) {
+      const loaded = loadRawModuleBundle(normKey);
+      if (!loaded || !loaded.code) {
         throw new Error(`Module not found: "${normKey}"`);
       }
+      const canonicalKey = normalizeModulePath("", loaded.resolvedPath || normKey) || normKey;
+      if (__moduleCache[canonicalKey]) {
+        __moduleCache[normKey] = __moduleCache[canonicalKey];
+        return __moduleCache[canonicalKey].exports;
+      }
+
       const mod = { exports: {} };
+      __moduleCache[canonicalKey] = mod;
       __moduleCache[normKey] = mod;
-      const slashIdx = normKey.lastIndexOf("/");
-      const nextDir = slashIdx > 0 ? normKey.slice(0, slashIdx) : "";
-      const wrapper = new Function("exports", "module", "require", code);
-      wrapper(mod.exports, mod, createRequire(nextDir));
-      return mod.exports;
+      const slashIdx = canonicalKey.lastIndexOf("/");
+      const nextDir = slashIdx >= 0 ? canonicalKey.slice(0, slashIdx) : "";
+      try {
+        const wrapper = new Function("exports", "module", "require", loaded.code);
+        wrapper(mod.exports, mod, createRequire(nextDir));
+        return mod.exports;
+      } catch (err) {
+        delete __moduleCache[canonicalKey];
+        delete __moduleCache[normKey];
+        throw err;
+      }
     };
   }
   const rootEntryDir = (typeof __entryModuleDir === "string") ? __entryModuleDir : "";
@@ -1434,7 +1538,15 @@ enum PreludeJS {
         throw new Error("threads.start(fn) requires a function argument");
       }
       if (typeof __threadsNative === "undefined") return null;
-      return __threadsNative.startSource(fn.toString());
+      let src = fn.toString().trim();
+      if (!/^function\b/.test(src) && !/^async\s+function\b/.test(src) && !/^(\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/.test(src) && !/^async\s+(\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/.test(src)) {
+        if (/^async\s+[A-Za-z_$]/.test(src)) {
+          src = "async function " + src.replace(/^async\s+/, "");
+        } else {
+          src = "function " + src;
+        }
+      }
+      return __threadsNative.startSource(src);
     },
     setShared: function (key, value) {
       if (typeof __threadsNative === "undefined") return;
@@ -1472,9 +1584,12 @@ enum PreludeJS {
         const r = fn(i);
         if (r) return r;
       } catch (e) {
+        if (isStopped() || String(e).indexOf("__IAUTOJS_CANCELLED__") !== -1) {
+          throw e;
+        }
         if (i === max) throw e;
       }
-      if (i < max) sleep(gap);
+      if (i < max && !isStopped()) sleep(gap);
     }
     return false;
   }
@@ -1524,7 +1639,8 @@ enum PreludeJS {
           lastMatchAt = Date.now();
           if (rule.name) pip.setStatus(`Flow: ${rule.name}`);
           const res = rule.action(hit, step);
-          if (res === "DONE" || res === "STOP") return true;
+          if (res === "DONE") return true;
+          if (res === "STOP") return false;
           break;
         }
       }
@@ -1549,7 +1665,12 @@ enum PreludeJS {
     list.forEach(function (w, idx) {
       const kw = String(w).trim();
       if (!kw) return;
-      watcher.register("dismiss_" + idx + "_" + kw, node().type("Button").textContains(kw), function (btn) {
+      // 短英文词 (<=4 字母，如 OK/Skip) 使用精确匹配或独立词边界，彻底杜绝 textContains("OK") 误点 BOOKMARK/TIKTOK
+      const isShortAscii = /^[A-Za-z]{1,4}$/.test(kw);
+      const sel = isShortAscii
+        ? node().type("Button").textMatches("^\\s*" + kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*$")
+        : node().type("Button").textContains(kw);
+      watcher.register("dismiss_" + idx + "_" + kw, sel, function (btn) {
         log("[AutoDismiss] Clicked popup:", btn.text);
         tapRectHuman(btn.bounds, 2);
       });
@@ -1575,7 +1696,12 @@ enum PreludeJS {
     prev: prevVideo,
     like: function () { return doubleTap(); },
     watch: function (minSec, maxSec) {
-      sleepRandom((minSec ?? 5) * 1000, (maxSec ?? 14) * 1000);
+      const loMs = Number(minSec ?? 5) * 1000;
+      if (maxSec === undefined) {
+        sleepRandom(loMs);
+      } else {
+        sleepRandom(loMs, Number(maxSec) * 1000);
+      }
     },
     openProfile: function (username) {
       const clean = String(username || "").replace(/^@/, "").trim();
@@ -1610,11 +1736,23 @@ enum PreludeJS {
     },
     comment: function (templateOrText) {
       const msg = spintax(templateOrText);
-      if (!clickAny(["comments", "Comment", "评论"]) && !clickId("comment")) return false;
+      if (!clickAny(["comments", "Comment", "评论", "評論"]) && !clickId("comment")) return false;
       sleepRandom(900, 1500);
-      if (!paste("Add comment", msg) && !input("Add comment", msg)) return false;
-      sleepRandom(400, 800);
-      return clickAny(["Post", "Send", "发送"]);
+      const inputField = wait("Add comment", 2500)
+        || wait("添加评论", 800)
+        || wait("善语结善缘", 600)
+        || wait("说点什么", 600)
+        || node().type("TextView").findOne(800)
+        || node().type("TextField").findOne(800);
+      if (!inputField) return false;
+      if (!paste(inputField, msg) && !input(inputField, msg)) return false;
+      sleepRandom(450, 850);
+      return Boolean(
+        click({ type: "Button", text: "Post" }, 1200)
+        || click({ type: "Button", text: "Send" }, 800)
+        || click({ type: "Button", textContains: "发送" }, 800)
+        || clickId("send", 800)
+      );
     },
     autoGuard: function (extraWords) {
       const defaults = ["Allow", "Not Now", "Not now", "Skip", "Got it", "Later", "OK", "允许", "以后再说", "跳过", "我知道了"];
@@ -1630,7 +1768,7 @@ enum PreludeJS {
     setPowerSave, setBrightness, getBrightness, keepScreenOn, muteDevice, gc, keepAlive,
     wait, waitExact, waitId, waitAny, waitAll, waitGone, exists, existsId, countNodes, findAllTexts, readText,
     click, clickRandom, clickExact, clickId, clickAt, clickIf, clickAny, smartClick, longClick, doubleTap,
-    capturePageFingerprint, hasPageChangedSince, waitPageChange,
+    capturePageFingerprint, hasPageChangedSince, waitPageChange, waitPageChangeSince,
     findRightOf, findLeftOf, findBelow, findAbove, findNear,
     clickRightOf, clickLeftOf, clickBelow, clickAbove, clickNear, readBelow, readRightOf,
     swipe, swipePath, dragSlider, swipeUp, swipeDown, swipeLeft, swipeRight, back,

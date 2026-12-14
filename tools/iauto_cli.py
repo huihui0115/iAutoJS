@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v0.4.0 通用命令行工具 (CLI)
-供开发者、VS Code 任务以及任何命令行 AI Agent (Codex / Claude Code / DeepSeek / Aider) 直接控制真机、找图测试与调试脚本。
+iAutoJS v0.5.0 通用命令行工具 (CLI)
+供开发者、VS Code 任务以及任何命令行 AI Agent (Codex / Claude Code / DeepSeek / Aider) 直接控制真机、找图测试、多文件工程热推与加密打包。
 """
 
 import argparse
@@ -40,21 +40,15 @@ def cmd_connect(args: argparse.Namespace) -> int:
         save_connection_config(cfg)
         print(f"已切换连接模式为: {cfg['mode']}")
     else:
-        if target.startswith("http://") or target.startswith("https://"):
-            parsed = urllib.parse.urlparse(target)
-            if parsed.hostname:
-                cfg["wifiHost"] = parsed.hostname
-            if parsed.port:
-                cfg["port"] = int(parsed.port)
-            qs = urllib.parse.parse_qs(parsed.query)
-            if qs.get("token"):
-                cfg["apiToken"] = str(qs["token"][0]).strip()
-        elif ":" in target:
-            host, port_s = target.rsplit(":", 1)
-            cfg["wifiHost"] = host
-            cfg["port"] = int(port_s)
-        else:
-            cfg["wifiHost"] = target
+        normalized_url = target if (target.startswith("http://") or target.startswith("https://")) else f"http://{target}"
+        parsed = urllib.parse.urlparse(normalized_url)
+        if parsed.hostname:
+            cfg["wifiHost"] = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        if parsed.port:
+            cfg["port"] = int(parsed.port)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if qs.get("token"):
+            cfg["apiToken"] = str(qs["token"][0]).strip()
         cfg["mode"] = "wifi"
         save_connection_config(cfg)
         print(f"已绑定无线调试目标: http://{cfg['wifiHost']}:{cfg['port']}")
@@ -210,7 +204,7 @@ def cmd_data(args: argparse.Namespace) -> int:
                 client.push_binary_file(remote_p, raw)
                 print(f"✓ 已上传二进制文件 {local_p.name} -> 手机 data/{remote_p} ({len(raw)} bytes)")
             else:
-                res = client.push_data_file(remote_p, local_p.read_text(encoding="utf-8"))
+                res = client.push_data_file(remote_p, local_p.read_text(encoding="utf-8-sig"))
                 print(f"✓ 已上传文本文件 {local_p.name} -> 手机 data/{remote_p} ({res.get('bytes', 0)} bytes)")
         elif args.sub == "pull":
             ext = Path(args.remote).suffix.lower()
@@ -245,6 +239,14 @@ def cmd_template(args: argparse.Namespace) -> int:
             res = client.find_image_on_device(tpl_name, threshold=args.threshold)
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res.get("count", 0) > 0 else 1
+        if args.sub == "pull":
+            target_folder = Path(args.folder).resolve()
+            res = client.pull_templates_to_project(target_folder)
+            dl = res["downloaded"]
+            sk = res["skipped"]
+            print(f"✓ 已从手机 templates/ 同步找图小图到: {res['imagesDir']}")
+            print(f"  新增/更新: {len(dl)} 张" + (f" ({', '.join(dl)})" if dl else "") + f" | 已是最新跳过: {len(sk)} 张")
+            return 0
     return 0
 
 
@@ -299,20 +301,22 @@ def cmd_project(args: argparse.Namespace) -> int:
     if args.sub == "run":
         if not (folder / "project.json").is_file():
             init_project_folder(folder)
-        payload = build_debug_payload(folder)
-        proj = payload["project"]
         with IAutoClient(host_override=args.host) as client:
             seen_ids = set()
             if not args.clear_logs:
                 for entry in client.get_logs(limit=200):
                     seen_ids.add(entry.get("id"))
-            res = client.run_debug_project(payload, clear_logs_first=args.clear_logs)
+            res, payload = client.run_debug_project_smart(folder, clear_logs_first=args.clear_logs)
             if not res.get("ok"):
                 print(f"启动工程失败: {res.get('error', '未知错误')}", file=sys.stderr)
                 return 1
+            proj = payload["project"]
+            total_imgs = len(payload.get("expectedImages") or payload.get("imagesBase64") or [])
+            sent_imgs = len(payload.get("imagesBase64") or {})
+            img_desc = f"{total_imgs} (增量传输 {sent_imgs})" if payload.get("incrementalImages") else str(sent_imgs)
             print(
                 f"▶ 已发送整个工程至手机运行 ({client.channel}): #{proj['code']}《{proj.get('name')}》 "
-                f"[模块={len(payload['modules'])}, 图片={len(payload['imagesBase64'])}]"
+                f"[模块={len(payload['modules'])}, 图片={img_desc}]"
             )
             _stream_logs_until_done(client, seen_ids, args.wait)
         return 0
@@ -334,7 +338,7 @@ def cmd_project(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="iauto", description="iAutoJS v0.4.0 真机控制、节点探查、高速找图与脚本热推 CLI 工具")
+    p = argparse.ArgumentParser(prog="iauto", description="iAutoJS v0.5.0 真机控制、节点探查、高速找图、多文件工程热推与加密打包 CLI 工具")
     p.add_argument("--host", default="", help="可选：临时指定手机 Wi-Fi IP 或 'usb'")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -394,6 +398,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_test = tpl_sub.add_parser("test", help="在真机当前屏幕上测试模板匹配并返回耗时与坐标")
     sp_test.add_argument("name", help="手机 templates/ 下的模板名或本地 .png 文件路径")
     sp_test.add_argument("--threshold", type=float, default=0.82, help="相似度阈值 (0.5~0.99)")
+    sp_pull_tpl = tpl_sub.add_parser("pull", help="将手机 Web Studio 新截取的 templates/*.png 一键拉取进本地工程 images/ 目录")
+    sp_pull_tpl.add_argument("folder", nargs="?", default=".", help="本地脚本工程文件夹路径 (默认当前目录)")
     sp_tpl.set_defaults(func=cmd_template)
 
     sp_proj = sub.add_parser("project", help="v0.5.0 多文件脚本工程管理：初始化目录、局域网直发手机运行、加密打包与安装")

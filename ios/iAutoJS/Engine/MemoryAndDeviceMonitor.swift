@@ -350,8 +350,11 @@ final class MemoryAndDeviceMonitor: ObservableObject {
             for hook in hooks {
                 hook()
             }
-            SelfRunnerBridge.clearCachedAXElements()
+            // 运行期仅温和裁剪较早的无障碍节点句柄，保留最近 600 个活跃句柄供正在运行的脚本继续使用
+            SelfRunnerBridge.trimCachedAXElements(toLimit: 600)
             LogStore.shared.trimTo(limit: 120)
+            // 先行释放 native 脏页内存，避免被长耗时 JS 同步调用持有的 JSLock 延迟
+            SelfRunnerBridge.relieveMemoryPressure()
 
             var contexts: [JSContext] = []
             if let explicit = jsContext {
@@ -368,7 +371,6 @@ final class MemoryAndDeviceMonitor: ObservableObject {
                 // JSGarbageCollect 为公开 C API，内部自动持有 JSLockHolder，支持跨线程安全触发 GC
                 JSGarbageCollect(ctx.jsGlobalContextRef)
             }
-
             SelfRunnerBridge.relieveMemoryPressure()
         }
 

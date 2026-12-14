@@ -9,11 +9,8 @@ import Foundation
 import Network
 
 final class LocalServer: ObservableObject {
-    private static let apiTokenDefaultsKey = "com.iautojs.http.apiToken"
-
     @Published private(set) var isListening: Bool = false
     @Published private(set) var port: UInt16 = 8900
-    @Published private(set) var apiToken: String
 
     private var listener: NWListener?
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
@@ -21,48 +18,11 @@ final class LocalServer: ObservableObject {
     private let workerQueue = DispatchQueue(label: "com.iautojs.httpserver.worker", qos: .userInitiated, attributes: .concurrent)
     /// 限制慢耗时阻塞路由 (/api/eval, /api/packages/download, /api/ocr) 最大并发数，防止耗尽 GCD 64 线程池导致 /api/js/stop 饥饿
     private let slowRouteSemaphore = DispatchSemaphore(value: 4)
-    private let tokenLock = NSLock()
-    private var tokenSnapshot: String
     private unowned let controller: AppController
 
     init(controller: AppController, port: UInt16 = 8900) {
         self.controller = controller
         self.port = port
-        let saved = UserDefaults.standard.string(forKey: Self.apiTokenDefaultsKey) ?? ""
-        let initialToken = saved.count >= 12 ? saved : Self.generateRandomToken()
-        if saved != initialToken {
-            UserDefaults.standard.set(initialToken, forKey: Self.apiTokenDefaultsKey)
-        }
-        self.apiToken = initialToken
-        self.tokenSnapshot = initialToken
-    }
-
-    private static func generateRandomToken() -> String {
-        let chars = Array("abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789")
-        var s = "ia_"
-        for _ in 0..<20 {
-            s.append(chars.randomElement() ?? "x")
-        }
-        return s
-    }
-
-    func regenerateAPIToken() -> String {
-        let next = Self.generateRandomToken()
-        tokenLock.lock()
-        tokenSnapshot = next
-        tokenLock.unlock()
-        UserDefaults.standard.set(next, forKey: Self.apiTokenDefaultsKey)
-        DispatchQueue.main.async {
-            self.apiToken = next
-        }
-        LogStore.shared.info("已刷新局域网 API 访问口令")
-        return next
-    }
-
-    var currentAPIToken: String {
-        tokenLock.lock()
-        defer { tokenLock.unlock() }
-        return tokenSnapshot
     }
 
     func start() {
@@ -210,10 +170,20 @@ final class LocalServer: ObservableObject {
             if state.parsedHeader == nil {
                 let sep = Data("\r\n\r\n".utf8)
                 if let headerRange = state.buffer.range(of: sep) {
+                    if headerRange.lowerBound > 65536 {
+                        state.idleTimeoutWork?.cancel()
+                        self.sendResponse(connection: connection, status: "431 Request Header Fields Too Large", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"请求头超过 64KB 上限\"}".utf8))
+                        return
+                    }
                     let headerData = state.buffer[..<headerRange.lowerBound]
                     let headerText = String(data: headerData, encoding: .utf8) ?? ""
                     let hdrMap = Self.parseHeadersMap(headerText)
                     let cl = max(0, Int(hdrMap["content-length"] ?? "0") ?? 0)
+                    if cl > 16 * 1024 * 1024 {
+                        state.idleTimeoutWork?.cancel()
+                        self.sendResponse(connection: connection, status: "413 Payload Too Large", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"Content-Length 超过 16MB 上限\"}".utf8))
+                        return
+                    }
                     let isChunked = (hdrMap["transfer-encoding"]?.lowercased().contains("chunked") == true)
                     let expectsCont = (hdrMap["expect"]?.lowercased().contains("100-continue") == true)
                     let parsed = ParsedHTTPHeader(
@@ -225,13 +195,17 @@ final class LocalServer: ObservableObject {
                         expectsContinue: expectsCont
                     )
                     state.parsedHeader = parsed
-                    if cl > 0 && cl <= 16 * 1024 * 1024 {
+                    if cl > 0 {
                         state.buffer.reserveCapacity(headerRange.upperBound + cl)
                     }
                     if expectsCont && !state.sent100Continue {
                         state.sent100Continue = true
                         connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
                     }
+                } else if state.buffer.count > 65536 {
+                    state.idleTimeoutWork?.cancel()
+                    self.sendResponse(connection: connection, status: "431 Request Header Fields Too Large", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"请求头超过 64KB 上限\"}".utf8))
+                    return
                 }
             }
 
@@ -312,27 +286,41 @@ final class LocalServer: ObservableObject {
         var cursor = startOffset
         let end = buffer.count
         let crlf = Data("\r\n".utf8)
+        let doubleCrlf = Data("\r\n\r\n".utf8)
+        let maxBodyBytes = 16 * 1024 * 1024
         var out = Data()
 
         while cursor < end {
             guard let lineRange = buffer.range(of: crlf, options: [], in: cursor..<end) else {
-                return .incomplete
+                return (end - cursor > 1024) ? .invalid : .incomplete
             }
             let sizeLineData = buffer[cursor..<lineRange.lowerBound]
-            guard let sizeLine = String(data: sizeLineData, encoding: .ascii) else {
+            guard sizeLineData.count <= 256,
+                  let sizeLine = String(data: sizeLineData, encoding: .ascii) else {
                 return .invalid
             }
             let hexPart = sizeLine.split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
-            guard let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else {
+            guard !hexPart.isEmpty,
+                  hexPart.count <= 8,
+                  let chunkSize = Int(hexPart, radix: 16),
+                  chunkSize >= 0,
+                  chunkSize <= maxBodyBytes,
+                  out.count + chunkSize <= maxBodyBytes else {
                 return .invalid
             }
             cursor = lineRange.upperBound
             if chunkSize == 0 {
-                // 需要结尾空行 CRLF
+                // 标准结尾空行 CRLF 或带可选 Trailer 后的双 CRLF
                 guard cursor + 2 <= end else { return .incomplete }
-                return .complete(out)
+                if buffer[cursor..<(cursor + 2)] == crlf {
+                    return .complete(out)
+                }
+                if buffer.range(of: doubleCrlf, options: [], in: cursor..<end) != nil {
+                    return .complete(out)
+                }
+                return (end - cursor > 8192) ? .invalid : .incomplete
             }
-            guard cursor + chunkSize + 2 <= end else {
+            guard end - cursor >= chunkSize + 2 else {
                 return .incomplete
             }
             out.append(buffer[cursor..<(cursor + chunkSize)])
@@ -356,18 +344,6 @@ final class LocalServer: ObservableObject {
             }
         }
         return map
-    }
-
-    private static func extractCookieToken(_ cookieHeader: String?) -> String? {
-        guard let raw = cookieHeader, !raw.isEmpty else { return nil }
-        for seg in raw.split(separator: ";") {
-            let kv = seg.split(separator: "=", maxSplits: 1)
-            if kv.count == 2 && kv[0].trimmingCharacters(in: .whitespaces) == "iauto_token" {
-                let val = kv[1].trimmingCharacters(in: .whitespaces)
-                return val.removingPercentEncoding ?? val
-            }
-        }
-        return nil
     }
 
     private static func isSameOriginOrNonBrowser(headers: [String: String]) -> Bool {
@@ -662,6 +638,45 @@ final class LocalServer: ObservableObject {
             } else {
                 sendJSON(connection: connection, status: "404 Not Found", object: ["ok": false, "error": "文件不存在: \(rel)"])
             }
+        case ("GET", "/api/fs/download"):
+            let rel = query["path"] ?? ""
+            guard let url = JSFileSystemBridge.resolveSafeDataURL(rel),
+                  url != JSFileSystemBridge.dataRootURL else {
+                sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "非法下载路径"])
+                return
+            }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+                  !isDir.boolValue,
+                  let rawData = JSFileSystemBridge.withFileLock({ try? Data(contentsOf: url) }) else {
+                sendJSON(connection: connection, status: "404 Not Found", object: ["ok": false, "error": "文件不存在: \(rel)"])
+                return
+            }
+            let ext = url.pathExtension.lowercased()
+            let mime: String
+            switch ext {
+            case "png": mime = "image/png"
+            case "jpg", "jpeg": mime = "image/jpeg"
+            case "json": mime = "application/json; charset=utf-8"
+            case "txt", "csv", "js": mime = "text/plain; charset=utf-8"
+            default: mime = "application/octet-stream"
+            }
+            let safeFileName = url.lastPathComponent.replacingOccurrences(of: "\"", with: "_")
+            sendResponse(
+                connection: connection,
+                status: "200 OK",
+                contentType: mime,
+                body: rawData,
+                extraHeaders: ["Content-Disposition: attachment; filename=\"\(safeFileName)\""]
+            )
+        case ("POST", "/api/fs/write-raw"):
+            let rel = query["path"] ?? ""
+            let ok = JSFileSystemBridge.writeRawData(relativePath: rel, data: bodyData)
+            sendJSON(
+                connection: connection,
+                status: ok ? "200 OK" : "400 Bad Request",
+                object: ["ok": ok, "path": rel, "bytes": bodyData.count]
+            )
         case ("POST", "/api/fs/write"):
             let rel = (jsonBody?["path"] as? String) ?? query["path"] ?? ""
             guard let url = JSFileSystemBridge.resolveSafeDataURL(rel), url != JSFileSystemBridge.dataRootURL else {
@@ -685,8 +700,10 @@ final class LocalServer: ObservableObject {
                 content = String(data: bodyData, encoding: .utf8) ?? ""
             }
             do {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try content.write(to: url, atomically: true, encoding: .utf8)
+                try JSFileSystemBridge.withFileLock {
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try content.write(to: url, atomically: true, encoding: .utf8)
+                }
                 sendJSON(connection: connection, object: ["ok": true, "path": rel, "bytes": content.utf8.count])
             } catch {
                 sendJSON(connection: connection, status: "500 Internal Server Error", object: ["ok": false, "error": error.localizedDescription])
@@ -706,9 +723,10 @@ final class LocalServer: ObservableObject {
             let ok = sysBridge.saveToAlbumFromExternalAPI(src)
             sendJSON(connection: connection, object: ["ok": ok])
         case ("POST", "/api/album/clean"):
+            let keepLast = (jsonBody?["keepLast"] as? NSNumber)?.intValue ?? Int(query["keepLast"] ?? "0") ?? 0
             let sysBridge = JSSystemBridge()
-            let removed = sysBridge.cleanAlbum()
-            sendJSON(connection: connection, object: ["ok": true, "removed": removed])
+            let removed = sysBridge.cleanAlbum(keepLastCount: keepLast)
+            sendJSON(connection: connection, object: ["ok": true, "removed": removed, "keepLast": max(0, keepLast)])
 
         // 后台保活、画中画、云控集群与免电脑自配对控制
         case ("POST", "/api/keepalive/toggle"):
@@ -767,10 +785,13 @@ final class LocalServer: ObservableObject {
             let hostIP = (jsonBody?["relayHostIP"] as? String) ?? ""
             let port = (jsonBody?["relayPort"] as? Int) ?? 9101
             controller.pairingController.updateRelayConfig(hostIP: hostIP, port: port)
+            var updatedPkgSrv = controller.packageStore.packageServerBaseURL
             if let pkgSrv = (jsonBody?["packageServerURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !pkgSrv.isEmpty {
                 let currentSrv = controller.packageStore.packageServerBaseURL
-                if currentSrv.isEmpty || currentSrv == "http://192.168.1.100:9100" {
+                // 若当前为空、出厂默认值或同样指向本地激活器 :9100 端口，自动随电脑当前网段 IP 同步更新
+                if currentSrv.isEmpty || currentSrv == "http://192.168.1.100:9100" || currentSrv.hasSuffix(":9100") {
+                    updatedPkgSrv = pkgSrv
                     DispatchQueue.main.async {
                         self.controller.packageStore.packageServerBaseURL = pkgSrv
                     }
@@ -780,12 +801,12 @@ final class LocalServer: ObservableObject {
                 "ok": true,
                 "relayHostIP": hostIP,
                 "relayPort": port,
-                "packageServerURL": controller.packageStore.packageServerBaseURL
+                "packageServerURL": updatedPkgSrv
             ])
 
         // 加密脚本包管理（按编号下载 / 局域网推送安装 / 参数读取与保存 / 运行）与 VS Code 工程局域网直发调试
         case ("GET", "/api/packages"):
-            let pkgs = controller.packageStore.packages.map { $0.toDictionary() }
+            let pkgs = controller.packageStore.packagesSnapshot().map { $0.toDictionary() }
             sendJSON(connection: connection, object: [
                 "ok": true,
                 "serverURL": controller.packageStore.packageServerBaseURL,
@@ -1084,7 +1105,7 @@ final class LocalServer: ObservableObject {
       </div>
       <div class="coord-bar">
         <span id="coordInfo">坐标: (--, --) pt</span>
-        <span id="roiInfo" style="color:#a371f7;"></span>
+        <span id="roiInfo" style="color:#a371f7;cursor:pointer;" onclick="clearRoiSelection()" title="点击清除当前紫色框选区域"></span>
         <span id="colorInfo"></span>
       </div>
     </div>
@@ -1274,6 +1295,7 @@ final class LocalServer: ObservableObject {
               <span>🖼️ 框选截小图 &amp; Accelerate 多尺度找图库</span>
               <div style="display:flex;gap:4px;">
                 <button class="sec xs" onclick="setMode('crop')">🔲 去左屏框选</button>
+                <button class="sec xs" onclick="clearRoiSelection()" title="取消框选范围">清除ROI</button>
                 <button class="sec xs" onclick="loadTemplateList()">刷新列表</button>
               </div>
             </div>
@@ -1403,7 +1425,7 @@ final class LocalServer: ObservableObject {
   </div>
 
   <script>
-    // 局域网安全访问令牌自动管理（USB 127.0.0.1 免密直通；局域网 Wi-Fi 支持 ?token= 自动绑定或首次弹窗输入记忆）
+    // iAutoJS Studio Pro 前端状态中心（局域网同源免口令直连）
     let deviceStatus = { widthPt: 0, heightPt: 0, scale: 3, loaded: false };
     let allNodes = [];
     let nodesByUid = {};
@@ -1805,14 +1827,16 @@ final class LocalServer: ObservableObject {
         }
       } else if (interactMode === 'color') {
         const rx = Math.round(pt.x), ry = Math.round(pt.y);
-        let hex = sampleLocalHexAtPt(pt);
-        if (!hex) {
+        let hex = '';
+        try {
+          // 优先向手机真机请求未经过 JPEG 压缩的原始 1x1 像素无损 RGB，消除有损图色差
           const r = await fetch('/api/color', {
             method: 'POST', headers: {'Content-Type':'application/json'},
             body: JSON.stringify({ x: rx, y: ry })
           }).then(x => x.json());
           hex = r.hex || '';
-        }
+        } catch (_) {}
+        if (!hex) hex = sampleLocalHexAtPt(pt);
         if (hex) {
           colorPoints.push({ x: rx, y: ry, hex: hex.toUpperCase(), enabled: true });
           renderColorPoints();
@@ -1827,7 +1851,7 @@ final class LocalServer: ObservableObject {
         cropPreviewRect = null;
         if (rw >= 6 && rh >= 6) {
           roiRect = { x: rx, y: ry, w: rw, h: rh };
-          document.getElementById('roiInfo').textContent = `ROI:[${rx},${ry},${rw},${rh}]`;
+          document.getElementById('roiInfo').textContent = `ROI:[${rx},${ry},${rw},${rh}] ✕`;
           updateCropThumbCanvas(roiRect);
           const scaleSuffix = Math.round(deviceStatus.scale || 2) >= 3 ? '@3x' : '@2x';
           const nameInp = document.getElementById('inpTplName');
@@ -1926,16 +1950,18 @@ final class LocalServer: ObservableObject {
       box.innerHTML = filtered.map(n => {
         const pad = isFlatFilter ? 4 : (Math.min(18, n.depth || 0) * 11 + 4);
         const txt = (n.text || n.label || n.title || n.value || '').trim();
+        const shortTxt = txt ? Array.from(txt).slice(0, 34).join('') : '';
         const selCls = (selectedNode && selectedNode.uid === n.uid) ? ' sel' : '';
         const hitCls = (matchedUidSet.size > 1 && matchedUidSet.has(n.uid)) ? ' multi-hit' : '';
         const hasKids = !isFlatFilter && Array.isArray(n.childUids) && n.childUids.length > 0;
+        const safeUid = escapeHtml(n.uid);
         const twisty = hasKids
-          ? `<span class="tree-twisty" onclick="toggleCollapseNode(event,'${n.uid}')">${collapsedUids.has(n.uid) ? '▸' : '▾'}</span>`
+          ? `<span class="tree-twisty" data-uid="${safeUid}" onclick="toggleCollapseNode(event, this.dataset.uid)">${collapsedUids.has(n.uid) ? '▸' : '▾'}</span>`
           : `<span class="tree-twisty"></span>`;
-        return `<div class="tree-row${selCls}${hitCls}" data-uid="${n.uid}" style="padding-left:${pad}px" onclick="onTreeRowClick('${n.uid}')" onmouseenter="onTreeRowHover('${n.uid}')">`
+        return `<div class="tree-row${selCls}${hitCls}" data-uid="${safeUid}" style="padding-left:${pad}px" onclick="onTreeRowClick(this.dataset.uid)" onmouseenter="onTreeRowHover(this.dataset.uid)">`
           + twisty
           + `<span class="tree-type">[${escapeHtml(n.type)}]</span>`
-          + (txt ? `<span class="tree-txt">"${escapeHtml(txt.slice(0,34))}"</span>` : '')
+          + (shortTxt ? `<span class="tree-txt">"${escapeHtml(shortTxt)}"</span>` : '')
           + (n.identifier ? `<span class="tree-id">#${escapeHtml(n.identifier)}</span>` : '')
           + `</div>`;
       }).join('');
@@ -1962,10 +1988,12 @@ final class LocalServer: ObservableObject {
       document.getElementById('val_type').value = n.type || '';
       document.getElementById('val_label').value = n.label || '';
       document.getElementById('val_value').value = n.value || '';
+      const mergedCodePoints = Array.from(mergedText);
       document.getElementById('op_id').value = 'eq';
-      document.getElementById('op_text').value = mergedText.length > 26 ? 'contains' : 'eq';
-      if (mergedText.length > 26) {
-        document.getElementById('val_text').value = mergedText.slice(0, 18);
+      document.getElementById('op_text').value = mergedCodePoints.length > 26 ? 'contains' : 'eq';
+      if (mergedCodePoints.length > 26) {
+        // 按 Unicode 完整码点切片，绝不劈开 4 字节 Emoji 代理对产生乱码
+        document.getElementById('val_text').value = mergedCodePoints.slice(0, 18).join('');
       }
       document.getElementById('op_label').value = 'eq';
       document.getElementById('op_value').value = 'eq';
@@ -2082,7 +2110,11 @@ final class LocalServer: ObservableObject {
         if (v !== '') {
           if (op === 'eq') c.text = v;
           else if (op === 'contains') c.textContains = v;
-          else c.textMatches = v;
+          else {
+            // 若用户习惯输入 JS 字面量 /pattern/，自动剥离首尾斜杠以兼容原生 NSRegularExpression
+            const stripped = (v.length >= 2 && v.startsWith('/') && v.endsWith('/')) ? v.slice(1, -1) : v;
+            c.textMatches = stripped;
+          }
         }
       }
       if (document.getElementById('chk_label').checked) {
@@ -2336,8 +2368,11 @@ final class LocalServer: ObservableObject {
     async function testNodeQueryOnDevice() {
       const c = readCheckedCriteria();
       if (Object.keys(c).length === 0) return;
-      const chain = buildChainExpr(c);
-      const expr = `(() => { const t0 = Date.now(); const arr = ${chain}.findAll(); return JSON.stringify({ count: arr.length, costMs: Date.now() - t0, first: arr[0] ? arr[0].bounds : null }); })()`;
+      const cNoIdx = Object.assign({}, c);
+      delete cNoIdx.index;
+      const chainTotal = buildChainExpr(cNoIdx);
+      const chainExact = buildChainExpr(c);
+      const expr = `(() => { const t0 = Date.now(); const allArr = ${chainTotal}.findAll(); const selArr = ${chainExact}.findAll(); return JSON.stringify({ totalCount: allArr.length, hitCount: selArr.length, costMs: Date.now() - t0, first: selArr[0] ? selArr[0].bounds : null }); })()`;
       const r = await fetch('/api/eval', {
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({ code: expr })
@@ -2346,8 +2381,9 @@ final class LocalServer: ObservableObject {
         try {
           const parsed = JSON.parse(JSON.parse(r.result));
           const b = document.getElementById('matchCountBadge');
-          b.textContent = `📱 真机实测命中: ${parsed.count} 个 (${parsed.costMs}ms)`;
-          b.className = 'badge ' + (parsed.count > 0 ? 'ok' : 'err');
+          const idxNote = (c.index !== undefined) ? ` · index=${c.index}${parsed.hitCount > 0 ? '✓' : '越界'}` : '';
+          b.textContent = `📱 真机实测: 共 ${parsed.totalCount} 个${idxNote} (${parsed.costMs}ms)`;
+          b.className = 'badge ' + (parsed.hitCount > 0 ? 'ok' : 'err');
         } catch (_) {}
       }
     }
@@ -2493,6 +2529,19 @@ final class LocalServer: ObservableObject {
       }
     }
 
+    function clearRoiSelection() {
+      roiRect = null;
+      cropPreviewRect = null;
+      document.getElementById('roiInfo').textContent = '';
+      document.getElementById('cropRectLabel').textContent = '左屏切『🔲 框选/截小图』拖拽框出小图标';
+      const tc = document.getElementById('cropThumbCanvas');
+      tc.getContext('2d').clearRect(0, 0, tc.width, tc.height);
+      rebuildColorCode();
+      rebuildImageCode();
+      rebuildOcrCode();
+      drawOverlay();
+    }
+
     async function loadTemplateList() {
       try {
         const r = await fetch('/api/fs/list?dir=templates').then(x => x.json());
@@ -2505,13 +2554,28 @@ final class LocalServer: ObservableObject {
         }
         grid.innerHTML = templatesList.map(f => {
           const sel = (f === selectedTemplate) ? ' sel' : '';
-          return `<div class="tpl-item${sel}" onclick="onSelectTemplate('${escapeHtml(f)}')">`
-            + `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(f)}">🖼️ ${escapeHtml(f)}</span>`
-            + `<span onclick="deleteTemplateFile(event,'${escapeHtml(f)}')" style="color:var(--sub);padding:0 3px;">✕</span>`
+          const safeAttr = escapeHtml(f);
+          return `<div class="tpl-item${sel}" data-tpl="${safeAttr}" onclick="onSelectTemplate(this.dataset.tpl)">`
+            + `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${safeAttr}">🖼️ ${safeAttr}</span>`
+            + `<span style="display:flex;gap:4px;flex-shrink:0;">`
+            + `<span data-tpl="${safeAttr}" onclick="downloadTemplateFile(event, this.dataset.tpl)" title="下载此小图到电脑放入工程 images/ 目录" style="color:#58a6ff;padding:0 2px;">⬇</span>`
+            + `<span data-tpl="${safeAttr}" onclick="deleteTemplateFile(event, this.dataset.tpl)" title="删除模板" style="color:var(--sub);padding:0 2px;">✕</span>`
+            + `</span>`
             + `</div>`;
         }).join('');
         rebuildImageCode();
       } catch (_) {}
+    }
+
+    function downloadTemplateFile(evt, name) {
+      evt.stopPropagation();
+      if (!name) return;
+      const a = document.createElement('a');
+      a.href = '/api/fs/download?path=' + encodeURIComponent('templates/' + name);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
     }
 
     function onSelectTemplate(name) {
@@ -2657,7 +2721,9 @@ final class LocalServer: ObservableObject {
         box.value = `longClick(${fmtCoord(g.x2, g.y2, rel)}, ${Math.max(600, g.durationMs)});`;
       } else if (mode === 'dragSlider') {
         const dist = Math.max(40, Math.round(g.x2 - g.x1));
-        box.value = `dragSlider(${fmtCoord(g.x1, g.y1, rel)}, ${dist});`;
+        const logical = getLogicalScreenSize();
+        const distExpr = rel ? `device.width * ${(dist / logical.w).toFixed(3)}` : `${dist}`;
+        box.value = `dragSlider(${fmtCoord(g.x1, g.y1, rel)}, ${distExpr});`;
       } else if (g.type === 'swipe') {
         box.value = `swipe(${fmtCoord(g.x1, g.y1, rel)}, ${fmtCoord(g.x2, g.y2, rel)}, ${g.durationMs});`;
       } else {
@@ -2833,6 +2899,7 @@ final class LocalServer: ObservableObject {
     });
 
     fetchStatus(); loadScripts(); fetchLogs();
+    setTimeout(refreshSnapshotAndTree, 150);
     setInterval(fetchLogs, 1500);
     setInterval(fetchStatus, 3000);
   </script>

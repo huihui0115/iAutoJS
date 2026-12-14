@@ -561,8 +561,10 @@ final class CloudAgent: NSObject, ObservableObject {
                 } else if let content = payload["content"] as? String,
                           let url = JSFileSystemBridge.resolveSafeDataURL(rel),
                           url != JSFileSystemBridge.dataRootURL {
-                    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    ok = ((try? content.write(to: url, atomically: true, encoding: .utf8)) != nil)
+                    ok = JSFileSystemBridge.withFileLock {
+                        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        return (try? content.write(to: url, atomically: true, encoding: .utf8)) != nil
+                    }
                 }
                 sendEnvelope(type: "fs.ack", id: msgId, payload: ["ok": ok, "path": rel])
             }
@@ -577,7 +579,22 @@ final class CloudAgent: NSObject, ObservableObject {
         let taskId = (payload["taskId"] as? String) ?? "task_\(Int(Date().timeIntervalSince1970))"
         let name = (payload["name"] as? String) ?? "cloud_task.js"
 
-        // 1. 如有随包下发的小图模板或模块文件，先落盘到沙盒
+        // 若当前已有脚本正在执行且未要求强制停止，直接拒绝并保留正在运行任务的 taskId 与 configOverride 不被污染
+        if ctrl.jsRuntime.isRunning {
+            if (payload["replaceRunning"] as? Bool) == true {
+                ctrl.stopAllExecution()
+                Thread.sleep(forTimeInterval: 0.15)
+            } else {
+                sendEnvelope(type: "task.ack", id: msgId, payload: [
+                    "ok": false,
+                    "taskId": taskId,
+                    "error": "设备当前已有脚本正在运行，请先下发 task.stop"
+                ])
+                return
+            }
+        }
+
+        // 1. 如有随包下发的小图模板或模块文件，先线程安全落盘到沙盒
         if let files = payload["files"] as? [[String: Any]] {
             for f in files {
                 guard let path = f["path"] as? String else { continue }
@@ -586,36 +603,41 @@ final class CloudAgent: NSObject, ObservableObject {
                 } else if let text = f["content"] as? String,
                           let url = JSFileSystemBridge.resolveSafeDataURL(path),
                           url != JSFileSystemBridge.dataRootURL {
-                    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? text.write(to: url, atomically: true, encoding: .utf8)
+                    JSFileSystemBridge.withFileLock {
+                        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try? text.write(to: url, atomically: true, encoding: .utf8)
+                    }
                 }
             }
         }
 
-        // 2. 保存云端动态配置覆盖（供脚本内 defineConfig 自动合并）
         let cfgOverride = (payload["config"] as? [String: Any]) ?? [:]
-        lock.lock()
-        currentTaskConfigOverride = cfgOverride
-        _activeTaskIdSnapshot = taskId
-        lock.unlock()
-        DispatchQueue.main.async { self.activeCloudTaskId = taskId }
 
-        // 3. 若指定了加密脚本包编号 packageCode，直接运行（或自动从服务器拉取后运行）该编号脚本包
+        // 2. 若指定了加密脚本包编号 packageCode，直接运行（或自动带 Token 从服务器拉取后运行）该编号脚本包
         if let pkgCode = (payload["packageCode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !pkgCode.isEmpty {
             let forceUpdate = (payload["forceUpdate"] as? Bool) ?? false
-            let hasLocal = ctrl.packageStore.packages.contains { $0.code == pkgCode }
+            let hasLocal = ctrl.packageStore.packagesSnapshot().contains { $0.code == pkgCode }
             let serverOverride = payload["packageServerURL"] as? String
 
             let launchPkg = { [weak self, weak ctrl] in
                 guard let self = self, let ctrl = ctrl else { return }
+                self.lock.lock()
+                let prevOverride = self.currentTaskConfigOverride
+                let prevTask = self._activeTaskIdSnapshot
+                self.currentTaskConfigOverride = cfgOverride
+                self._activeTaskIdSnapshot = taskId
+                self.lock.unlock()
+
                 let startedAt = Date()
                 let (started, errMsg) = ctrl.runInstalledPackage(code: pkgCode, overrideUIConfig: cfgOverride) { [weak self] finishedNormally, errorMessage in
                     guard let self = self else { return }
                     let costMs = Int(Date().timeIntervalSince(startedAt) * 1000)
                     self.lock.lock()
-                    self.currentTaskConfigOverride = [:]
-                    if self._activeTaskIdSnapshot == taskId { self._activeTaskIdSnapshot = "" }
+                    if self._activeTaskIdSnapshot == taskId {
+                        self.currentTaskConfigOverride = [:]
+                        self._activeTaskIdSnapshot = ""
+                    }
                     self.lock.unlock()
                     DispatchQueue.main.async {
                         if self.activeCloudTaskId == taskId { self.activeCloudTaskId = "" }
@@ -628,6 +650,14 @@ final class CloudAgent: NSObject, ObservableObject {
                         "durationMs": costMs
                     ])
                 }
+                if started {
+                    DispatchQueue.main.async { self.activeCloudTaskId = taskId }
+                } else {
+                    self.lock.lock()
+                    self.currentTaskConfigOverride = prevOverride
+                    self._activeTaskIdSnapshot = prevTask
+                    self.lock.unlock()
+                }
                 self.sendEnvelope(type: "task.ack", id: msgId, payload: [
                     "ok": started,
                     "taskId": taskId,
@@ -639,9 +669,14 @@ final class CloudAgent: NSObject, ObservableObject {
             if forceUpdate || !hasLocal {
                 lock.lock()
                 let curSrv = self._serverURLSnapshot
+                let curTok = self._tokenSnapshot
                 lock.unlock()
                 let fallbackServer = serverOverride ?? curSrv
-                ctrl.packageStore.downloadAndInstallPackage(byCode: pkgCode, serverBaseOverride: fallbackServer) { ok, dlMsg in
+                ctrl.packageStore.downloadAndInstallPackage(
+                    byCode: pkgCode,
+                    serverBaseOverride: fallbackServer,
+                    authToken: curTok
+                ) { ok, dlMsg in
                     if ok {
                         launchPkg()
                     } else {
@@ -659,7 +694,7 @@ final class CloudAgent: NSObject, ObservableObject {
             return
         }
 
-        // 4. 解析要执行的单文件脚本源码（支持内联 code 或指定本机已保存的 scriptName）
+        // 3. 解析要执行的单文件脚本源码（支持内联 code 或指定本机已保存的 scriptName）
         var resolvedCode = (payload["code"] as? String) ?? ""
         if resolvedCode.isEmpty, let scriptName = payload["scriptName"] as? String {
             resolvedCode = ctrl.scriptStore.allScriptsSnapshot().first(where: { $0.name == scriptName || $0.id == scriptName })?.code ?? ""
@@ -673,13 +708,22 @@ final class CloudAgent: NSObject, ObservableObject {
             ctrl.scriptStore.upsertScript(id: nil, name: name, code: resolvedCode)
         }
 
+        lock.lock()
+        let prevOverride = currentTaskConfigOverride
+        let prevTask = _activeTaskIdSnapshot
+        currentTaskConfigOverride = cfgOverride
+        _activeTaskIdSnapshot = taskId
+        lock.unlock()
+
         let startedAt = Date()
         let started = ctrl.runScript(code: resolvedCode, name: name) { [weak self] finishedNormally, errorMessage in
             guard let self = self else { return }
             let costMs = Int(Date().timeIntervalSince(startedAt) * 1000)
             self.lock.lock()
-            self.currentTaskConfigOverride = [:]
-            if self._activeTaskIdSnapshot == taskId { self._activeTaskIdSnapshot = "" }
+            if self._activeTaskIdSnapshot == taskId {
+                self.currentTaskConfigOverride = [:]
+                self._activeTaskIdSnapshot = ""
+            }
             self.lock.unlock()
             DispatchQueue.main.async {
                 if self.activeCloudTaskId == taskId {
@@ -695,6 +739,14 @@ final class CloudAgent: NSObject, ObservableObject {
             ])
         }
 
+        if started {
+            DispatchQueue.main.async { self.activeCloudTaskId = taskId }
+        } else {
+            lock.lock()
+            currentTaskConfigOverride = prevOverride
+            _activeTaskIdSnapshot = prevTask
+            lock.unlock()
+        }
         sendEnvelope(type: "task.ack", id: msgId, payload: ["ok": started, "taskId": taskId])
     }
 
@@ -703,35 +755,46 @@ final class CloudAgent: NSObject, ObservableObject {
         let action = (payload["action"] as? String) ?? "tap"
         let mapper = CoordinateMapper.current()
 
-        // 同时支持归一化坐标 (rx, ry: 0.0~1.0) 与绝对逻辑点 (x, y)
-        let resolvePt: (String, String, Double, Double) -> (Double, Double) = { normKeyX, normKeyY, fallbackX, fallbackY in
+        // 同时支持归一化坐标 (rx/ry, rx2/ry2: 0.0~1.0) 与绝对逻辑点 (x/y, x1/y1, x2/y2)
+        let resolvePt: (String, String, [String], [String], Double, Double) -> (Double, Double) = {
+            normKeyX, normKeyY, absKeysX, absKeysY, defX, defY in
             if let rx = (payload[normKeyX] as? NSNumber)?.doubleValue,
                let ry = (payload[normKeyY] as? NSNumber)?.doubleValue {
                 let pt = mapper.normToPt(nx: rx, ny: ry)
                 return (Double(pt.x), Double(pt.y))
             }
-            let x = (payload[fallbackX == 0 ? "x" : "x2"] as? NSNumber)?.doubleValue ?? fallbackX
-            let y = (payload[fallbackY == 0 ? "y" : "y2"] as? NSNumber)?.doubleValue ?? fallbackY
-            return (x, y)
+            var xVal: Double?
+            for k in absKeysX {
+                if let v = (payload[k] as? NSNumber)?.doubleValue { xVal = v; break }
+            }
+            var yVal: Double?
+            for k in absKeysY {
+                if let v = (payload[k] as? NSNumber)?.doubleValue { yVal = v; break }
+            }
+            return (xVal ?? defX, yVal ?? defY)
         }
 
         workQueue.async { [weak self] in
             var ok = false
             switch action {
             case "tap":
-                let (x, y) = resolvePt("rx", "ry", 0, 0)
+                let (x, y) = resolvePt("rx", "ry", ["x", "x1"], ["y", "y1"], 200.0, 400.0)
                 let ms = (payload["durationMs"] as? NSNumber)?.intValue ?? 45
                 ok = (ctrl.runSynthesizeTap(x: x, y: y, durationMs: ms)["ok"] as? Bool) ?? false
             case "swipe":
-                let (x1, y1) = resolvePt("rx", "ry", 0, 0)
-                let (x2, y2) = resolvePt("rx2", "ry2", 1, 1)
+                let (x1, y1) = resolvePt("rx", "ry", ["x1", "x"], ["y1", "y"], 200.0, 600.0)
+                let (x2, y2) = resolvePt("rx2", "ry2", ["x2"], ["y2"], 200.0, 250.0)
                 let ms = (payload["durationMs"] as? NSNumber)?.intValue ?? 300
                 ok = (ctrl.runSynthesizeSwipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: ms)["ok"] as? Bool) ?? false
             case "text":
                 let txt = (payload["text"] as? String) ?? ""
+                NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
+                VisionEngine.invalidateLiveCachesOnAction()
                 ok = (SelfRunnerBridge.synthesizeInputText(txt)["ok"] as? Bool) ?? false
             case "key":
                 let key = (payload["key"] as? String) ?? "home"
+                NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
+                VisionEngine.invalidateLiveCachesOnAction()
                 ok = (SelfRunnerBridge.pressHardwareButton(named: key)["ok"] as? Bool) ?? false
             default:
                 break
@@ -988,8 +1051,14 @@ extension CloudAgent: URLSessionWebSocketDelegate {
         let srvSnap = _serverURLSnapshot
         lock.unlock()
 
+        let derivedPkgBase = PackageStore.normalizeServerHTTPBase(srvSnap)
         DispatchQueue.main.async {
             self.state = .connected
+            if let store = self.appController?.packageStore, !derivedPkgBase.isEmpty {
+                if store.packageServerBaseURL.isEmpty || store.packageServerBaseURL == "http://192.168.1.100:9100" {
+                    store.packageServerBaseURL = derivedPkgBase
+                }
+            }
         }
         LogStore.shared.info("已成功连接云控中控服务器: \(srvSnap) (deviceId=\(deviceId))")
         workQueue.async { [weak self] in

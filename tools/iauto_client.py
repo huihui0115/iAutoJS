@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -25,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SNAP_DIR = PROJECT_ROOT / ".iauto"
 CONFIG_FILE = SNAP_DIR / "connection.json"
+DEBUG_IMG_CACHE_FILE = SNAP_DIR / "debug_img_cache.json"
 
 BINARY_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".m4v", ".plist", ".bin"}
 
@@ -169,7 +171,7 @@ class IAutoClient:
             port = self.port_override or int(self.cfg.get("port", 8900))
             if not _http_status_reachable(self.host_override, port, timeout=1.8, api_token=self.api_token):
                 raise RuntimeError(
-                    f"无法连接指定手机地址 http://{self.host_override}:{port}（请确认手机 iAutoJS 已打开、同局域网且 API 口令一致；插线一次可自动同步口令，或使用 `iauto connect <免密地址>`）。"
+                    f"无法连接指定手机地址 http://{self.host_override}:{port}（请确认手机 iAutoJS 已打开且处于同一局域网）。"
                 )
             self.base_url = f"http://{self.host_override}:{port}"
             self.channel = f"wifi({self.host_override}:{port})"
@@ -219,8 +221,8 @@ class IAutoClient:
 
         raise RuntimeError(
             "未检测到已连接手机！\n"
-            "• 有线方式：请插上 USB 数据线并打开手机上的 iAutoJS（插线将自动同步无线访问口令）；\n"
-            "• 无线方式：请执行 `iauto connect <手机端复制的免密地址或IP>` 绑定局域网地址。"
+            "• 有线方式：请插上 USB 数据线并打开手机上的 iAutoJS；\n"
+            "• 无线方式：请执行 `iauto connect <手机端显示的Wi-Fi地址>` 绑定局域网地址。"
         )
 
     def _remember_wifi_ip_quietly(self) -> None:
@@ -250,7 +252,14 @@ class IAutoClient:
                 self._fwd_proc.kill()
             self._fwd_proc = None
 
-    def request_raw(self, method: str, path: str, body: Any = None, timeout: int = 25) -> Tuple[bytes, str]:
+    def request_raw(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        timeout: int = 25,
+        allow_http_error_json: bool = False,
+    ) -> Tuple[bytes, str]:
         self.connect()
         url = f"{self.base_url}{path}"
         data: Optional[bytes] = None
@@ -260,6 +269,7 @@ class IAutoClient:
         if body is not None:
             if isinstance(body, (bytes, bytearray)):
                 data = bytes(body)
+                headers["Content-Type"] = "application/octet-stream"
             elif isinstance(body, str):
                 data = body.encode("utf-8")
                 headers["Content-Type"] = "text/plain; charset=utf-8"
@@ -267,11 +277,35 @@ class IAutoClient:
                 data = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 headers["Content-Type"] = "application/json; charset=utf-8"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
-            return resp.read(), resp.headers.get("Content-Type", "")
+        try:
+            with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
+                return resp.read(), resp.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as http_err:
+            err_bytes = b""
+            try:
+                err_bytes = http_err.read()
+            except Exception:
+                pass
+            if allow_http_error_json and err_bytes:
+                try:
+                    parsed = json.loads(err_bytes.decode("utf-8"))
+                    if isinstance(parsed, dict) and ("ok" in parsed or "error" in parsed):
+                        return err_bytes, "application/json; charset=utf-8"
+                except Exception:
+                    pass
+            detail = ""
+            if err_bytes:
+                try:
+                    parsed = json.loads(err_bytes.decode("utf-8", errors="replace"))
+                    if isinstance(parsed, dict):
+                        detail = str(parsed.get("error") or parsed.get("message") or "")
+                except Exception:
+                    detail = err_bytes.decode("utf-8", errors="replace").strip()[:200]
+            msg = f"HTTP {http_err.code} ({path})" + (f": {detail}" if detail else "")
+            raise RuntimeError(msg) from None
 
     def request_json(self, method: str, path: str, body: Any = None, timeout: int = 25) -> Dict[str, Any]:
-        raw, _ = self.request_raw(method, path, body=body, timeout=timeout)
+        raw, _ = self.request_raw(method, path, body=body, timeout=timeout, allow_http_error_json=True)
         return json.loads(raw.decode("utf-8"))
 
     # ---------------- 高阶业务操作 ----------------
@@ -434,18 +468,61 @@ class IAutoClient:
         return self.request_json("POST", "/api/fs/write", {"path": remote_rel_path, "content": content})
 
     def push_binary_file(self, remote_rel_path: str, raw_bytes: bytes) -> Dict[str, Any]:
+        q = urllib.parse.quote(remote_rel_path)
+        res = self.request_json("POST", f"/api/fs/write-raw?path={q}", raw_bytes, timeout=30)
+        if res.get("ok"):
+            return res
+        # 兼容旧版手机端无 /api/fs/write-raw 路由时平滑回退 Base64 接口
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         return self.request_json("POST", "/api/fs/write-base64", {"path": remote_rel_path, "base64": b64})
 
     def pull_data_file(self, remote_rel_path: str) -> str:
         q = urllib.parse.quote(remote_rel_path)
         res = self.request_json("GET", f"/api/fs/read?path={q}")
+        if not res.get("ok", True):
+            raise FileNotFoundError(res.get("error") or f"远端文件不存在: {remote_rel_path}")
         return str(res.get("content", ""))
 
     def pull_binary_file(self, remote_rel_path: str) -> bytes:
         q = urllib.parse.quote(remote_rel_path)
+        try:
+            raw, ctype = self.request_raw("GET", f"/api/fs/download?path={q}", timeout=25)
+            if "application/json" not in ctype.lower():
+                return raw
+        except Exception:
+            pass
         res = self.request_json("GET", f"/api/fs/read-base64?path={q}")
+        if not res.get("ok", True):
+            raise FileNotFoundError(res.get("error") or f"远端二进制文件不存在: {remote_rel_path}")
         return base64.b64decode(str(res.get("base64", "")))
+
+    def pull_templates_to_project(self, project_folder: Path) -> Dict[str, Any]:
+        """一键将手机端 Web Studio 截取保存在 data/templates/ 下的新小图同步拉回本地工程 images/ 目录"""
+        folder = Path(project_folder).resolve()
+        images_dir = folder / "images"
+        images_dir.mkdir(parents=True, exist_ok=True)
+        res = self.request_json("GET", "/api/fs/list?dir=templates")
+        remote_files = [
+            f for f in (res.get("files") or [])
+            if Path(f).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+        ]
+        downloaded: List[str] = []
+        skipped: List[str] = []
+        for fname in remote_files:
+            raw = self.pull_binary_file(f"templates/{fname}")
+            dest = images_dir / fname
+            if dest.is_file() and dest.read_bytes() == raw:
+                skipped.append(fname)
+                continue
+            dest.write_bytes(raw)
+            downloaded.append(fname)
+        return {
+            "ok": True,
+            "imagesDir": str(images_dir),
+            "downloaded": downloaded,
+            "skipped": skipped,
+            "remoteTotal": len(remote_files),
+        }
 
     def crop_template_on_device(self, name: str, region: List[float]) -> Dict[str, Any]:
         return self.request_json("POST", "/api/vision/crop-template", {"name": name, "region": region})
@@ -468,6 +545,49 @@ class IAutoClient:
         if clear_logs_first:
             self.request_json("POST", "/api/logs/clear")
         return self.request_json("POST", "/api/project/debug-run", payload, timeout=30)
+
+    def run_debug_project_smart(
+        self,
+        project_folder: Path,
+        clear_logs_first: bool = False,
+        auto_stop_running: bool = True,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """
+        开发期智能热推工程：
+        1. 若手机正在运行上一轮旧脚本，自动先发送停止信号并等待最多 1.2s 释放；
+        2. 按手机当前进程 PID + 项目路径对比本地小图 SHA256 缓存，未修改的小图零重传瞬间启动！
+        """
+        from iauto_project import build_debug_payload
+
+        st = self.get_status()
+        if auto_stop_running and st.get("jsRunning"):
+            self.stop_script()
+            for _ in range(10):
+                time.sleep(0.12)
+                st = self.get_status()
+                if not st.get("jsRunning"):
+                    break
+
+        dev_key = f"{st.get('bundleId', '')}:{st.get('pid', 0)}:{Path(project_folder).resolve()}"
+        cache_all: Dict[str, Dict[str, str]] = {}
+        if DEBUG_IMG_CACHE_FILE.is_file():
+            try:
+                cache_all = json.loads(DEBUG_IMG_CACHE_FILE.read_text(encoding="utf-8-sig"))
+            except Exception:
+                cache_all = {}
+        known_hashes = cache_all.get(dev_key)
+        # 仅对 Build 19+ 支持 incrementalImages 的新包启用增量免重传
+        supports_inc = int(str(st.get("buildNumber", "0")) or "0") >= 19 if str(st.get("buildNumber", "")).isdigit() else False
+        payload, cur_hashes = build_debug_payload(
+            project_folder,
+            cached_image_hashes=known_hashes if (supports_inc and isinstance(known_hashes, dict)) else None,
+        )
+        res = self.run_debug_project(payload, clear_logs_first=clear_logs_first)
+        if res.get("ok") and supports_inc:
+            SNAP_DIR.mkdir(parents=True, exist_ok=True)
+            cache_all[dev_key] = cur_hashes
+            DEBUG_IMG_CACHE_FILE.write_text(json.dumps(cache_all, ensure_ascii=False, indent=2), encoding="utf-8")
+        return res, payload
 
     def install_package_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self.request_json("POST", "/api/packages/install", payload, timeout=35)

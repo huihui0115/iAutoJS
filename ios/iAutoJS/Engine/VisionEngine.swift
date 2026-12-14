@@ -118,34 +118,54 @@ private struct TemplateRowSpan {
     let flatOffset: Int
 }
 
+private struct TemplateColorSample {
+    let dx: Int
+    let dy: Int
+    let r: Float
+    let g: Float
+    let b: Float
+}
+
 private final class PreparedTemplateFeature {
     let width: Int
     let height: Int
     let validCount: Int
     let isFullyOpaque: Bool
+    let transparentRatio: Float
     let spans: [TemplateRowSpan]
     let zeroMeanValues: [Float]
     let meanLuma: Float
     let energy: Float
+    let transparentOffsets: [(dx: Int, dy: Int)]
+    let fgColorSamples: [TemplateColorSample]
+    let hasChromaticColor: Bool
 
     init(
         width: Int,
         height: Int,
         validCount: Int,
         isFullyOpaque: Bool,
+        transparentRatio: Float,
         spans: [TemplateRowSpan],
         zeroMeanValues: [Float],
         meanLuma: Float,
-        energy: Float
+        energy: Float,
+        transparentOffsets: [(dx: Int, dy: Int)],
+        fgColorSamples: [TemplateColorSample],
+        hasChromaticColor: Bool
     ) {
         self.width = width
         self.height = height
         self.validCount = validCount
         self.isFullyOpaque = isFullyOpaque
+        self.transparentRatio = transparentRatio
         self.spans = spans
         self.zeroMeanValues = zeroMeanValues
         self.meanLuma = meanLuma
         self.energy = energy
+        self.transparentOffsets = transparentOffsets
+        self.fgColorSamples = fgColorSamples
+        self.hasChromaticColor = hasChromaticColor
     }
 }
 
@@ -273,16 +293,18 @@ private final class AccelerateTemplateMatcher {
         let hasExt = !(URL(fileURLWithPath: clean).pathExtension.isEmpty)
         let names = hasExt ? [clean] : [clean, "\(clean).png", "\(clean)@2x.png", "\(clean)@3x.png"]
 
-        var roots: [URL] = []
-        if let pkgImgDir = VisionEngine.activePackageImagesDirectory {
+        var pkgRoots: [URL] = []
+        if let pkgImgDir = VisionEngine.currentEffectivePackageImagesDirectory {
             // 支持已安装加密包 (Documents/packages/<code>/images) 与 VS Code 局域网直发调试工程 (Library/Caches/iauto_dev_debug/images)
-            roots.append(pkgImgDir)
-            roots.append(pkgImgDir.deletingLastPathComponent())
+            pkgRoots.append(pkgImgDir)
+            pkgRoots.append(pkgImgDir.deletingLastPathComponent())
         }
         // 仅开放公共数据与模板目录，绝不将整个 Documents 根目录暴露，防止跨包探测已安装商业加密包的小图
-        roots.append(contentsOf: [dataRoot, tplRoot, scriptsRoot])
+        let publicRoots = [dataRoot, tplRoot, scriptsRoot]
+        let roots = pkgRoots + publicRoots
+        let hasActivePackage = !pkgRoots.isEmpty
 
-        for root in roots {
+        for (rootIdx, root) in roots.enumerated() {
             let rootStd = root.standardizedFileURL.path
             let rootPrefix = rootStd.hasSuffix("/") ? rootStd : (rootStd + "/")
             for candidate in names {
@@ -290,6 +312,9 @@ private final class AccelerateTemplateMatcher {
                 if target.path.hasPrefix(rootPrefix) && fm.fileExists(atPath: target.path) {
                     var isDir: ObjCBool = false
                     if fm.fileExists(atPath: target.path, isDirectory: &isDir), !isDir.boolValue {
+                        if hasActivePackage && rootIdx >= pkgRoots.count {
+                            VisionEngine.warnFallbackTemplateOnce(rawName: clean)
+                        }
                         return target
                     }
                 }
@@ -298,19 +323,18 @@ private final class AccelerateTemplateMatcher {
         return nil
     }
 
-    /// 使用 CGContext + vDSP 硬件缩放图像为单通道亮度平面 [Float] (0~255) 及 Alpha [UInt8]
+    /// 使用 CGContext 硬件缩放图像为单通道亮度平面 [Float] (0~255)、Alpha [UInt8] 及反预乘 RGB 平面
     private static func rasterizeLumaPlane(
         cgImage: CGImage,
         targetW: Int,
         targetH: Int,
         needAlpha: Bool
-    ) -> (luma: [Float], alpha: [UInt8])? {
+    ) -> (luma: [Float], alpha: [UInt8], rgb: [Float])? {
         guard targetW >= 2, targetH >= 2 else { return nil }
         let count = targetW * targetH
         let bytesPerRow = targetW * 4
         var rgba = [UInt8](repeating: 0, count: count * 4)
         guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        // 使用 non-premultiplied 或 premultipliedLast：对于 CGContext 仅支持 premultipliedLast / noneSkipLast
         let bmpInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
         let drawn = rgba.withUnsafeMutableBytes { ptr -> Bool in
@@ -332,26 +356,32 @@ private final class AccelerateTemplateMatcher {
 
         var luma = [Float](repeating: 0, count: count)
         var alpha = needAlpha ? [UInt8](repeating: 255, count: count) : []
+        var rgbOut = needAlpha ? [Float](repeating: 0, count: count * 3) : []
 
         rgba.withUnsafeBufferPointer { src in
             luma.withUnsafeMutableBufferPointer { dst in
                 guard let sBase = src.baseAddress, let dBase = dst.baseAddress else { return }
                 var idx4 = 0
                 if needAlpha {
+                    var idx3 = 0
                     for i in 0..<count {
                         let a = sBase[idx4 + 3]
                         alpha[i] = a
                         if a > 0 {
-                            // 还原预乘亮度分量，确保半透明边缘亮度准确
+                            // 还原预乘亮度分量并做 255 顶值钳位，杜绝半透明边缘反预乘溢出
                             let invA = 255.0 / Float(a)
-                            let r = Float(sBase[idx4]) * invA
-                            let g = Float(sBase[idx4 + 1]) * invA
-                            let b = Float(sBase[idx4 + 2]) * invA
+                            let r = min(255.0, Float(sBase[idx4]) * invA)
+                            let g = min(255.0, Float(sBase[idx4 + 1]) * invA)
+                            let b = min(255.0, Float(sBase[idx4 + 2]) * invA)
                             dBase[i] = 0.299 * r + 0.587 * g + 0.114 * b
+                            rgbOut[idx3] = r
+                            rgbOut[idx3 + 1] = g
+                            rgbOut[idx3 + 2] = b
                         } else {
                             dBase[i] = 0
                         }
                         idx4 += 4
+                        idx3 += 3
                     }
                 } else {
                     for i in 0..<count {
@@ -364,7 +394,7 @@ private final class AccelerateTemplateMatcher {
                 }
             }
         }
-        return (luma, alpha)
+        return (luma, alpha, rgbOut)
     }
 
     private func prepareTemplateFeature(
@@ -381,53 +411,99 @@ private final class AccelerateTemplateMatcher {
         }
         cacheLock.unlock()
 
-        guard let (luma, alpha) = Self.rasterizeLumaPlane(
+        guard let (luma, alpha, rgb) = Self.rasterizeLumaPlane(
             cgImage: cgImage,
             targetW: targetW,
             targetH: targetH,
             needAlpha: true
         ) else { return nil }
 
-        var spans: [TemplateRowSpan] = []
-        var validValues: [Float] = []
-        validValues.reserveCapacity(targetW * targetH)
-        var opaqueCount = 0
+        // 自适应 Alpha 阈值：优先 >=145，细线条半透明图标自动放宽至 >=48，绝不将 alpha==0 的透明背景混入有效掩码
+        func extractSpans(minAlpha: UInt8) -> ([TemplateRowSpan], [Float], [(Int, Int)]) {
+            var outSpans: [TemplateRowSpan] = []
+            var outVals: [Float] = []
+            var fgCoords: [(Int, Int)] = []
+            outVals.reserveCapacity(targetW * targetH)
+            for y in 0..<targetH {
+                let rowBase = y * targetW
+                var x = 0
+                while x < targetW {
+                    while x < targetW && alpha[rowBase + x] < minAlpha {
+                        x += 1
+                    }
+                    guard x < targetW else { break }
+                    let startX = x
+                    let flatOff = outVals.count
+                    while x < targetW && alpha[rowBase + x] >= minAlpha {
+                        outVals.append(luma[rowBase + x])
+                        fgCoords.append((x, y))
+                        x += 1
+                    }
+                    outSpans.append(TemplateRowSpan(
+                        dy: y,
+                        startX: startX,
+                        length: x - startX,
+                        flatOffset: flatOff
+                    ))
+                }
+            }
+            return (outSpans, outVals, fgCoords)
+        }
 
+        var (spans, validValues, fgCoords) = extractSpans(minAlpha: 145)
+        if validValues.count < 8 {
+            (spans, validValues, fgCoords) = extractSpans(minAlpha: 48)
+        }
+        if validValues.count < 4 {
+            (spans, validValues, fgCoords) = extractSpans(minAlpha: 8)
+        }
+        let opaqueCount = validValues.count
+        guard opaqueCount >= 4 else { return nil }
+
+        let totalPixels = targetW * targetH
+        var rawTransparentCoords: [(Int, Int)] = []
         for y in 0..<targetH {
             let rowBase = y * targetW
-            var x = 0
-            while x < targetW {
-                while x < targetW && alpha[rowBase + x] < 160 {
-                    x += 1
-                }
-                guard x < targetW else { break }
-                let startX = x
-                let flatOff = validValues.count
-                while x < targetW && alpha[rowBase + x] >= 160 {
-                    validValues.append(luma[rowBase + x])
-                    opaqueCount += 1
-                    x += 1
-                }
-                spans.append(TemplateRowSpan(
-                    dy: y,
-                    startX: startX,
-                    length: x - startX,
-                    flatOffset: flatOff
-                ))
+            for x in 0..<targetW where alpha[rowBase + x] <= 36 {
+                rawTransparentCoords.append((x, y))
+            }
+        }
+        // 均匀抽样最多 36 个透明背景锚点，用于纯白/纯色镂空图标与同色背景的对比度鉴别
+        var transparentOffsets: [(dx: Int, dy: Int)] = []
+        if !rawTransparentCoords.isEmpty {
+            let strideStep = max(1, rawTransparentCoords.count / 36)
+            var idx = 0
+            while idx < rawTransparentCoords.count && transparentOffsets.count < 36 {
+                let pt = rawTransparentCoords[idx]
+                transparentOffsets.append((dx: pt.0, dy: pt.1))
+                idx += strideStep
             }
         }
 
-        // 若整张模板几乎全透明，退化为按全像素无遮罩处理
-        if opaqueCount < 8 {
-            spans.removeAll()
-            validValues = luma
-            opaqueCount = targetW * targetH
-            for y in 0..<targetH {
-                spans.append(TemplateRowSpan(dy: y, startX: 0, length: targetW, flatOffset: y * targetW))
+        // 均匀抽样最多 24 个高不透明前景像素 RGB，用于候选点色度二次验证（区分红心与灰白心）
+        var fgColorSamples: [TemplateColorSample] = []
+        var chromaticHits = 0
+        if !fgCoords.isEmpty {
+            let fgStep = max(1, fgCoords.count / 24)
+            var idx = 0
+            while idx < fgCoords.count && fgColorSamples.count < 24 {
+                let (fx, fy) = fgCoords[idx]
+                let pIdx = fy * targetW + fx
+                let r = rgb[pIdx * 3]
+                let g = rgb[pIdx * 3 + 1]
+                let b = rgb[pIdx * 3 + 2]
+                let sat = max(r, max(g, b)) - min(r, min(g, b))
+                if sat >= 28.0 {
+                    chromaticHits += 1
+                }
+                fgColorSamples.append(TemplateColorSample(dx: fx, dy: fy, r: r, g: g, b: b))
+                idx += fgStep
             }
         }
+        let hasChromaticColor = chromaticHits >= 3
 
-        let isFullyOpaque = (opaqueCount == targetW * targetH)
+        let isFullyOpaque = (opaqueCount == totalPixels)
+        let transparentRatio = 1.0 - (Float(opaqueCount) / Float(max(1, totalPixels)))
         var sumT: Float = 0
         vDSP_sve(validValues, 1, &sumT, vDSP_Length(opaqueCount))
         let meanT = sumT / Float(opaqueCount)
@@ -444,10 +520,14 @@ private final class AccelerateTemplateMatcher {
             height: targetH,
             validCount: opaqueCount,
             isFullyOpaque: isFullyOpaque,
+            transparentRatio: transparentRatio,
             spans: spans,
             zeroMeanValues: zeroMean,
             meanLuma: meanT,
-            energy: energyT
+            energy: energyT,
+            transparentOffsets: transparentOffsets,
+            fgColorSamples: fgColorSamples,
+            hasChromaticColor: hasChromaticColor
         )
 
         cacheLock.lock()
@@ -456,7 +536,7 @@ private final class AccelerateTemplateMatcher {
         return feat
     }
 
-    /// 计算单个候选位置 (ox, oy) 的 Masked ZNCC 相似度分数 (0.0 ~ 1.0)
+    /// 计算单个候选位置 (ox, oy) 的 Masked ZNCC + 透明轮廓对比度相似度分数 (0.0 ~ 1.0)
     @inline(__always)
     private static func scoreAtPosition(
         screenLuma: UnsafePointer<Float>,
@@ -491,10 +571,28 @@ private final class AccelerateTemplateMatcher {
         }
 
         let meanS = sumS / countF
-        // 纯色平坦模板退化为亮度均值接近度匹配
+        // 纯色/纯白镂空图标（如 TikTok 白色心形/分享/加号 PNG，前景方差极小 energy < 1.0）：
+        // 必须同时校验透明背景锚点存在显著明暗反差，彻底杜绝纯白图标在纯白网页/底色上 (0,0) 误打 1.0 满分！
         if feature.energy < 1.0 {
-            let diff = abs(meanS - feature.meanLuma)
-            return max(0.0, 1.0 - diff / 128.0)
+            let fgDiff = abs(meanS - feature.meanLuma)
+            if fgDiff > 56.0 {
+                return 0.0
+            }
+            if !feature.transparentOffsets.isEmpty {
+                var bgSum: Float = 0
+                for pt in feature.transparentOffsets {
+                    bgSum += screenLuma[(oy + pt.dy) * screenWidth + ox + pt.dx]
+                }
+                let bgMean = bgSum / Float(feature.transparentOffsets.count)
+                let contrast = abs(meanS - bgMean)
+                if contrast < 22.0 {
+                    return 0.0
+                }
+                let baseScore = max(0.0, 1.0 - fgDiff / 96.0)
+                let contrastFactor = min(1.0, (contrast - 14.0) / 36.0)
+                return baseScore * contrastFactor
+            }
+            return max(0.0, 1.0 - fgDiff / 96.0)
         }
 
         let varS = max(0.0, sumS2 - (sumS * sumS) / countF)
@@ -503,12 +601,85 @@ private final class AccelerateTemplateMatcher {
         }
         let denom = sqrtf(varS * feature.energy)
         guard denom > 1e-5 else { return 0.0 }
-        let zncc = dot / denom
+        var zncc = dot / denom
         // 拒绝明暗反转或均值差距过大 (>95 灰阶) 的伪纹理误匹配
         if zncc <= 0 || abs(meanS - feature.meanLuma) > 95.0 {
             return 0.0
         }
+        // 若模板带透明镂空背景且前景本身近似单色，校验背景反差防止贴在纯同色块边缘虚高
+        if !feature.transparentOffsets.isEmpty && (feature.energy / countF) < 64.0 {
+            var bgSum: Float = 0
+            for pt in feature.transparentOffsets {
+                bgSum += screenLuma[(oy + pt.dy) * screenWidth + ox + pt.dx]
+            }
+            let bgMean = bgSum / Float(feature.transparentOffsets.count)
+            if abs(meanS - bgMean) < 12.0 {
+                zncc *= 0.65
+            }
+        }
         return min(1.0, zncc)
+    }
+
+    /// 对通过亮度 ZNCC 筛选的候选框执行极轻量局部 RGB 色度校验（精准区分已点赞红心与未点赞同亮度灰白心）
+    private static func verifyCandidateColorScore(
+        rawScore: Float,
+        screenCG: CGImage,
+        mapperScale: Double,
+        globalXPt: Double,
+        globalYPt: Double,
+        feature: PreparedTemplateFeature
+    ) -> Float {
+        guard !feature.fgColorSamples.isEmpty else { return rawScore }
+        let cropPx = CGRect(
+            x: (globalXPt * mapperScale).rounded(.down),
+            y: (globalYPt * mapperScale).rounded(.down),
+            width: max(2.0, (Double(feature.width) * mapperScale).rounded(.up)),
+            height: max(2.0, (Double(feature.height) * mapperScale).rounded(.up))
+        ).intersection(CGRect(x: 0, y: 0, width: screenCG.width, height: screenCG.height))
+        guard cropPx.width >= 2, cropPx.height >= 2,
+              let subCG = screenCG.cropping(to: cropPx),
+              let pixBuf = ScreenPixelBuffer(cgImage: subCG, scale: mapperScale) else {
+            return rawScore
+        }
+
+        var totalRGBDiff: Float = 0
+        var totalChromaDiff: Float = 0
+        var checked = 0
+        for sample in feature.fgColorSamples {
+            let lx = min(pixBuf.widthPx - 1, max(0, Int(((Double(sample.dx) + 0.5) * mapperScale).rounded(.down))))
+            let ly = min(pixBuf.heightPx - 1, max(0, Int(((Double(sample.dy) + 0.5) * mapperScale).rounded(.down))))
+            guard let (sr, sg, sb) = pixBuf.rgbAtLocalPixel(lx: lx, ly: ly) else { continue }
+            let rf = Float(sr), gf = Float(sg), bf = Float(sb)
+            let dr = abs(rf - sample.r)
+            let dg = abs(gf - sample.g)
+            let db = abs(bf - sample.b)
+            totalRGBDiff += (dr + dg + db) / 3.0
+            // 比较红-青 / 绿-洋红 相对色差（不受屏幕整体亮度微变影响，专杀红心 vs 灰心）
+            let tplRG = sample.r - sample.g
+            let tplRB = sample.r - sample.b
+            let scrRG = rf - gf
+            let scrRB = rf - bf
+            totalChromaDiff += (abs(tplRG - scrRG) + abs(tplRB - scrRB)) * 0.5
+            checked += 1
+        }
+        guard checked > 0 else { return rawScore }
+        let avgRGBDiff = totalRGBDiff / Float(checked)
+        let avgChromaDiff = totalChromaDiff / Float(checked)
+
+        if feature.hasChromaticColor && avgChromaDiff > 52.0 {
+            let penalty = min(0.45, (avgChromaDiff - 36.0) / 160.0)
+            return max(0.0, rawScore - penalty)
+        }
+        if !feature.hasChromaticColor && avgChromaDiff > 60.0 {
+            // 模板是黑白灰图标，但屏幕候选区是高饱和彩色图标（如灰心模板扫到红心）
+            let penalty = min(0.40, (avgChromaDiff - 42.0) / 160.0)
+            return max(0.0, rawScore - penalty)
+        }
+        if avgRGBDiff > 85.0 {
+            let penalty = min(0.30, (avgRGBDiff - 70.0) / 220.0)
+            return max(0.0, rawScore - penalty)
+        }
+        return rawScore
     }
 
     /// 执行两级金字塔 (0.5x pt 粗搜 + 1.0x pt 精搜) 多尺度模板匹配
@@ -527,61 +698,86 @@ private final class AccelerateTemplateMatcher {
             return []
         }
 
-        // 确定屏幕搜索 ROI (裁剪到感兴趣区域可进一步提速 3~10 倍)
-        let fullPtRect = CGRect(x: 0, y: 0, width: mapper.screenWidthPt, height: mapper.screenHeightPt)
-        var roiPt = fullPtRect
-        var targetScreenCG = screenCG
-        if let reg = regionPt, !reg.isEmpty {
-            let reqRect = CGRect(x: reg.x, y: reg.y, width: reg.width, height: reg.height).intersection(fullPtRect)
-            if reqRect.width >= 6 && reqRect.height >= 6 {
-                let cropPx = CGRect(
-                    x: (reqRect.minX * mapper.scale).rounded(.down),
-                    y: (reqRect.minY * mapper.scale).rounded(.down),
-                    width: (reqRect.width * mapper.scale).rounded(.up),
-                    height: (reqRect.height * mapper.scale).rounded(.up)
-                ).intersection(CGRect(x: 0, y: 0, width: screenCG.width, height: screenCG.height))
-                if cropPx.width >= 6, cropPx.height >= 6, let cropped = screenCG.cropping(to: cropPx) {
-                    targetScreenCG = cropped
-                    roiPt = CGRect(
-                        x: Double(cropPx.minX) / mapper.scale,
-                        y: Double(cropPx.minY) / mapper.scale,
-                        width: Double(cropPx.width) / mapper.scale,
-                        height: Double(cropPx.height) / mapper.scale
-                    )
-                }
-            }
-        }
+        // 确定屏幕搜索 ROI：若显式指定了 regionPt 但区域为空或完全在屏幕外，立即返回空数组（严禁静默退化为全屏）
+        let fullW1x = max(4, Int(mapper.screenWidthPt.rounded()))
+        let fullH1x = max(4, Int(mapper.screenHeightPt.rounded()))
+        let fullHalfW = max(2, fullW1x / 2)
+        let fullHalfH = max(2, fullH1x / 2)
 
-        let sw1x = max(4, Int(roiPt.width.rounded()))
-        let sh1x = max(4, Int(roiPt.height.rounded()))
-        let swHalf = max(2, sw1x / 2)
-        let shHalf = max(2, sh1x / 2)
+        guard let fullPlanes = VisionEngine.readOrBuildFullScreenPyramid(
+            for: screenCG,
+            sw1x: fullW1x,
+            sh1x: fullH1x,
+            swHalf: fullHalfW,
+            shHalf: fullHalfH,
+            rasterizer: { cg, w, h in Self.rasterizeLumaPlane(cgImage: cg, targetW: w, targetH: h, needAlpha: false)?.luma }
+        ) else { return [] }
 
+        var roiOriginX = 0
+        var roiOriginY = 0
+        var sw1x = fullW1x
+        var sh1x = fullH1x
         let screen1x: [Float]
         let screenHalf: [Float]?
-        if targetScreenCG === screenCG,
-           let cachedPlanes = VisionEngine.readOrBuildFullScreenPyramid(
-               for: screenCG,
-               sw1x: sw1x,
-               sh1x: sh1x,
-               swHalf: swHalf,
-               shHalf: shHalf,
-               rasterizer: { cg, w, h in Self.rasterizeLumaPlane(cgImage: cg, targetW: w, targetH: h, needAlpha: false)?.luma }
-           ) {
-            screen1x = cachedPlanes.luma1x
-            screenHalf = cachedPlanes.lumaHalf
+
+        if let reg = regionPt {
+            guard !reg.isEmpty else { return [] }
+            let x0 = max(0, Int(reg.x.rounded(.down)))
+            let y0 = max(0, Int(reg.y.rounded(.down)))
+            let x1 = min(fullW1x, Int((reg.x + reg.width).rounded(.up)))
+            let y1 = min(fullH1x, Int((reg.y + reg.height).rounded(.up)))
+            let subW = x1 - x0
+            let subH = y1 - y0
+            guard subW >= 4, subH >= 4 else { return [] }
+
+            if x0 == 0 && y0 == 0 && subW == fullW1x && subH == fullH1x {
+                screen1x = fullPlanes.luma1x
+                screenHalf = fullPlanes.lumaHalf
+            } else {
+                // 直接从同帧缓存的全屏 1x 亮度平面按行零损耗切片，彻底免去二次 CGContext 解码光栅化开销
+                roiOriginX = x0
+                roiOriginY = y0
+                sw1x = subW
+                sh1x = subH
+                var subLuma = [Float](repeating: 0, count: subW * subH)
+                fullPlanes.luma1x.withUnsafeBufferPointer { srcPtr in
+                    subLuma.withUnsafeMutableBufferPointer { dstPtr in
+                        guard let sBase = srcPtr.baseAddress, let dBase = dstPtr.baseAddress else { return }
+                        for row in 0..<subH {
+                            let srcRow = sBase.advanced(by: (y0 + row) * fullW1x + x0)
+                            let dstRow = dBase.advanced(by: row * subW)
+                            dstRow.update(from: srcRow, count: subW)
+                        }
+                    }
+                }
+                screen1x = subLuma
+                // 局部 ROI 面积已经很小，直接在 1x 平面精搜既快又准，或者超过 80x80 时快速生成 2x2 均值半采样
+                let swH = subW / 2
+                let shH = subH / 2
+                if swH >= 24 && shH >= 24 {
+                    var halfBuf = [Float](repeating: 0, count: swH * shH)
+                    for hy in 0..<shH {
+                        let r0 = (hy * 2) * subW
+                        let r1 = r0 + subW
+                        let hRow = hy * swH
+                        for hx in 0..<swH {
+                            let c0 = hx * 2
+                            halfBuf[hRow + hx] = 0.25 * (subLuma[r0 + c0] + subLuma[r0 + c0 + 1] + subLuma[r1 + c0] + subLuma[r1 + c0 + 1])
+                        }
+                    }
+                    screenHalf = halfBuf
+                } else {
+                    screenHalf = nil
+                }
+            }
         } else {
-            guard let (l1x, _) = Self.rasterizeLumaPlane(
-                cgImage: targetScreenCG,
-                targetW: sw1x,
-                targetH: sh1x,
-                needAlpha: false
-            ) else { return [] }
-            screen1x = l1x
-            screenHalf = (swHalf >= 8 && shHalf >= 8)
-                ? Self.rasterizeLumaPlane(cgImage: targetScreenCG, targetW: swHalf, targetH: shHalf, needAlpha: false)?.luma
-                : nil
+            screen1x = fullPlanes.luma1x
+            screenHalf = fullPlanes.lumaHalf
         }
+        let swHalf = max(2, sw1x / 2)
+        let shHalf = max(2, sh1x / 2)
+        let roiMinXPt = Double(roiOriginX)
+        let roiMinYPt = Double(roiOriginY)
 
         // 基准倍率：显式参数 > 文件名 @2x/@3x > 当前屏幕 scale
         let baseTplScale = explicitTemplateScale ?? bundle.explicitBaseScale ?? mapper.scale
@@ -611,7 +807,8 @@ private final class AccelerateTemplateMatcher {
                 targetH: th1x
             ) else { continue }
 
-            let usePyramid = (tw1x >= 14 && th1x >= 14 && screenHalf != nil)
+            // 高透明镂空图标 (>30% 透明) 或纯白/纯色平坦图标跳过 0.5x 粗搜直走 1x，杜绝细线条在半采样下湮灭漏检
+            let usePyramid = (tw1x >= 16 && th1x >= 16 && screenHalf != nil && feat1x.transparentRatio <= 0.30 && feat1x.energy >= 1.0)
             if usePyramid, let sHalf = screenHalf {
                 let twHalf = max(4, tw1x / 2)
                 let thHalf = max(4, th1x / 2)
@@ -692,27 +889,38 @@ private final class AccelerateTemplateMatcher {
                             }
                         }
                         if bestS >= minScore {
-                            let gx = Double(roiPt.minX) + Double(bestX)
-                            let gy = Double(roiPt.minY) + Double(bestY)
-                            let wPt = Double(tw1x)
-                            let hPt = Double(th1x)
-                            rawHits.append(ImageMatchItem(
-                                x: gx,
-                                y: gy,
-                                width: wPt,
-                                height: hPt,
-                                centerX: gx + wPt * 0.5,
-                                centerY: gy + hPt * 0.5,
-                                score: Double(bestS),
-                                scale: scaleFactor
-                            ))
+                            let gx = roiMinXPt + Double(bestX)
+                            let gy = roiMinYPt + Double(bestY)
+                            let verifiedScore = Self.verifyCandidateColorScore(
+                                rawScore: bestS,
+                                screenCG: screenCG,
+                                mapperScale: mapper.scale,
+                                globalXPt: gx,
+                                globalYPt: gy,
+                                feature: feat1x
+                            )
+                            if verifiedScore >= minScore {
+                                let wPt = Double(tw1x)
+                                let hPt = Double(th1x)
+                                rawHits.append(ImageMatchItem(
+                                    x: gx,
+                                    y: gy,
+                                    width: wPt,
+                                    height: hPt,
+                                    centerX: gx + wPt * 0.5,
+                                    centerY: gy + hPt * 0.5,
+                                    score: Double(verifiedScore),
+                                    scale: scaleFactor
+                                ))
+                            }
                         }
                     }
                 }
             } else {
-                // 超小图标 (<14pt) 直接在 1x 逻辑平面精确扫描
+                // 小图标或透明镂空图标直接在 1x 逻辑平面精确扫描，局部 3x3 峰值提取后再做 RGB 色度校验
                 let limitX = sw1x - tw1x
                 let limitY = sh1x - th1x
+                var candidates1x: [(fx: Int, fy: Int, sc: Float)] = []
                 screen1x.withUnsafeBufferPointer { s1xPtr in
                     guard let basePtr = s1xPtr.baseAddress else { return }
                     for fy in 0...limitY {
@@ -725,22 +933,46 @@ private final class AccelerateTemplateMatcher {
                                 feature: feat1x
                             )
                             if sc >= minScore {
-                                let gx = Double(roiPt.minX) + Double(fx)
-                                let gy = Double(roiPt.minY) + Double(fy)
-                                let wPt = Double(tw1x)
-                                let hPt = Double(th1x)
-                                rawHits.append(ImageMatchItem(
-                                    x: gx,
-                                    y: gy,
-                                    width: wPt,
-                                    height: hPt,
-                                    centerX: gx + wPt * 0.5,
-                                    centerY: gy + hPt * 0.5,
-                                    score: Double(sc),
-                                    scale: scaleFactor
-                                ))
+                                candidates1x.append((fx, fy, sc))
                             }
                         }
+                    }
+                }
+                candidates1x.sort { $0.sc > $1.sc }
+                let localNms = max(4, min(tw1x, th1x) / 3)
+                var kept1x: [(fx: Int, fy: Int, sc: Float)] = []
+                let cap1x = max(16, maxResults * 6)
+                for cand in candidates1x {
+                    let near = kept1x.contains { abs($0.fx - cand.fx) < localNms && abs($0.fy - cand.fy) < localNms }
+                    if !near {
+                        kept1x.append(cand)
+                        if kept1x.count >= cap1x { break }
+                    }
+                }
+                for cand in kept1x {
+                    let gx = roiMinXPt + Double(cand.fx)
+                    let gy = roiMinYPt + Double(cand.fy)
+                    let verifiedScore = Self.verifyCandidateColorScore(
+                        rawScore: cand.sc,
+                        screenCG: screenCG,
+                        mapperScale: mapper.scale,
+                        globalXPt: gx,
+                        globalYPt: gy,
+                        feature: feat1x
+                    )
+                    if verifiedScore >= minScore {
+                        let wPt = Double(tw1x)
+                        let hPt = Double(th1x)
+                        rawHits.append(ImageMatchItem(
+                            x: gx,
+                            y: gy,
+                            width: wPt,
+                            height: hPt,
+                            centerX: gx + wPt * 0.5,
+                            centerY: gy + hPt * 0.5,
+                            score: Double(verifiedScore),
+                            scale: scaleFactor
+                        ))
                     }
                 }
             }
@@ -772,12 +1004,26 @@ private final class AccelerateTemplateMatcher {
 
 // MARK: - 视觉识别、找图、截屏与图色引擎
 
+private final class ThreadLockedScreenFrame: NSObject {
+    var depthCount: Int = 0
+    var cgImage: CGImage?
+    var mapper: CoordinateMapper?
+
+    func clearFrameKeepDepth() {
+        cgImage = nil
+        mapper = nil
+    }
+}
+
 enum VisionEngine {
     private static let configLock = NSLock()
+    private static let tlsScreenKey = "com.iautojs.tls.screenLockedFrame"
+    private static let tlsPackageImgDirKey = "com.iautojs.tls.packageImagesDir"
     private static var _recognitionLanguages: [String] = ["en-US", "zh-Hans", "zh-Hant"]
     /// A9/A10 (2GB RAM) 老机型默认或可手动切为 fast 模式，OCR 提速 3~4 倍
     private static var _fastOCRMode: Bool = DeviceMetricsCache.shared.snapshot.isLowMemoryDevice
     private static var _activePackageImagesDir: URL?
+    private static var _warnedFallbackTemplates: Set<String> = []
 
     static var activePackageImagesDirectory: URL? {
         get {
@@ -788,8 +1034,33 @@ enum VisionEngine {
         set {
             configLock.lock()
             _activePackageImagesDir = newValue
+            _warnedFallbackTemplates.removeAll()
             configLock.unlock()
             AccelerateTemplateMatcher.shared.clearCache()
+        }
+    }
+
+    static var currentEffectivePackageImagesDirectory: URL? {
+        if let tlsURL = Thread.current.threadDictionary[tlsPackageImgDirKey] as? URL {
+            return tlsURL
+        }
+        return activePackageImagesDirectory
+    }
+
+    static func bindCurrentThreadPackageImagesDirectory(_ dir: URL?) {
+        if let dir = dir {
+            Thread.current.threadDictionary[tlsPackageImgDirKey] = dir
+        } else {
+            Thread.current.threadDictionary.removeObject(forKey: tlsPackageImgDirKey)
+        }
+    }
+
+    fileprivate static func warnFallbackTemplateOnce(rawName: String) {
+        configLock.lock()
+        let inserted = _warnedFallbackTemplates.insert(rawName).inserted
+        configLock.unlock()
+        if inserted {
+            LogStore.shared.warn("提示: 小图 '\(rawName)' 当前命中了本机公共 templates/ 目录而非工程 images/ 目录；打包分发前请将其同步至工程 images/ 以防他机缺失。")
         }
     }
 
@@ -799,9 +1070,19 @@ enum VisionEngine {
     private static var cachedPyramidKey: String = ""
     private static var cachedFullLuma1x: [Float]?
     private static var cachedFullLumaHalf: [Float]?
-    private static var threadScreenLocks: [ObjectIdentifier: Int] = [:]
     private static let microScreenTTL: TimeInterval = 0.090
     private static var memoryHookRegistered: Bool = false
+
+    private static func currentThreadScreenFrame(createIfMissing: Bool) -> ThreadLockedScreenFrame? {
+        let dict = Thread.current.threadDictionary
+        if let existing = dict[tlsScreenKey] as? ThreadLockedScreenFrame {
+            return existing
+        }
+        guard createIfMissing else { return nil }
+        let created = ThreadLockedScreenFrame()
+        dict[tlsScreenKey] = created
+        return created
+    }
 
     fileprivate static func readOrBuildFullScreenPyramid(
         for screenCG: CGImage,
@@ -885,41 +1166,38 @@ enum VisionEngine {
         isFastOCRMode = (lower == "fast" || lower == "speed")
     }
 
-    // MARK: - withSnapshot 锁帧与 90ms 动作感知微缓存控制
+    // MARK: - withSnapshot 线程局部锁帧与 90ms 动作感知微缓存控制
 
     static func lockScreenSnapshot() {
         ensureMemoryHookRegistered()
-        let tid = ObjectIdentifier(Thread.current)
-        configLock.lock()
-        threadScreenLocks[tid, default: 0] += 1
-        configLock.unlock()
+        if let tls = currentThreadScreenFrame(createIfMissing: true) {
+            tls.depthCount += 1
+        }
     }
 
     static func unlockScreenSnapshot() {
-        let tid = ObjectIdentifier(Thread.current)
-        configLock.lock()
-        if let cur = threadScreenLocks[tid] {
-            if cur <= 1 {
-                threadScreenLocks.removeValue(forKey: tid)
-            } else {
-                threadScreenLocks[tid] = cur - 1
-            }
+        guard let tls = currentThreadScreenFrame(createIfMissing: false) else { return }
+        if tls.depthCount <= 1 {
+            tls.depthCount = 0
+            tls.clearFrameKeepDepth()
+            Thread.current.threadDictionary.removeObject(forKey: tlsScreenKey)
+        } else {
+            tls.depthCount -= 1
         }
-        if threadScreenLocks.isEmpty {
-            clearScreenFrameLocked()
-        }
-        configLock.unlock()
     }
 
     static func resetAllScreenLocks() {
+        Thread.current.threadDictionary.removeObject(forKey: tlsScreenKey)
         configLock.lock()
-        threadScreenLocks.removeAll()
         clearScreenFrameLocked()
         configLock.unlock()
     }
 
-    /// 任何点击/滑动/输入动作发生时立即丢弃截屏微缓存
+    /// 任何点击/滑动/输入动作发生时立即丢弃当前线程锁帧快照与全局截屏微缓存
     static func invalidateLiveCachesOnAction() {
+        if let tls = currentThreadScreenFrame(createIfMissing: false) {
+            tls.clearFrameKeepDepth()
+        }
         configLock.lock()
         clearScreenFrameLocked()
         configLock.unlock()
@@ -927,23 +1205,40 @@ enum VisionEngine {
 
     static func clearCaches() {
         configLock.lock()
-        if threadScreenLocks.isEmpty {
-            clearScreenFrameLocked()
-        }
+        clearScreenFrameLocked()
         configLock.unlock()
         AccelerateTemplateMatcher.shared.clearCache()
     }
 
-    /// 解析 "#RRGGBB" / "0xRRGGBB" / "RRGGBB" 为 (R, G, B)
+    /// 解析 "#RRGGBB" / "0xRRGGBB" / "RRGGBB"（支持可选 "-#DRDGDB" 偏色后缀，主函数提取基准 RGB）
     static func parseHexColor(_ hex: String) -> (Int, Int, Int)? {
-        var clean = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.hasPrefix("#") {
-            clean.removeFirst()
-        } else if clean.lowercased().hasPrefix("0x") {
-            clean.removeFirst(2)
+        parseHexColorSpec(hex)?.rgb
+    }
+
+    /// 解析颜色及可选三通道独立偏色 "#RRGGBB-#DRDGDB" / "0xRRGGBB-101010"
+    static func parseHexColorSpec(_ spec: String) -> (rgb: (Int, Int, Int), delta: (Int, Int, Int)?)? {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: true).map(String.init)
+        guard let firstPart = parts.first else { return nil }
+
+        func parseSingle6(_ raw: String) -> (Int, Int, Int)? {
+            var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.hasPrefix("#") {
+                clean.removeFirst()
+            } else if clean.lowercased().hasPrefix("0x") {
+                clean.removeFirst(2)
+            }
+            guard clean.count == 6, let val = Int(clean, radix: 16) else { return nil }
+            return ((val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF)
         }
-        guard clean.count == 6, let val = Int(clean, radix: 16) else { return nil }
-        return ((val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF)
+
+        guard let baseRGB = parseSingle6(firstPart) else { return nil }
+        if parts.count == 2 {
+            guard let deltaRGB = parseSingle6(parts[1]) else { return nil }
+            return (baseRGB, deltaRGB)
+        }
+        return (baseRGB, nil)
     }
 
     static func formatHexColor(r: Int, g: Int, b: Int) -> String {
@@ -951,23 +1246,41 @@ enum VisionEngine {
     }
 
     @inline(__always)
-    private static func colorMatches(_ c1: (Int, Int, Int), _ c2: (Int, Int, Int), tolerance: Int) -> Bool {
-        abs(c1.0 - c2.0) <= tolerance &&
-        abs(c1.1 - c2.1) <= tolerance &&
-        abs(c1.2 - c2.2) <= tolerance
+    private static func colorMatches(
+        _ c1: (Int, Int, Int),
+        _ c2: (Int, Int, Int),
+        tolerance: Int,
+        explicitDelta: (Int, Int, Int)? = nil
+    ) -> Bool {
+        if let d = explicitDelta {
+            return abs(c1.0 - c2.0) <= max(d.0, 0) &&
+                   abs(c1.1 - c2.1) <= max(d.1, 0) &&
+                   abs(c1.2 - c2.2) <= max(d.2, 0)
+        }
+        return abs(c1.0 - c2.0) <= tolerance &&
+               abs(c1.1 - c2.1) <= tolerance &&
+               abs(c1.2 - c2.2) <= tolerance
     }
 
-    /// 获取当前屏幕 CGImage 与缩放倍率（带 90ms 微缓存与 withSnapshot 锁帧复用）
+    /// 获取当前屏幕 CGImage 与缩放倍率（带 90ms 微缓存、withSnapshot 线程局部锁帧隔离与前台横竖屏自适应）
     static func captureScreenCGImage(bypassCache: Bool = false) -> (CGImage, CoordinateMapper)? {
         ensureMemoryHookRegistered()
         if !bypassCache {
-            let tid = ObjectIdentifier(Thread.current)
+            if let tls = currentThreadScreenFrame(createIfMissing: false),
+               tls.depthCount > 0,
+               let lockedCG = tls.cgImage,
+               let lockedMP = tls.mapper {
+                return (lockedCG, lockedMP)
+            }
             configLock.lock()
             if let cg = cachedScreenCG, let mp = cachedMapper {
-                let locked = (threadScreenLocks[tid] ?? 0) > 0
                 let age = ProcessInfo.processInfo.systemUptime - cachedScreenTime
-                if locked || (age >= 0 && age <= microScreenTTL) {
+                if age >= 0 && age <= microScreenTTL {
                     configLock.unlock()
+                    if let tls = currentThreadScreenFrame(createIfMissing: false), tls.depthCount > 0 {
+                        tls.cgImage = cg
+                        tls.mapper = mp
+                    }
                     return (cg, mp)
                 }
             }
@@ -979,12 +1292,25 @@ enum VisionEngine {
               let cg = uiImage.cgImage else {
             return nil
         }
-        let realScale = mapper.screenWidthPt > 0 ? (Double(cg.width) / mapper.screenWidthPt) : mapper.scale
+
+        var effWidthPt = mapper.screenWidthPt
+        var effHeightPt = mapper.screenHeightPt
+        let cgIsLandscape = cg.width > cg.height
+        let mpIsLandscape = effWidthPt > effHeightPt
+        if cgIsLandscape != mpIsLandscape && effWidthPt > 0 && effHeightPt > 0 {
+            swap(&effWidthPt, &effHeightPt)
+        }
+        let realScale = effWidthPt > 0 ? (Double(cg.width) / effWidthPt) : mapper.scale
         let adjustedMapper = CoordinateMapper(
-            screenWidthPt: mapper.screenWidthPt,
-            screenHeightPt: mapper.screenHeightPt,
+            screenWidthPt: effWidthPt,
+            screenHeightPt: effHeightPt,
             scale: realScale > 0 ? realScale : mapper.scale
         )
+
+        if !bypassCache, let tls = currentThreadScreenFrame(createIfMissing: false), tls.depthCount > 0 {
+            tls.cgImage = cg
+            tls.mapper = adjustedMapper
+        }
 
         configLock.lock()
         cachedScreenCG = cg
@@ -1059,7 +1385,8 @@ enum VisionEngine {
         var targetCG = fullCG
         var basePt = NodeRect(x: 0, y: 0, width: mapper.screenWidthPt, height: mapper.screenHeightPt)
 
-        if let region = regionPt, !region.isEmpty {
+        if let region = regionPt {
+            guard !region.isEmpty else { return [] }
             let cropPx = CGRect(
                 x: region.x * mapper.scale,
                 y: region.y * mapper.scale,
@@ -1067,15 +1394,16 @@ enum VisionEngine {
                 height: region.height * mapper.scale
             ).intersection(fullBoundsPx).integral
 
-            if cropPx.width >= 4, cropPx.height >= 4, let cropped = fullCG.cropping(to: cropPx) {
-                targetCG = cropped
-                basePt = NodeRect(
-                    x: Double(cropPx.minX) / mapper.scale,
-                    y: Double(cropPx.minY) / mapper.scale,
-                    width: Double(cropPx.width) / mapper.scale,
-                    height: Double(cropPx.height) / mapper.scale
-                )
+            guard cropPx.width >= 4, cropPx.height >= 4, let cropped = fullCG.cropping(to: cropPx) else {
+                return []
             }
+            targetCG = cropped
+            basePt = NodeRect(
+                x: Double(cropPx.minX) / mapper.scale,
+                y: Double(cropPx.minY) / mapper.scale,
+                width: Double(cropPx.width) / mapper.scale,
+                height: Double(cropPx.height) / mapper.scale
+            )
         }
 
         if let hex = colorFilterHex, !hex.isEmpty, let rgb = parseHexColor(hex),
@@ -1174,7 +1502,10 @@ enum VisionEngine {
         var actualWidthPt = mapper.screenWidthPt
         var actualHeightPt = mapper.screenHeightPt
 
-        if let region = regionPt, !region.isEmpty {
+        if let region = regionPt {
+            guard !region.isEmpty else {
+                return ["ok": false, "error": "截图区域宽高必须大于 0"]
+            }
             let fullBoundsPx = CGRect(x: 0, y: 0, width: fullCG.width, height: fullCG.height)
             let cropPx = CGRect(
                 x: (region.x * mapper.scale).rounded(),
@@ -1182,11 +1513,12 @@ enum VisionEngine {
                 width: (region.width * mapper.scale).rounded(),
                 height: (region.height * mapper.scale).rounded()
             ).intersection(fullBoundsPx)
-            if cropPx.width >= 2, cropPx.height >= 2, let cropped = fullCG.cropping(to: cropPx) {
-                targetCG = cropped
-                actualWidthPt = Double(cropped.width) / mapper.scale
-                actualHeightPt = Double(cropped.height) / mapper.scale
+            guard cropPx.width >= 2, cropPx.height >= 2, let cropped = fullCG.cropping(to: cropPx) else {
+                return ["ok": false, "error": "截图区域超出当前屏幕范围"]
             }
+            targetCG = cropped
+            actualWidthPt = Double(cropped.width) / mapper.scale
+            actualHeightPt = Double(cropped.height) / mapper.scale
         }
 
         let rel: String
@@ -1266,10 +1598,10 @@ enum VisionEngine {
         }
     }
 
-    /// 比对指定逻辑点颜色（仅解码 1x1 像素）
+    /// 比对指定逻辑点颜色（仅解码 1x1 像素，支持 "#RRGGBB-#DRDGDB" 偏色语法）
     static func matchColorAtPt(x: Double, y: Double, hex: String, similarity: Double = 0.92) -> Bool {
         autoreleasepool {
-        guard let target = parseHexColor(hex),
+        guard let spec = parseHexColorSpec(hex),
               let (cg, mapper) = captureScreenCGImage() else {
             return false
         }
@@ -1283,11 +1615,11 @@ enum VisionEngine {
         }
         let sim = min(max(similarity, 0.5), 1.0)
         let tol = Int(((1.0 - sim) * 255.0).rounded())
-        return colorMatches(actual, target, tolerance: tol)
+        return colorMatches(actual, spec.rgb, tolerance: tol, explicitDelta: spec.delta)
         }
     }
 
-    /// 多点找色（支持局部 ROI 预裁剪解码，大幅降低 2GB 老机型内存峰值）
+    /// 多点找色（支持 "#RRGGBB-#DRDGDB" 偏色语法与局部 ROI 预裁剪解码，大幅降低 2GB 老机型内存峰值）
     static func findMultiColor(
         firstHex: String,
         offsetsPt: [(Double, Double, String)],
@@ -1296,18 +1628,18 @@ enum VisionEngine {
         stepPt: Int = 2
     ) -> CGPoint? {
         autoreleasepool {
-        guard let firstRGB = parseHexColor(firstHex),
+        guard let firstSpec = parseHexColorSpec(firstHex),
               let (cg, mapper) = captureScreenCGImage() else {
             return nil
         }
 
-        var parsedOffsets: [(Int, Int, (Int, Int, Int))] = []
+        var parsedOffsets: [(Int, Int, (Int, Int, Int), (Int, Int, Int)?)] = []
         var minOffX = 0, maxOffX = 0, minOffY = 0, maxOffY = 0
         for (dxPt, dyPt, hex) in offsetsPt {
-            guard let rgb = parseHexColor(hex) else { return nil }
+            guard let spec = parseHexColorSpec(hex) else { return nil }
             let dxPx = Int((dxPt * mapper.scale).rounded())
             let dyPx = Int((dyPt * mapper.scale).rounded())
-            parsedOffsets.append((dxPx, dyPx, rgb))
+            parsedOffsets.append((dxPx, dyPx, spec.rgb, spec.delta))
             minOffX = min(minOffX, dxPx)
             maxOffX = max(maxOffX, dxPx)
             minOffY = min(minOffY, dyPx)
@@ -1315,11 +1647,19 @@ enum VisionEngine {
         }
 
         var minX = 0, minY = 0, maxX = cg.width - 1, maxY = cg.height - 1
-        if let r = regionPt, !r.isEmpty {
-            minX = max(0, Int((r.x * mapper.scale).rounded()))
-            minY = max(0, Int((r.y * mapper.scale).rounded()))
-            maxX = min(cg.width - 1, Int(((r.x + r.width) * mapper.scale).rounded()))
-            maxY = min(cg.height - 1, Int(((r.y + r.height) * mapper.scale).rounded()))
+        if let r = regionPt {
+            guard !r.isEmpty else { return nil }
+            let rawMinX = Int((r.x * mapper.scale).rounded(.down))
+            let rawMinY = Int((r.y * mapper.scale).rounded(.down))
+            let rawMaxX = Int(((r.x + r.width) * mapper.scale).rounded(.up)) - 1
+            let rawMaxY = Int(((r.y + r.height) * mapper.scale).rounded(.up)) - 1
+            if rawMaxX < 0 || rawMaxY < 0 || rawMinX >= cg.width || rawMinY >= cg.height {
+                return nil
+            }
+            minX = max(0, rawMinX)
+            minY = max(0, rawMinY)
+            maxX = min(cg.width - 1, rawMaxX)
+            maxY = min(cg.height - 1, rawMaxY)
         }
         guard minX <= maxX, minY <= maxY else { return nil }
 
@@ -1348,18 +1688,26 @@ enum VisionEngine {
 
         let sim = min(max(similarity, 0.5), 1.0)
         let tol = Int(((1.0 - sim) * 255.0).rounded())
-        let stepPx = max(1, Int((Double(max(1, stepPt)) * mapper.scale).rounded()))
+        let areaPx = (maxX - minX + 1) * (maxY - minY + 1)
+        let stepPx: Int
+        if stepPt <= 1 {
+            stepPx = 1
+        } else if areaPx <= 320 * 320 {
+            stepPx = min(2, max(1, stepPt))
+        } else {
+            stepPx = min(3, max(2, Int(mapper.scale.rounded())))
+        }
 
         var py = minY
         while py <= maxY {
             var px = minX
             while px <= maxX {
                 if let c0 = buf.rgbAtGlobalPixel(px: px, py: py),
-                   colorMatches(c0, firstRGB, tolerance: tol) {
+                   colorMatches(c0, firstSpec.rgb, tolerance: tol, explicitDelta: firstSpec.delta) {
                     var allHit = true
-                    for (dx, dy, expectedRGB) in parsedOffsets {
+                    for (dx, dy, expectedRGB, expectedDelta) in parsedOffsets {
                         guard let cn = buf.rgbAtGlobalPixel(px: px + dx, py: py + dy),
-                              colorMatches(cn, expectedRGB, tolerance: tol) else {
+                              colorMatches(cn, expectedRGB, tolerance: tol, explicitDelta: expectedDelta) else {
                             allHit = false
                             break
                         }
@@ -1382,7 +1730,8 @@ enum VisionEngine {
         autoreleasepool {
         guard let (fullCG, mapper) = captureScreenCGImage() else { return nil }
         var targetCG = fullCG
-        if let region = regionPt, !region.isEmpty {
+        if let region = regionPt {
+            guard !region.isEmpty else { return nil }
             let fullBoundsPx = CGRect(x: 0, y: 0, width: fullCG.width, height: fullCG.height)
             let cropPx = CGRect(
                 x: region.x * mapper.scale,
@@ -1390,9 +1739,10 @@ enum VisionEngine {
                 width: region.width * mapper.scale,
                 height: region.height * mapper.scale
             ).intersection(fullBoundsPx).integral
-            if cropPx.width >= 8, cropPx.height >= 8, let cropped = fullCG.cropping(to: cropPx) {
-                targetCG = cropped
+            guard cropPx.width >= 8, cropPx.height >= 8, let cropped = fullCG.cropping(to: cropPx) else {
+                return nil
             }
+            targetCG = cropped
         }
 
         var payloadOut: String?

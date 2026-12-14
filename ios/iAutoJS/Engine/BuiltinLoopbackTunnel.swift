@@ -38,6 +38,39 @@ final class BuiltinLoopbackTunnel {
 
     private init() {}
 
+    /// 查询系统 VPN 偏好设置中是否已授权建立过内置回环配置
+    func checkAuthorizationStatus(completion: @escaping (Bool) -> Void) {
+        guard hasEmbeddedExtensionBundle else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        let expectedBundleId = providerBundleIdentifier
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            let found = (managers ?? []).contains { mgr in
+                guard let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol else { return false }
+                return proto.providerBundleIdentifier == expectedBundleId
+            }
+            DispatchQueue.main.async { completion(found) }
+        }
+    }
+
+    /// 供用户在手机『自动激活』页一键预授权 4G/5G 单包离线自回环配置（授权一次后，户外无电脑杀后台冷启动 0 弹窗瞬时自激活）
+    func preauthorizeAndVerify(completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (ok, mgr, msg) = self.ensureConnectedSync(timeoutSeconds: 25.0)
+            if ok {
+                self.disconnect(mgr)
+                DispatchQueue.main.async {
+                    completion(true, "已成功授权并验证单包内置 10.7.0.1 离线自回环（户外 4G/5G 重开 App 将自动零弹窗秒激活）")
+                }
+            } else {
+                DispatchQueue.main.async {
+                    completion(false, msg)
+                }
+            }
+        }
+    }
+
     /// 确保内置 10.7.0.1 回环隧道处于已连接状态（同步阻塞工作线程等待就绪，首次使用时最多等待用户点击系统『允许添加 VPN 配置』弹窗 18s）
     func ensureConnectedSync(timeoutSeconds: TimeInterval = 18.0) -> (Bool, NETunnelProviderManager?, String) {
         guard hasEmbeddedExtensionBundle else {

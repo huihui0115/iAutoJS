@@ -17,6 +17,7 @@ let statusItemStop;
 let projectTreeProvider;
 let buildTreeProvider;
 let toolsTreeProvider;
+let fsWatcher = null;
 
 function resolveFrameworkRoot() {
   const configured = vscode.workspace.getConfiguration("iautojs").get("frameworkRoot");
@@ -133,10 +134,32 @@ function readProjectMeta(projectDir) {
   const pFile = path.join(projectDir, "project.json");
   if (!fs.existsSync(pFile)) return null;
   try {
-    return JSON.parse(fs.readFileSync(pFile, "utf8"));
+    const raw = fs.readFileSync(pFile, "utf8").replace(/^\uFEFF/, "");
+    return JSON.parse(raw);
   } catch (_) {
     return null;
   }
+}
+
+function detectUsbUdid(root, py) {
+  return new Promise((resolve) => {
+    cp.execFile(
+      py,
+      ["-m", "pymobiledevice3", "usbmux", "list"],
+      { cwd: root, env: Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8", NO_COLOR: "1" }), timeout: 5000 },
+      (err, stdout) => {
+        if (err || !stdout) return resolve("");
+        try {
+          const list = JSON.parse(stdout);
+          if (!Array.isArray(list) || list.length === 0) return resolve("");
+          const usbDev = list.find((d) => String(d.ConnectionType || "").toUpperCase() === "USB") || list[0];
+          resolve(String(usbDev.UniqueDeviceID || ""));
+        } catch (_) {
+          resolve("");
+        }
+      }
+    );
+  });
 }
 
 function listJsFilesRecursive(dirPath, baseDir, out = []) {
@@ -320,6 +343,15 @@ class ProjectTreeProvider {
       )
     );
 
+    items.push(
+      new SimpleActionItem(
+        "⬇ 同步手机新截小图到 images/",
+        "拉取 Web 拾取台保存的 .png 模板",
+        "cloud-download",
+        "iautojs.pullTemplatesToProject"
+      )
+    );
+
     const codeChildren = jsFiles.map((f) => {
       const isMain = f.rel === (meta.main || "src/main.js");
       return new SimpleActionItem(
@@ -496,16 +528,24 @@ function activate(context) {
 
   refreshAllUI(context);
 
-  // 当切换打开的编辑器文件时带 150ms 防抖自动联动刷新当前工程显示
-  context.subscriptions.push(
-    vscode.window.onDidChangeActiveTextEditor(() => {
-      if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
-      refreshDebounceTimer = setTimeout(() => {
-        refreshDebounceTimer = null;
-        refreshAllUI(context);
-      }, 150);
-    })
-  );
+  // 当切换打开的编辑器文件或工程内新增/删除 JS 模块与小图时带防抖自动刷新侧边栏
+  const triggerDebouncedRefresh = () => {
+    if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
+    refreshDebounceTimer = setTimeout(() => {
+      refreshDebounceTimer = null;
+      refreshAllUI(context);
+    }, 180);
+  };
+  context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(triggerDebouncedRefresh));
+  fsWatcher = vscode.workspace.createFileSystemWatcher("**/*.{js,png,jpg,jpeg,webp,json}");
+  fsWatcher.onDidCreate(triggerDebouncedRefresh);
+  fsWatcher.onDidDelete(triggerDebouncedRefresh);
+  fsWatcher.onDidChange((uri) => {
+    if (uri && (uri.fsPath.endsWith("project.json") || uri.fsPath.endsWith("connection.json"))) {
+      triggerDebouncedRefresh();
+    }
+  });
+  context.subscriptions.push(fsWatcher);
 
   // 1. 选择文件夹载入工程（空文件夹自动初始化 src/ + images/ + ui/ + project.json）
   const cmdLoadFolder = vscode.commands.registerCommand("iautojs.loadProjectFolder", async () => {
@@ -736,19 +776,19 @@ function activate(context) {
         }
       }
 
-      // 若局域网跨网段或纯 USB 模式：确保本地持久 usbmux forward 已监听
+      // 若局域网跨网段或纯 USB 模式：确保本地持久 usbmux forward 已监听（自动识别并传入 --udid 兼容多连接场景）
       let usbOk = await probeHttpStatus("127.0.0.1", usbLocalPort, tok, 600);
       if (!usbOk) {
         const { py } = getPythonAndCli(root);
+        const udid = await detectUsbUdid(root, py);
         if (usbStudioForwardProc) {
           killProcessTree(usbStudioForwardProc);
           usbStudioForwardProc = null;
         }
-        usbStudioForwardProc = cp.spawn(
-          py,
-          ["-m", "pymobiledevice3", "usbmux", "forward", String(usbLocalPort), String(httpPort)],
-          { cwd: root, stdio: "ignore" }
-        );
+        const fwdArgs = ["-m", "pymobiledevice3", "usbmux", "forward"];
+        if (udid) fwdArgs.push("--udid", udid);
+        fwdArgs.push(String(usbLocalPort), String(httpPort));
+        usbStudioForwardProc = cp.spawn(py, fwdArgs, { cwd: root, stdio: "ignore" });
         usbStudioForwardProc.on("exit", () => { usbStudioForwardProc = null; });
         for (let i = 0; i < 10; i++) {
           await new Promise((res) => setTimeout(res, 250));
@@ -758,7 +798,26 @@ function activate(context) {
       }
       vscode.env.openExternal(vscode.Uri.parse(`http://127.0.0.1:${usbLocalPort}`));
     } catch (_) {
-      vscode.window.showWarningMessage("尚未连通手机，请先插上 USB 数据线或绑定手机 Wi-Fi 免密地址！");
+      vscode.window.showWarningMessage("尚未连通手机，请先插上 USB 数据线或绑定手机 Wi-Fi 地址！");
+    }
+  });
+
+  // 10b. 一键将手机端 Web Studio 框选保存的 templates/*.png 拉回当前工程 images/ 目录
+  const cmdPullTemplates = vscode.commands.registerCommand("iautojs.pullTemplatesToProject", async () => {
+    const projDir = getActiveProjectFolder(context);
+    if (!projDir) {
+      vscode.window.showWarningMessage("请先载入脚本工程文件夹！");
+      return;
+    }
+    outputChannel.show(true);
+    outputChannel.appendLine(`\n[同步找图小图] 正在从手机 templates/ 拉取新截小图到 ${path.join(projDir, "images")} ...`);
+    const res = await execCliCapture(["template", "pull", projDir]);
+    outputChannel.appendLine(res.stdout || res.stderr);
+    refreshAllUI(context);
+    if (res.code === 0) {
+      vscode.window.showInformationMessage("已将手机上的找图小图同步到当前工程 images/ 文件夹！");
+    } else {
+      vscode.window.showErrorMessage(`同步小图失败: ${res.stderr || res.stdout}`);
     }
   });
 
@@ -781,8 +840,8 @@ function activate(context) {
       refreshAllUI(context);
     } else if (pick.id === "wifi") {
       const ip = await vscode.window.showInputBox({
-        prompt: "请输入手机端『云控与日志』页显示的 Wi-Fi IP 或点击『复制免密地址』粘贴完整链接",
-        placeHolder: "http://192.168.1.105:8900/?token=ia_xxxx 或 192.168.1.105"
+        prompt: "请输入手机端『云控与日志』页显示的局域网 Wi-Fi 地址",
+        placeHolder: "例如 192.168.1.105 或 http://192.168.1.105:8900"
       });
       if (ip) {
         const r = await execCliCapture(["connect", ip.trim()]);
@@ -827,7 +886,7 @@ function activate(context) {
     outputChannel,
     statusItemDevice, statusItemProject, statusItemRun, statusItemPack, statusItemStop,
     cmdLoadFolder, cmdRunProject, cmdRunSmart, cmdStop, cmdPack, cmdInstallPkg,
-    cmdStartServer, cmdManual, cmdInspect, cmdWebStudio, cmdMenu,
+    cmdStartServer, cmdManual, cmdInspect, cmdWebStudio, cmdPullTemplates, cmdMenu,
     cmdOpenFile, cmdRevealDir, cmdRefresh
   );
 }

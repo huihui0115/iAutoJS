@@ -458,12 +458,21 @@ private struct DynamicPackageConfigView: View {
             ))
 
         case "select":
-            Picker(field.label, selection: Binding(
-                get: { textValues[field.key] ?? (field.options.first ?? "") },
-                set: { textValues[field.key] = $0 }
-            )) {
-                ForEach(field.options, id: \.self) { opt in
-                    Text(opt).tag(opt)
+            if field.options.isEmpty {
+                Text("\(field.label): 无可选项")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            } else {
+                Picker(field.label, selection: Binding(
+                    get: {
+                        let cur = textValues[field.key] ?? ""
+                        return field.options.contains(cur) ? cur : (field.options.first ?? "")
+                    },
+                    set: { textValues[field.key] = $0 }
+                )) {
+                    ForEach(field.options, id: \.self) { opt in
+                        Text(opt).tag(opt)
+                    }
                 }
             }
 
@@ -564,9 +573,10 @@ private struct DynamicPackageConfigView: View {
             case "number":
                 let rawStr = (textValues[item.key] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)
                 var num = Double(rawStr) ?? 0.0
+                if !num.isFinite { num = 0.0 }
                 if let lo = item.min { num = max(lo, num) }
                 if let hi = item.max { num = min(hi, num) }
-                if num.rounded() == num && !rawStr.contains(".") {
+                if num.rounded() == num && !rawStr.contains(".") && num >= Double(Int32.min) && num <= Double(Int32.max) {
                     out[item.key] = Int(num)
                 } else {
                     out[item.key] = num
@@ -579,7 +589,8 @@ private struct DynamicPackageConfigView: View {
     }
 
     private func formatNumber(_ d: Double) -> String {
-        if d.rounded() == d {
+        guard d.isFinite else { return "0" }
+        if d.rounded() == d && d >= Double(Int32.min) && d <= Double(Int32.max) {
             return String(Int(d))
         }
         return String(d)
@@ -591,18 +602,45 @@ private struct DynamicPackageConfigView: View {
 private struct ActivationTabView: View {
     @ObservedObject var controller: AppController
     @ObservedObject var pairing: SelfPairingController
+    @State private var loopbackAuthorized: Bool = false
+    @State private var isPreauthorizingLoopback: Bool = false
 
     var body: some View {
         NavigationView {
             List {
                 Section(
-                    header: Text("当前驱动与冷启动双通道自动自激活状态"),
-                    footer: Text("iOS 17.4~27 双通道自动自激活机制：苹果守护进程禁止手机普通网卡直连本机 49152 端口。本版内置双通道免插线自动激活：\n① 工作室/同Wi-Fi：电脑运行过一次激活器后会自动开启后台 :9101 无线反射服务，拔线杀后台重开 App 1秒自动激活（与小火箭 VPN 完美共存）；\n② 户外无电脑纯单机：开启免费 StosVPN / LocalDevVPN 或 Karing(10.7.0.1 回环)，重开 App 0.4秒纯离线单机自激活！")
+                    header: Text("当前驱动与冷启动三通道自动自激活状态"),
+                    footer: Text("iOS 17.4~27 三通道自动自激活机制：\n① 工作室/同Wi-Fi：电脑运行过一次激活器后开启 :9101 无线反射，拔线杀后台重开 App 1秒自动激活（与小火箭完美共存）；\n② 户外 4G/5G 纯单机（免装任何第三方软件）：下方点击一次『预授权 4G/5G 离线自回环』后，户外无电脑杀后台重开 App 自动瞬时开 0.5 秒内置回环自激活并立即释放 VPN 槽位！")
                 ) {
                     row("自动化驱动", controller.driverName)
                     row("RemotePairing凭证", pairing.hasRpPairingFile ? "✅ 已保存 (支持重开自动激活)" : "未生成")
                     row("电脑Lockdown凭证", pairing.hasLockdownPairingFile ? "✅ 已保存 (iOS 15~16)" : "未导入")
+                    row("内置4G/5G自回环", BuiltinLoopbackTunnel.shared.hasEmbeddedExtensionBundle ? (loopbackAuthorized ? "✅ 已授权就绪 (零弹窗秒激活)" : "待首次点击下方预授权") : "当前签名未嵌入扩展")
                     row("当前阶段", phaseDescription)
+                }
+
+                if BuiltinLoopbackTunnel.shared.hasEmbeddedExtensionBundle {
+                    Section(
+                        header: Text("🚀 户外 4G/5G 纯单机离线自回环 (单包内置 · 免第三方软件)"),
+                        footer: Text("只需首次点击授权系统『允许添加 VPN 配置』弹窗一次；激活完成后会自动在 0.1 秒内断开释放，绝不占用小火箭代理。")
+                    ) {
+                        Button(action: {
+                            guard !isPreauthorizingLoopback else { return }
+                            isPreauthorizingLoopback = true
+                            BuiltinLoopbackTunnel.shared.preauthorizeAndVerify { ok, msg in
+                                isPreauthorizingLoopback = false
+                                if ok { loopbackAuthorized = true }
+                                controller.showToast(message: msg, banner: false, durationMs: 3200)
+                            }
+                        }) {
+                            HStack {
+                                Image(systemName: loopbackAuthorized ? "checkmark.shield.fill" : "antenna.radiowaves.left.and.right")
+                                Text(isPreauthorizingLoopback ? "正在授权并验证内置 10.7.0.1 回环..." : (loopbackAuthorized ? "重新验证单包 4G/5G 离线自回环" : "一键预授权 4G/5G 离线自回环配置"))
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        .disabled(isPreauthorizingLoopback)
+                    }
                 }
 
                 Section(
@@ -667,6 +705,11 @@ private struct ActivationTabView: View {
                 }
             }
             .navigationTitle("自动激活管理")
+            .onAppear {
+                BuiltinLoopbackTunnel.shared.checkAuthorizationStatus { authorized in
+                    self.loopbackAuthorized = authorized
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("刷新") { controller.refreshDeviceState() }
