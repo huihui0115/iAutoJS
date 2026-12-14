@@ -87,6 +87,7 @@ targets:
       - sdk: Network.framework
       - sdk: NetworkExtension.framework
       - sdk: Vision.framework
+      - sdk: CoreImage.framework
       - sdk: AVFoundation.framework
       - sdk: AVKit.framework
       - sdk: CoreMedia.framework
