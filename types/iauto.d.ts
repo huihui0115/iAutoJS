@@ -113,6 +113,16 @@ declare function click(x: number, y: number): boolean;
 declare function click(target: NodeTarget, timeoutMs?: number): boolean;
 /** 在目标节点的有效矩形范围内均匀随机生成落点并点击（防固定中心坐标风控，paddingRatio 默认 0.18 避开边缘） */
 declare function clickRandom(target: NodeTarget, timeoutMs?: number, paddingRatio?: number): boolean;
+
+interface HumanTapOptions extends ImageMatchOptions {
+  timeoutMs?: number;
+  durationMs?: number;
+  jitter?: number;
+  paddingRatio?: number;
+}
+/** 生物拟人点击：采用二维截断高斯正态分布聚焦元素中心甜点区 + 随机按压微时长 (38~86ms)，通吃坐标、节点选择器与 .png 小图 */
+declare function humanTap(x: number, y: number, options?: HumanTapOptions): boolean;
+declare function humanTap(target: NodeTarget | [number, number], timeoutOrOptions?: number | HumanTapOptions, options?: HumanTapOptions): boolean;
 declare function clickExact(text: string, timeoutMs?: number): boolean;
 declare function clickId(id: string, timeoutMs?: number): boolean;
 /** 点击第 index 个匹配元素（支持负数，如 -1 表示最后一个） */
@@ -175,7 +185,17 @@ declare function waitPageChange(timeoutMs?: number): boolean;
 // 3. 滑动、过滑块多点轨迹、翻页、剪贴板粘贴与输入框清空
 // ============================================================================
 
+interface HumanSwipeOptions {
+  durationMs?: number;
+  curvature?: number;
+  curveSide?: -1 | 1;
+  steps?: number;
+  jitter?: number;
+  holdEndMs?: number;
+}
 declare function swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): boolean;
+/** 三阶贝塞尔拇指弧线拟人滑动：自动注入自然生理弧度 + Ease-Out 起手加速收尾阻尼采样 + 微米级生理手抖 */
+declare function humanSwipe(x1: number, y1: number, x2: number, y2: number, optionsOrDurationMs?: number | HumanSwipeOptions): boolean;
 /** 按自定义多点连续轨迹平滑拖动（支持 [x, y] 或带悬停毫秒数的 [x, y, pauseMs]），专用于过拼图滑块验证码或复杂悬停手势 */
 declare function swipePath(points: TrajectoryPoint[], durationMs?: number): boolean;
 /** 拟人变速微抖动拖动滑块（自动带轻微 Y 轴真人手抖与末端微回拉） */
@@ -192,6 +212,16 @@ declare function scrollClick(target: string | NodeCriteria | NodeSelector, maxSw
 
 declare function input(text: string): boolean;
 declare function input(target: string | NodeCriteria | NodeSelector, text: string): boolean;
+
+interface HumanTypeOptions {
+  timeoutMs?: number;
+  minDelayMs?: number;
+  maxDelayMs?: number;
+  spintax?: boolean;
+}
+/** 生物拟人节奏分段打字（规避评论框/私信框粘贴剪贴板风控，自动支持 spintax 展开与 Emoji 安全输入） */
+declare function humanType(text: string, options?: HumanTypeOptions): boolean;
+declare function humanType(target: NodeTarget, text: string, options?: HumanTypeOptions): boolean;
 declare function getClipboard(): string;
 declare function setClipboard(text: string): boolean;
 declare function paste(text: string): boolean;
@@ -323,6 +353,66 @@ declare function clickImage(templatePath: string, timeoutMs?: number | ImageMatc
 declare function clickImageRandom(templatePath: string, timeoutMs?: number | ImageMatchOptions, options?: ImageMatchOptions): boolean;
 /** 原生识别当前屏幕（或指定区域）内的二维码/条形码内容 */
 declare function scanQRCode(region?: RegionInput): string | null;
+
+interface QRCodeGenerateOptions {
+  path?: string;
+  size?: number;
+  saveToAlbum?: boolean;
+}
+interface QRCodeGenerateResult {
+  ok: boolean;
+  path?: string;
+  fullPath?: string;
+  width?: number;
+  height?: number;
+  bytes?: number;
+  savedToAlbum?: boolean;
+  error?: string;
+}
+/** 原生生成高清二维码 PNG 并保存到沙盒 data/（可选 saveToAlbum: true 一键同步存入系统相册） */
+declare function generateQRCode(text: string, pathOrOptions?: string | QRCodeGenerateOptions): QRCodeGenerateResult;
+
+interface SliderGapOptions {
+  region?: RegionInput;
+  skipLeftRatio?: number;
+  boxSize?: number;
+}
+interface SliderGapResult {
+  x: number;
+  y: number;
+  gapLeftX: number;
+  gapTopY: number;
+  boxWidth: number;
+  boxHeight: number;
+  regionOriginX: number;
+  offsetFromRegionLeft: number;
+  score: number;
+  confidence: number;
+}
+/** 基于 Sobel 凹槽边缘与暗影对比度，5~10ms 原生定位拼图滑块验证码缺口坐标 */
+declare function findSliderGap(regionOrOptions?: RegionInput | SliderGapOptions): SliderGapResult | null;
+
+interface SolveSliderOptions extends SliderGapOptions {
+  retries?: number;
+  offsetX?: number;
+  puzzleOffsetLeftPt?: number;
+  fallbackHuman?: boolean;
+  reason?: string;
+  humanTimeoutMs?: number;
+}
+interface SolveSliderResult {
+  ok: boolean;
+  method: "auto" | "human";
+  distance?: number;
+  attempts: number;
+  gap?: SliderGapResult;
+}
+/** 一键全自动拟人过拼图滑块验证码（自动测距 + 过冲微回拉轨迹 + 失败自动呼叫云控大屏人工代滑） */
+declare function solveSlider(
+  sliderTarget: NodeTarget | [number, number] | { x: number; y: number; width?: number },
+  puzzleRegion?: RegionInput | SliderGapOptions | null,
+  options?: SolveSliderOptions
+): SolveSliderResult;
 
 interface ScreenshotSaveResult {
   ok: boolean;
@@ -524,6 +614,11 @@ interface TikTokSuite {
   jumpTag(hashtag: string): boolean;
   comment(spintaxOrText: string): boolean;
   autoGuard(extraWords?: string[]): void;
+  solveCaptcha(
+    sliderTarget: NodeTarget | [number, number] | { x: number; y: number; width?: number },
+    puzzleRegion?: RegionInput | SliderGapOptions | null,
+    options?: SolveSliderOptions
+  ): SolveSliderResult;
 }
 declare const tiktok: TikTokSuite;
 
@@ -612,6 +707,8 @@ interface ImagesAPI {
   findMultiColor(firstColor: string, offsets: Array<[number, number, string]>, options?: ColorSearchOptions): PointPt | null;
   findImage(templatePath: string, options?: ImageMatchOptions | RegionTuple | number): ImageMatchResult | null;
   findAllImages(templatePath: string, options?: ImageMatchOptions | RegionTuple | number): ImageMatchResult[];
+  findSliderGap(regionOrOptions?: RegionTuple | SliderGapOptions): SliderGapResult | null;
+  generateQRCode(text: string, pathOrOptions?: string | QRCodeGenerateOptions, sizePx?: number): QRCodeGenerateResult;
   screenshot(savePath?: string, region?: RegionTuple, quality?: number): ScreenshotSaveResult;
 }
 
@@ -672,9 +769,17 @@ interface WatcherAPI {
   checkNow(): number;
 }
 
+/** 多线程安全原子 JSON 键值持久化数据库（落盘于 Documents/data/storage/<namespace>.json，支持对象/数组/数值/布尔/字符串） */
 interface StorageAPI {
-  get(key: string, defaultValue?: string): string | null;
-  set(key: string, value: string): void;
+  /** 打开独立命名空间的持久化存储实例（如 storage.open("tiktok_stats")） */
+  open(namespace: string): StorageAPI;
+  get<T = any>(key: string, defaultValue?: T): T;
+  set(key: string, value: any): boolean;
+  /** 原子数值自增/自减计数器，返回更新后的数值 */
+  incr(key: string, delta?: number): number;
+  has(key: string): boolean;
+  keys(): string[];
+  all(): Record<string, any>;
   remove(key: string): void;
   clear(): void;
 }

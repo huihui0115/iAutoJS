@@ -582,6 +582,73 @@ enum PreludeJS {
     return tapPointHuman(tx + randFloat(-4, 4), ty + randFloat(-4, 4), 2);
   }
 
+  function randGaussianClamped(mean, sigma, minVal, maxVal) {
+    let u = 0, v = 0;
+    while (u === 0) u = Math.random();
+    while (v === 0) v = Math.random();
+    const z = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+    const val = mean + z * sigma;
+    return Math.min(maxVal, Math.max(minVal, val));
+  }
+
+  function tapBoundsGaussian(rect, opts) {
+    if (!rect) return false;
+    const sw = Number(device.width) || 375;
+    const sh = Number(device.height) || 667;
+    const rx = Number(rect.x !== undefined ? rect.x : (Number(rect.centerX || 0) - Number(rect.width || 0) / 2));
+    const ry = Number(rect.y !== undefined ? rect.y : (Number(rect.centerY || 0) - Number(rect.height || 0) / 2));
+    const rw = Math.max(2, Number(rect.width || 8));
+    const rh = Math.max(2, Number(rect.height || 8));
+
+    const visLeft = Math.max(2, rx);
+    const visTop = Math.max(2, ry);
+    const visRight = Math.min(sw - 2, rx + rw);
+    const visBottom = Math.min(sh - 2, ry + rh);
+    if (visRight <= visLeft || visBottom <= visTop) return false;
+
+    const vw = visRight - visLeft;
+    const vh = visBottom - visTop;
+    const padRatio = (opts && typeof opts.paddingRatio === "number") ? Math.min(0.42, Math.max(0.05, opts.paddingRatio)) : 0.16;
+    const minX = visLeft + vw * padRatio;
+    const maxX = visRight - vw * padRatio;
+    const minY = visTop + vh * padRatio;
+    const maxY = visBottom - vh * padRatio;
+    const cx = (visLeft + visRight) * 0.5;
+    const cy = (visTop + visBottom) * 0.5;
+    const tx = (maxX > minX) ? randGaussianClamped(cx, (maxX - minX) * 0.28, minX, maxX) : cx;
+    const ty = (maxY > minY) ? randGaussianClamped(cy, (maxY - minY) * 0.28, minY, maxY) : cy;
+    const pressMs = (opts && typeof opts.durationMs === "number") ? Math.max(15, opts.durationMs) : randInt(38, 86);
+    return gesture.tap(tx, ty, pressMs);
+  }
+
+  /**
+   * 生物拟人点击：采用二维截断高斯正态分布聚焦元素中心甜点区 + 随机按压微时长 (38~86ms)。
+   * 支持坐标 humanTap(x, y)、节点对象、.png 小图模板或任意节点选择器。
+   */
+  function humanTap(a, b, c) {
+    if (typeof a === "number" && typeof b === "number") {
+      const opts = (c && typeof c === "object") ? c : {};
+      const r = typeof opts.jitter === "number" ? opts.jitter : 3.5;
+      const tx = randGaussianClamped(a, r * 0.45, Math.max(2, a - r), Math.min(device.width - 2, a + r));
+      const ty = randGaussianClamped(b, r * 0.45, Math.max(2, b - r), Math.min(device.height - 2, b + r));
+      return gesture.tap(tx, ty, opts.durationMs || randInt(38, 86));
+    }
+    if (Array.isArray(a) && a.length >= 2) {
+      return humanTap(Number(a[0]), Number(a[1]), b);
+    }
+    const opts = (typeof b === "object" && b !== null) ? b : ((typeof c === "object" && c !== null) ? c : {});
+    const timeoutMs = (typeof b === "number") ? b : (opts.timeoutMs !== undefined ? Number(opts.timeoutMs) : 3000);
+    if (isNodeObject(a)) {
+      return tapBoundsGaussian(a.bounds, opts);
+    }
+    if (typeof a === "string" && /\.(png|jpg|jpeg)$/i.test(a.trim())) {
+      const hit = waitImage(a.trim(), timeoutMs, opts);
+      return hit ? tapBoundsGaussian(hit, opts) : false;
+    }
+    const el = wait(a, timeoutMs);
+    return el ? tapBoundsGaussian(el.bounds, opts) : false;
+  }
+
   // --- Anti-Freeze 30s Page Change Fingerprint (AX Structure + 16x16 Center Perceptual Visual Hash) ---
   const POPCOUNT_NIBBLE = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
 
@@ -751,40 +818,92 @@ enum PreludeJS {
     const sx = Number(startX);
     const sy = Number(startY);
     const dist = Number(distanceX);
+    const dir = dist >= 0 ? 1 : -1;
+    const overshoot = dir * randFloat(2.2, 4.8);
     const pts = [
       [sx, sy],
-      [sx + dist * 0.28, sy + randFloat(-2.5, 2.5)],
-      [sx + dist * 0.65, sy + randFloat(-3.0, 3.0)],
-      [sx + dist + randFloat(2.0, 4.5), sy + randFloat(-1.5, 1.5)],
-      [sx + dist, sy + randFloat(-0.8, 0.8)]
+      [sx + dist * 0.16, sy + randFloat(-1.8, 1.8)],
+      [sx + dist * 0.42, sy + randFloat(-2.8, 2.8)],
+      [sx + dist * 0.72, sy + randFloat(-2.5, 2.5)],
+      [sx + dist * 0.92, sy + randFloat(-1.6, 1.6)],
+      [sx + dist + overshoot, sy + randFloat(-1.2, 1.2), randInt(45, 85)],
+      [sx + dist, sy + randFloat(-0.6, 0.6), randInt(60, 110)]
     ];
-    return swipePath(pts, durationMs || randInt(560, 860));
+    return swipePath(pts, durationMs || randInt(620, 960));
+  }
+
+  /**
+   * 三阶贝塞尔拇指弧线拟人滑动：自动注入自然生理曲率 + Ease-Out 起手加速收尾阻尼采样 + 微米级生理抖动。
+   */
+  function humanSwipe(x1, y1, x2, y2, options) {
+    const opts = (typeof options === "number") ? { durationMs: options } : (options || {});
+    const sx = Number(x1), sy = Number(y1), ex = Number(x2), ey = Number(y2);
+    const dx = ex - sx, dy = ey - sy;
+    const dist = Math.max(1, Math.hypot(dx, dy));
+    const nx = -dy / dist, ny = dx / dist;
+
+    const side = (opts.curveSide !== undefined) ? Number(opts.curveSide) : (chance(0.72) ? 1 : -1);
+    const curvature = (opts.curvature !== undefined) ? Number(opts.curvature) : randFloat(0.045, 0.125);
+    const arc = dist * curvature * side;
+
+    const c1x = sx + dx * randFloat(0.26, 0.36) + nx * arc * randFloat(0.75, 1.15);
+    const c1y = sy + dy * randFloat(0.26, 0.36) + ny * arc * randFloat(0.75, 1.15);
+    const c2x = sx + dx * randFloat(0.66, 0.78) + nx * arc * randFloat(0.45, 0.95);
+    const c2y = sy + dy * randFloat(0.66, 0.78) + ny * arc * randFloat(0.45, 0.95);
+
+    const steps = Math.min(18, Math.max(7, opts.steps || randInt(9, 13)));
+    const jitter = (opts.jitter !== undefined) ? Number(opts.jitter) : 0.95;
+    const sw = Number(device.width) || 375;
+    const sh = Number(device.height) || 667;
+    const pts = [];
+
+    for (let i = 0; i <= steps; i++) {
+      const u = i / steps;
+      // Ease-out 参数映射：前段点距大速度快，尾段点距密自然减速防机械匀速
+      const t = 1 - Math.pow(1 - u, 1.42);
+      const mt = 1 - t;
+      let px = mt * mt * mt * sx + 3 * mt * mt * t * c1x + 3 * mt * t * t * c2x + t * t * t * ex;
+      let py = mt * mt * mt * sy + 3 * mt * mt * t * c1y + 3 * mt * t * t * c2y + t * t * t * ey;
+      if (i > 0 && i < steps && jitter > 0) {
+        px += randFloat(-jitter, jitter);
+        py += randFloat(-jitter, jitter);
+      }
+      px = Math.min(sw - 2, Math.max(2, Math.round(px * 10) / 10));
+      py = Math.min(sh - 2, Math.max(2, Math.round(py * 10) / 10));
+      if (i === steps && opts.holdEndMs && opts.holdEndMs > 0) {
+        pts.push([px, py, Math.round(opts.holdEndMs)]);
+      } else {
+        pts.push([px, py]);
+      }
+    }
+    const dur = opts.durationMs || randInt(235, 395);
+    return gesture.swipePath(pts, dur);
   }
 
   function swipeUp(ratio, durationMs) {
     const r = Math.min(0.8, Math.max(0.2, Number(ratio || 0.52)));
-    const x1 = device.width * randFloat(0.45, 0.65);
-    const x2 = x1 + randFloat(-18, 18);
-    return gesture.swipe(x1, device.height * (0.5 + r / 2), x2, device.height * (0.5 - r / 2), durationMs || randInt(240, 380));
+    const x1 = device.width * randFloat(0.46, 0.68);
+    const x2 = x1 + randFloat(-20, 16);
+    return humanSwipe(x1, device.height * (0.5 + r / 2), x2, device.height * (0.5 - r / 2), durationMs || randInt(240, 380));
   }
 
   function swipeDown(ratio, durationMs) {
     const r = Math.min(0.8, Math.max(0.2, Number(ratio || 0.52)));
-    const x1 = device.width * randFloat(0.45, 0.65);
-    const x2 = x1 + randFloat(-18, 18);
-    return gesture.swipe(x1, device.height * (0.5 - r / 2), x2, device.height * (0.5 + r / 2), durationMs || randInt(250, 390));
+    const x1 = device.width * randFloat(0.46, 0.68);
+    const x2 = x1 + randFloat(-16, 20);
+    return humanSwipe(x1, device.height * (0.5 - r / 2), x2, device.height * (0.5 + r / 2), durationMs || randInt(250, 395));
   }
 
   function swipeLeft(ratio, durationMs) {
     const r = Math.min(0.85, Math.max(0.2, Number(ratio || 0.66)));
     const y1 = device.height * randFloat(0.42, 0.58);
-    return gesture.swipe(device.width * (0.5 + r / 2), y1, device.width * (0.5 - r / 2), y1 + randFloat(-14, 14), durationMs || randInt(220, 340));
+    return humanSwipe(device.width * (0.5 + r / 2), y1, device.width * (0.5 - r / 2), y1 + randFloat(-14, 14), durationMs || randInt(225, 350));
   }
 
   function swipeRight(ratio, durationMs) {
     const r = Math.min(0.85, Math.max(0.2, Number(ratio || 0.66)));
     const y1 = device.height * randFloat(0.42, 0.58);
-    return gesture.swipe(device.width * (0.5 - r / 2), y1, device.width * (0.5 + r / 2), y1 + randFloat(-14, 14), durationMs || randInt(220, 340));
+    return humanSwipe(device.width * (0.5 - r / 2), y1, device.width * (0.5 + r / 2), y1 + randFloat(-14, 14), durationMs || randInt(225, 350));
   }
 
   function back() {
@@ -794,14 +913,14 @@ enum PreludeJS {
 
   function nextVideo() {
     const x1 = device.width * randFloat(0.50, 0.74);
-    const y1 = device.height * randFloat(0.73, 0.83);
-    return gesture.swipe(x1, y1, x1 + randFloat(-22, 14), device.height * randFloat(0.17, 0.27), randInt(195, 345));
+    const y1 = device.height * randFloat(0.73, 0.84);
+    return humanSwipe(x1, y1, x1 + randFloat(-24, 14), device.height * randFloat(0.16, 0.27), randInt(215, 365));
   }
 
   function prevVideo() {
     const x1 = device.width * randFloat(0.48, 0.72);
-    const y1 = device.height * randFloat(0.22, 0.31);
-    return gesture.swipe(x1, y1, x1 + randFloat(-16, 18), device.height * randFloat(0.74, 0.84), randInt(210, 350));
+    const y1 = device.height * randFloat(0.21, 0.31);
+    return humanSwipe(x1, y1, x1 + randFloat(-16, 20), device.height * randFloat(0.74, 0.85), randInt(225, 370));
   }
 
   function scrollWait(target, maxSwipes) {
@@ -829,6 +948,40 @@ enum PreludeJS {
     if (!click(targetOrText, 3000)) return false;
     sleepRandom(280, 480);
     return gesture.inputText(String(maybeText ?? ""));
+  }
+
+  /**
+   * 生物拟人节奏分段打字（规避 TikTok/社媒评论框与私信框的剪贴板粘贴风控检测，安全处理 Emoji 代理对）
+   */
+  function humanType(targetOrText, maybeText, maybeOpts) {
+    let rawText = "";
+    let opts = {};
+    if (maybeText === undefined || (typeof maybeText === "object" && maybeText !== null && !Array.isArray(maybeText))) {
+      rawText = String(targetOrText ?? "");
+      opts = maybeText || {};
+    } else {
+      opts = maybeOpts || {};
+      if (!humanTap(targetOrText, opts.timeoutMs || 3000)) return false;
+      sleepRandom(260, 460);
+      rawText = String(maybeText ?? "");
+    }
+    const finalText = (opts.spintax === false) ? rawText : spintax(rawText);
+    const chars = Array.from(finalText);
+    if (chars.length === 0) return true;
+    const minGap = Math.max(15, Number(opts.minDelayMs || 45));
+    const maxGap = Math.max(minGap + 10, Number(opts.maxDelayMs || 135));
+    let idx = 0;
+    while (idx < chars.length && !isStopped()) {
+      const burst = (chars.length - idx >= 2 && chance(0.28) && /^[a-zA-Z0-9]$/.test(chars[idx]) && /^[a-zA-Z0-9]$/.test(chars[idx + 1])) ? 2 : 1;
+      const chunk = chars.slice(idx, idx + burst).join("");
+      if (!gesture.inputText(chunk)) return false;
+      idx += burst;
+      if (idx < chars.length) {
+        const isPausePunct = /[ ,.!?;:，。！？；：\n]/.test(chunk);
+        sleepRandom(isPausePunct ? minGap + 65 : minGap, isPausePunct ? maxGap + 150 : maxGap);
+      }
+    }
+    return true;
   }
 
   function getClipboard() { return sys.getClipboard(); }
@@ -1346,6 +1499,92 @@ enum PreludeJS {
     return res || null;
   }
 
+  function generateQRCode(text, options) {
+    if (!images || typeof images.generateQRCode !== "function") {
+      return { ok: false, error: "generateQRCode unavailable" };
+    }
+    const opts = (typeof options === "string") ? { path: options } : (options || {});
+    const res = images.generateQRCode(String(text ?? ""), opts);
+    if (res && res.ok && opts.saveToAlbum && res.path) {
+      const saved = saveImageToAlbum(res.path);
+      return Object.assign({}, res, { savedToAlbum: Boolean(saved) });
+    }
+    return res;
+  }
+
+  function findSliderGap(regionOrOptions) {
+    if (!images || typeof images.findSliderGap !== "function") return null;
+    return regionOrOptions !== undefined ? images.findSliderGap(regionOrOptions) : images.findSliderGap();
+  }
+
+  /**
+   * 一键全自动拟人过拼图滑块验证码（内置 Sobel 凹槽缺口测距 + 过冲微回拉轨迹 + 失败自动呼叫云控大屏人工代滑）
+   */
+  function solveSlider(sliderTarget, puzzleRegion, options) {
+    const opts = Object.assign({
+      retries: 2,
+      offsetX: 0,
+      puzzleOffsetLeftPt: 0,
+      fallbackHuman: true,
+      reason: "检测到拼图滑块验证码，请协助滑动放行"
+    }, options || {});
+
+    function resolveSliderOrigin(target) {
+      if (Array.isArray(target) && target.length >= 2) {
+        return { cx: Number(target[0]), cy: Number(target[1]), leftX: Number(target[0]) - 22, width: 44 };
+      }
+      if (target && typeof target === "object" && typeof target.x === "number" && typeof target.y === "number" && !isNodeObject(target) && !isSelectorObject(target)) {
+        const w = Number(target.width || 44);
+        return { cx: Number(target.x), cy: Number(target.y), leftX: Number(target.x) - w * 0.5, width: w };
+      }
+      if (typeof target === "string" && /\.(png|jpg|jpeg)$/i.test(target.trim())) {
+        const hit = waitImage(target.trim(), 2500);
+        if (!hit) return null;
+        return { cx: Number(hit.centerX), cy: Number(hit.centerY), leftX: Number(hit.x), width: Number(hit.width || 44) };
+      }
+      if (target) {
+        const el = isNodeObject(target) ? target : wait(target, 2500);
+        if (!el || !el.bounds) return null;
+        return { cx: Number(el.bounds.centerX), cy: Number(el.bounds.centerY), leftX: Number(el.bounds.x), width: Number(el.bounds.width || 44) };
+      }
+      return null;
+    }
+
+    const maxTries = Math.max(1, Number(opts.retries || 2));
+    for (let attempt = 1; attempt <= maxTries && !isStopped(); attempt++) {
+      const btn = resolveSliderOrigin(sliderTarget);
+      if (!btn) break;
+
+      const gapOpts = Object.assign({}, opts);
+      if (Array.isArray(puzzleRegion)) gapOpts.region = puzzleRegion;
+      else if (puzzleRegion && typeof puzzleRegion === "object") Object.assign(gapOpts, puzzleRegion);
+
+      const gap = findSliderGap(gapOpts);
+      if (!gap) break;
+
+      const startPieceLeft = (opts.puzzleOffsetLeftPt > 0) ? Number(opts.puzzleOffsetLeftPt) : btn.leftX;
+      let dist = (gap.gapLeftX !== undefined)
+        ? (Number(gap.gapLeftX) - startPieceLeft + Number(opts.offsetX || 0))
+        : (Number(gap.x) - btn.cx + Number(opts.offsetX || 0));
+      dist = Math.max(28, Math.min(device.width * 0.88, dist));
+
+      const baseFp = capturePageFingerprint();
+      dragSlider(btn.cx + randFloat(-3, 3), btn.cy + randFloat(-3, 3), dist, randInt(640, 980));
+      sleepRandom(1250, 1750);
+
+      const stillThere = Array.isArray(sliderTarget) ? !hasPageChangedSince(baseFp) : Boolean(resolveSliderOrigin(sliderTarget));
+      if (!stillThere) {
+        return { ok: true, method: "auto", distance: Math.round(dist * 10) / 10, attempts: attempt, gap: gap };
+      }
+    }
+
+    if (opts.fallbackHuman) {
+      const approved = requestHuman(opts.reason, opts.humanTimeoutMs || 300000);
+      return { ok: Boolean(approved), method: "human", attempts: maxTries };
+    }
+    return { ok: false, method: "auto", attempts: maxTries };
+  }
+
   function screenshot(savePath, region, quality) {
     return images.screenshot(savePath, region, quality === undefined ? 0.85 : quality);
   }
@@ -1599,7 +1838,11 @@ enum PreludeJS {
     const savedRaw = storage.get(key);
     let saved = {};
     if (savedRaw) {
-      try { saved = JSON.parse(savedRaw) || {}; } catch (_) {}
+      if (typeof savedRaw === "object") {
+        saved = savedRaw;
+      } else {
+        try { saved = JSON.parse(String(savedRaw)) || {}; } catch (_) {}
+      }
     }
     const pkgCfg = (typeof __getUIConfig === "function") ? (__getUIConfig() || {}) : {};
     const cloudOverride = (typeof __cloudGetConfig === "function") ? (__cloudGetConfig() || {}) : {};
@@ -1608,7 +1851,7 @@ enum PreludeJS {
 
   function saveConfig(values, namespace) {
     const key = "cfg." + (namespace || "default");
-    storage.set(key, JSON.stringify(values || {}));
+    storage.set(key, values || {});
   }
 
   const cloud = {
@@ -1757,6 +2000,9 @@ enum PreludeJS {
     autoGuard: function (extraWords) {
       const defaults = ["Allow", "Not Now", "Not now", "Skip", "Got it", "Later", "OK", "允许", "以后再说", "跳过", "我知道了"];
       autoDismiss(extraWords ? defaults.concat(extraWords) : defaults);
+    },
+    solveCaptcha: function (sliderTarget, puzzleRegion, options) {
+      return solveSlider(sliderTarget, puzzleRegion, options);
     }
   };
 
@@ -1767,20 +2013,21 @@ enum PreludeJS {
     withSnapshot, setTreeOptions, deviceHealth, freeDiskMB, getDeviceModel,
     setPowerSave, setBrightness, getBrightness, keepScreenOn, muteDevice, gc, keepAlive,
     wait, waitExact, waitId, waitAny, waitAll, waitGone, exists, existsId, countNodes, findAllTexts, readText,
-    click, clickRandom, clickExact, clickId, clickAt, clickIf, clickAny, smartClick, longClick, doubleTap,
+    click, clickRandom, humanTap, clickExact, clickId, clickAt, clickIf, clickAny, smartClick, longClick, doubleTap,
     capturePageFingerprint, hasPageChangedSince, waitPageChange, waitPageChangeSince,
     findRightOf, findLeftOf, findBelow, findAbove, findNear,
     clickRightOf, clickLeftOf, clickBelow, clickAbove, clickNear, readBelow, readRightOf,
-    swipe, swipePath, dragSlider, swipeUp, swipeDown, swipeLeft, swipeRight, back,
+    swipe, humanSwipe, swipePath, dragSlider, swipeUp, swipeDown, swipeLeft, swipeRight, back,
     nextVideo, prevVideo, scrollWait, scrollClick,
-    input, getClipboard, setClipboard, paste, clearInput,
+    input, humanType, getClipboard, setClipboard, paste, clearInput,
     openApp, startApp, killApp, stopApp, restartApp, currentApp, currentAppInfo, clearRecentApps,
     openLink, home, lock, vibrate,
     saveToAlbum, saveImageToAlbum, saveVideoToAlbum, cleanAlbum, clearAllPhotos, modifyFileMD5,
     getVpnInfo, isVpnActive, setVpn, vpnOn, vpnOff, resetCellularIP,
     totp, totpFresh, checkIP, ensureCountry,
     setOcrLang, setOcrMode, ocrAll, ocrFind, ocrClick,
-    findImage, findAllImages, existsImage, waitImage, clickImage, clickImageRandom, scanQRCode, screenshot,
+    findImage, findAllImages, existsImage, waitImage, clickImage, clickImageRandom,
+    scanQRCode, generateQRCode, findSliderGap, solveSlider, screenshot,
     getColor, matchColor, findColor, findColors, clickColor, clickColors,
     fs, require, ui, threads, retry, defineConfig, saveConfig, cloud, requestHuman, reportCloud, runFlow,
     autoDismiss, tiktok

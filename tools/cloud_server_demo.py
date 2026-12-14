@@ -13,6 +13,7 @@ iAutoJS v0.5.0 自建服务器参考实现（纯 Python 标准库 asyncio，零�
 import argparse
 import asyncio
 import base64
+import collections
 import hashlib
 import hmac
 import ipaddress
@@ -68,8 +69,41 @@ class ConnectedAgent:
         self.device_id = ""
         self.alias = ""
         self.info: Dict[str, Any] = {}
+        self.heartbeat: Dict[str, Any] = {}
         self.last_seen = time.time()
+        self.latest_jpeg: bytes = b""
+        self.latest_jpeg_ts: float = 0.0
+        self.screen_w_pt: int = 375
+        self.screen_h_pt: int = 667
+        self.waiting_human: bool = False
+        self.human_reason: str = ""
+        self.last_eval_result: str = ""
         self.send_lock = asyncio.Lock()
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        hp = self.heartbeat.get("health") or self.info.get("health") or {}
+        return {
+            "deviceId": self.device_id,
+            "alias": self.alias or self.device_id,
+            "peer": self.peer,
+            "model": hp.get("modelName") or self.info.get("machine") or self.info.get("model") or "iPhone",
+            "systemVersion": self.info.get("systemVersion") or "",
+            "appVersion": self.info.get("appVersion") or "0.6.0",
+            "wifiIP": self.info.get("wifiIP") or "",
+            "widthPt": int(self.screen_w_pt or self.info.get("widthPt") or 375),
+            "heightPt": int(self.screen_h_pt or self.info.get("heightPt") or 667),
+            "driverActive": bool(self.heartbeat.get("driverActive", self.info.get("driverActive", False))),
+            "jsRunning": bool(self.heartbeat.get("jsRunning", self.info.get("jsRunning", False))),
+            "activeScript": str(self.heartbeat.get("activeScript") or ""),
+            "foregroundApp": str(self.heartbeat.get("foregroundApp") or ""),
+            "waitingHuman": bool(self.waiting_human),
+            "humanReason": self.human_reason,
+            "lastEvalResult": self.last_eval_result,
+            "health": hp,
+            "hasFrame": len(self.latest_jpeg) > 0,
+            "lastFrameTs": int(self.latest_jpeg_ts * 1000),
+            "lastSeen": int(self.last_seen * 1000),
+        }
 
     async def send_frame_locked(self, opcode: int, payload: bytes) -> None:
         async with self.send_lock:
@@ -88,6 +122,17 @@ class ConnectedAgent:
 
 
 AGENTS: Dict[str, ConnectedAgent] = {}
+GLOBAL_LOGS: "collections.deque[Dict[str, Any]]" = collections.deque(maxlen=400)
+
+
+def _push_global_log(device_id: str, alias: str, level: str, ts: str, msg: str) -> None:
+    GLOBAL_LOGS.append({
+        "deviceId": device_id,
+        "alias": alias,
+        "level": level,
+        "ts": ts or time.strftime("%H:%M:%S"),
+        "msg": msg,
+    })
 
 
 async def ws_read_frame(
@@ -133,12 +178,15 @@ async def send_http_response(
     status: str,
     content_type: str,
     body: bytes,
+    extra_headers: str = "",
 ) -> None:
     hdr = (
         f"HTTP/1.1 {status}\r\n"
         f"Content-Type: {content_type}\r\n"
         f"Content-Length: {len(body)}\r\n"
+        "Cache-Control: no-store\r\n"
         "X-Content-Type-Options: nosniff\r\n"
+        f"{extra_headers}"
         "Connection: close\r\n\r\n"
     ).encode("utf-8")
     writer.write(hdr + body)
@@ -159,25 +207,481 @@ def list_hosted_packages(packages_dir: Path) -> list[Dict[str, Any]]:
     return items
 
 
+def _is_same_origin_post(headers: Dict[str, str]) -> bool:
+    origin = headers.get("origin", "").strip()
+    if not origin:
+        return True
+    host_hdr = headers.get("host", "").strip().split(":", 1)[0].strip("[]").lower()
+    try:
+        parsed = urllib.parse.urlparse(origin)
+        orig_host = (parsed.hostname or "").strip("[]").lower()
+        return bool(orig_host and host_hdr and orig_host == host_hdr)
+    except Exception:
+        return False
+
+
+_PLACEHOLDER_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="568" viewBox="0 0 320 568">'
+    '<rect width="320" height="568" fill="#0d1117"/>'
+    '<text x="160" y="274" fill="#8b949e" font-family="sans-serif" font-size="14" text-anchor="middle">暂未开启实时投屏</text>'
+    '<text x="160" y="298" fill="#58a6ff" font-family="sans-serif" font-size="12" text-anchor="middle">点击卡片或开启投屏墙即可查看</text>'
+    '</svg>'
+).encode("utf-8")
+
+ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>iAutoJS v0.6.0 云控群控矩阵 & 远程验证码接管中心</title>
+<style>
+  :root { --bg:#0b0f17; --panel:#141b26; --card:#192231; --bd:#283448; --txt:#e6edf3; --sub:#8b949e; --pri:#2f81f7; --ok:#2ea043; --warn:#d29922; --err:#f85149; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  header { display:flex; align-items:center; justify-content:space-between; padding:10px 18px; background:var(--panel); border-bottom:1px solid var(--bd); flex-wrap:wrap; gap:10px; }
+  .brand { font-size:16px; font-weight:700; display:flex; align-items:center; gap:10px; }
+  .pill { padding:2px 9px; border-radius:99px; font-size:11.5px; background:#212c3d; color:var(--sub); border:1px solid var(--bd); }
+  .pill.ok { background:rgba(46,160,67,0.16); color:#56d364; border-color:rgba(46,160,67,0.4); }
+  .pill.warn { background:rgba(248,81,73,0.18); color:#ff7b72; border-color:rgba(248,81,73,0.5); animation:pulse 1.4s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1;} 50%{opacity:0.55;} }
+  button, select, input { background:#212c3d; color:var(--txt); border:1px solid var(--bd); border-radius:6px; padding:6px 11px; font-size:12.5px; outline:none; }
+  button { cursor:pointer; font-weight:600; transition:0.15s; }
+  button:hover { filter:brightness(1.12); }
+  button.pri { background:var(--pri); border-color:var(--pri); color:#fff; }
+  button.ok { background:var(--ok); border-color:var(--ok); color:#fff; }
+  button.err { background:var(--err); border-color:var(--err); color:#fff; }
+  .toolbar { display:flex; align-items:center; gap:8px; padding:10px 18px; background:#101620; border-bottom:1px solid var(--bd); flex-wrap:wrap; }
+  .alert-bar { display:none; align-items:center; justify-content:space-between; padding:9px 18px; background:rgba(248,81,73,0.16); border-bottom:1px solid var(--err); color:#ffa198; font-weight:600; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(235px, 1fr)); gap:14px; padding:16px 18px; }
+  .dev-card { background:var(--card); border:1px solid var(--bd); border-radius:10px; overflow:hidden; display:flex; flex-direction:column; transition:0.18s; }
+  .dev-card.human { border-color:var(--err); box-shadow:0 0 0 2px rgba(248,81,73,0.35); }
+  .dev-hd { padding:8px 10px; display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--bd); background:rgba(0,0,0,0.18); }
+  .screen-wrap { position:relative; width:100%; aspect-ratio:9/16; background:#090c10; cursor:pointer; display:flex; align-items:center; justify-content:center; overflow:hidden; }
+  .screen-wrap img { width:100%; height:100%; object-fit:contain; display:block; }
+  .human-tag { position:absolute; inset:auto 8px 8px 8px; background:rgba(248,81,73,0.94); color:#fff; padding:6px 8px; border-radius:6px; font-size:11.5px; font-weight:700; text-align:center; }
+  .dev-meta { padding:8px 10px; font-size:11.5px; color:var(--sub); display:flex; flex-direction:column; gap:4px; }
+  .dev-ft { padding:7px 10px; border-top:1px solid var(--bd); display:flex; gap:6px; }
+  .dev-ft button { flex:1; padding:4px 6px; font-size:11.5px; }
+  .log-dock { margin:0 18px 18px; background:var(--panel); border:1px solid var(--bd); border-radius:10px; overflow:hidden; }
+  .log-hd { padding:7px 12px; border-bottom:1px solid var(--bd); display:flex; justify-content:space-between; align-items:center; font-weight:600; }
+  #logStream { height:170px; overflow-y:auto; padding:8px 12px; font:11.5px/1.5 Consolas,monospace; color:#c9d1d9; }
+  .modal-mask { position:fixed; inset:0; background:rgba(0,0,0,0.75); display:none; align-items:center; justify-content:center; z-index:99; padding:16px; }
+  .modal { background:var(--panel); border:1px solid var(--bd); border-radius:12px; max-width:760px; width:100%; display:grid; grid-template-columns:340px 1fr; overflow:hidden; max-height:92vh; }
+  @media (max-width:720px) { .modal { grid-template-columns:1fr; overflow-y:auto; } }
+  .remote-stage { background:#05070a; display:flex; align-items:center; justify-content:center; padding:10px; user-select:none; }
+  .remote-stage img { max-width:100%; max-height:76vh; border-radius:8px; border:1px solid var(--bd); cursor:crosshair; -webkit-user-drag:none; }
+  .remote-ctrl { padding:16px; display:flex; flex-direction:column; gap:11px; overflow-y:auto; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>☁️ iAutoJS v0.6.0 云控群控矩阵</span>
+      <span class="pill ok" id="statOnline">在线 0 台</span>
+      <span class="pill" id="statRunning">运行中 0 台</span>
+      <span class="pill" id="statPkgs">托管包 0 个</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <input id="inpToken" type="password" placeholder="访问 Token (未设可留空)" style="width:165px;" onchange="saveToken()" />
+      <button onclick="refreshState()">🔄 立即刷新</button>
+    </div>
+  </header>
+
+  <div class="alert-bar" id="humanAlertBar">
+    <span id="humanAlertText">⚠️ 检测到设备请求人工处理滑块验证码！</span>
+    <button class="err" onclick="openFirstWaitingDevice()">🖐 立即打开远程代滑放行</button>
+  </div>
+
+  <div class="toolbar">
+    <label style="display:flex;align-items:center;gap:4px;cursor:pointer;font-weight:600;">
+      <input type="checkbox" id="chkSelectAll" checked onchange="toggleSelectAll(this.checked)" /> 全选设备
+    </label>
+    <select id="selPkg" style="min-width:190px;"><option value="">-- 选择加密脚本包 --</option></select>
+    <button class="ok" onclick="batchRunSelectedPkg()">🚀 批量下发运行</button>
+    <button class="err" onclick="batchStop()">⏹ 批量停止</button>
+    <button class="pri" id="btnWall" onclick="toggleWallStream()">📺 开启投屏墙</button>
+    <div style="display:flex;gap:5px;flex:1;min-width:240px;">
+      <input id="inpBatchEval" placeholder="输入单行 JS 群发执行 (如 toast('群控测试') 或 startApp('tiktok'))" style="flex:1;" />
+      <button onclick="batchEval()">⚡ 群发执行</button>
+    </div>
+  </div>
+
+  <div class="grid" id="deviceGrid">
+    <div style="color:var(--sub);padding:24px;">正在等待手机端『云控与日志』连接 <code>ws://&lt;本机IP&gt;:9100/ws/v1/agent</code> ...</div>
+  </div>
+
+  <div class="log-dock">
+    <div class="log-hd">
+      <span>📜 全网手机实时日志聚合流</span>
+      <span style="font-size:11px;color:var(--sub);" id="logCountInfo">自动实时滚动</span>
+    </div>
+    <div id="logStream">暂无设备日志...</div>
+  </div>
+
+  <!-- 单机高清远程控屏 & 人工过验证码接管台 -->
+  <div class="modal-mask" id="remoteModal" onclick="if(event.target===this)closeRemoteModal()">
+    <div class="modal">
+      <div class="remote-stage">
+        <img id="remoteImg" alt="远程实时画面" draggable="false" />
+      </div>
+      <div class="remote-ctrl">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:15px;" id="modalTitle">设备远程接管</strong>
+          <button onclick="closeRemoteModal()">✕ 关闭</button>
+        </div>
+        <div id="modalHumanBox" style="display:none;padding:10px;border-radius:8px;background:rgba(248,81,73,0.14);border:1px solid var(--err);">
+          <div style="color:#ffa198;font-weight:700;margin-bottom:6px;" id="modalHumanReason">等待人工过验证码</div>
+          <div style="display:flex;gap:8px;">
+            <button class="ok" style="flex:1;" onclick="resolveHuman(true)">✅ 已滑过验证，放行继续</button>
+            <button class="err" onclick="resolveHuman(false)">✕ 拒绝/中止</button>
+          </div>
+        </div>
+        <div style="font-size:12px;color:var(--sub);" id="modalMeta">提示：直接在左侧手机画面上点击或按住鼠标拖拽即可远程过滑块！</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button onclick="sendModalKey('home')">🏠 Home主屏</button>
+          <button onclick="sendModalKey('lock')">🔒 锁屏键</button>
+          <button class="err" onclick="sendSingleCmd(activeModalDevId, 'stop', {})">⏹ 停止脚本</button>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <input id="inpModalText" placeholder="向手机当前输入框发送文字..." style="flex:1;" />
+          <button class="pri" onclick="sendModalText()">发送文字</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:5px;">
+          <span style="font-size:12px;color:var(--sub);">单机调试 JS 表达式:</span>
+          <div style="display:flex;gap:6px;">
+            <input id="inpModalEval" placeholder="如 currentApp() 或 device.health()" style="flex:1;" />
+            <button onclick="sendModalEval()">执行</button>
+          </div>
+          <pre id="modalEvalOut" style="margin:0;padding:8px;background:#0b0f17;border:1px solid var(--bd);border-radius:6px;font-size:11px;white-space:pre-wrap;min-height:42px;color:#7ee787;"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  let devices = [];
+  let packages = [];
+  let selectedIds = new Set();
+  let initializedSelection = false;
+  let wallActive = false;
+  let wallLeaseTimer = null;
+  let activeModalDevId = '';
+  let modalFrameTimer = null;
+  let touchDragStart = null;
+
+  document.getElementById('inpToken').value = localStorage.getItem('iauto_cloud_token') || '';
+  function saveToken() {
+    localStorage.setItem('iauto_cloud_token', document.getElementById('inpToken').value.trim());
+    refreshState();
+  }
+  function getToken() { return (document.getElementById('inpToken').value || '').trim(); }
+  function authHeaders(extra) {
+    const h = Object.assign({ 'Content-Type': 'application/json' }, extra || {});
+    const t = getToken();
+    if (t) h['X-IAuto-Token'] = t;
+    return h;
+  }
+  function frameUrl(devId, ts) {
+    const t = getToken();
+    return `/api/admin/frame/${encodeURIComponent(devId)}?t=${ts || Date.now()}${t ? '&token=' + encodeURIComponent(t) : ''}`;
+  }
+  function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+  async function sendCmd(deviceIds, cmd, params) {
+    const r = await fetch('/api/admin/command', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(Object.assign({ deviceIds, command: cmd }, params || {}))
+    });
+    return r.json();
+  }
+  function sendSingleCmd(devId, cmd, params) { return sendCmd([devId], cmd, params).then(() => setTimeout(refreshState, 250)); }
+
+  function getTargetIds() {
+    const onlineIds = devices.map(d => d.deviceId);
+    const picked = onlineIds.filter(id => selectedIds.has(id));
+    return picked.length ? picked : onlineIds;
+  }
+
+  function toggleSelectAll(on) {
+    if (on) devices.forEach(d => selectedIds.add(d.deviceId));
+    else selectedIds.clear();
+    renderDevices();
+  }
+  function toggleDevCheck(id, on) {
+    if (on) selectedIds.add(id); else selectedIds.delete(id);
+  }
+
+  async function batchRunSelectedPkg() {
+    const code = document.getElementById('selPkg').value;
+    if (!code) { alert('请先在下拉框选择一个加密脚本包'); return; }
+    const ids = getTargetIds();
+    if (!ids.length) { alert('当前无在线手机'); return; }
+    await sendCmd(ids, 'run_package', { packageCode: code, forceUpdate: true });
+    setTimeout(refreshState, 400);
+  }
+  async function batchStop() {
+    const ids = getTargetIds();
+    if (!ids.length) return;
+    await sendCmd(ids, 'stop', {});
+    setTimeout(refreshState, 300);
+  }
+  async function batchEval() {
+    const code = document.getElementById('inpBatchEval').value.trim();
+    if (!code) return;
+    const ids = getTargetIds();
+    if (!ids.length) return;
+    await sendCmd(ids, 'eval', { code });
+    setTimeout(refreshState, 450);
+  }
+  async function toggleWallStream() {
+    wallActive = !wallActive;
+    const btn = document.getElementById('btnWall');
+    if (wallLeaseTimer) { clearInterval(wallLeaseTimer); wallLeaseTimer = null; }
+    if (wallActive) {
+      btn.textContent = '⏹ 关闭投屏墙';
+      btn.className = 'err';
+      await sendCmd('*', 'screen_start', { mode: 'wall', leaseSeconds: 75 });
+      wallLeaseTimer = setInterval(() => {
+        if (wallActive) sendCmd('*', 'screen_start', { mode: 'wall', leaseSeconds: 75 });
+      }, 45000);
+    } else {
+      btn.textContent = '📺 开启投屏墙';
+      btn.className = 'pri';
+      await sendCmd('*', 'screen_stop', {});
+    }
+  }
+
+  async function refreshState() {
+    try {
+      const res = await fetch('/api/admin/state', { headers: authHeaders() });
+      if (res.status === 401) {
+        document.getElementById('deviceGrid').innerHTML = '<div style="color:var(--err);padding:24px;">🔒 服务器已启用 Token 鉴权，请在右上角填入正确的访问 Token。</div>';
+        return;
+      }
+      const data = await res.json();
+      devices = data.devices || [];
+      packages = data.packages || [];
+      if (!initializedSelection && devices.length > 0) {
+        devices.forEach(d => selectedIds.add(d.deviceId));
+        initializedSelection = true;
+      }
+      document.getElementById('statOnline').textContent = `在线 ${devices.length} 台`;
+      document.getElementById('statRunning').textContent = `运行中 ${devices.filter(d => d.jsRunning).length} 台`;
+      document.getElementById('statPkgs').textContent = `托管包 ${packages.length} 个`;
+
+      const sel = document.getElementById('selPkg');
+      const prevVal = sel.value;
+      sel.innerHTML = '<option value="">-- 选择加密脚本包 --</option>' + packages.map(p =>
+        `<option value="${esc(p.code)}">#${esc(p.code)} ${esc(p.name)} (v${esc(p.version || '1.0')})</option>`
+      ).join('');
+      if (prevVal) sel.value = prevVal;
+      else if (packages.length === 1) sel.value = packages[0].code;
+
+      const waitingList = devices.filter(d => d.waitingHuman);
+      const bar = document.getElementById('humanAlertBar');
+      if (waitingList.length > 0) {
+        bar.style.display = 'flex';
+        document.getElementById('humanAlertText').textContent = `⚠️ 有 ${waitingList.length} 台手机正在等待人工协助过验证 (${waitingList.map(x => x.alias + ': ' + x.humanReason).join(' | ')})`;
+      } else {
+        bar.style.display = 'none';
+      }
+
+      renderDevices();
+      renderLogs(data.logs || []);
+      syncActiveModal();
+    } catch (_) {}
+  }
+
+  function renderDevices() {
+    const grid = document.getElementById('deviceGrid');
+    if (!devices.length) {
+      grid.innerHTML = '<div style="color:var(--sub);padding:24px;">当前暂无手机在线。请在手机 iAutoJS『云控与日志』页填入 <code>ws://&lt;服务器IP&gt;:9100/ws/v1/agent</code> 点击连接。</div>';
+      return;
+    }
+    grid.innerHTML = devices.map(d => {
+      const hp = d.health || {};
+      const checked = selectedIds.has(d.deviceId) ? 'checked' : '';
+      const runBadge = d.jsRunning
+        ? `<span class="pill ok">运行中 ${esc(d.activeScript)}</span>`
+        : `<span class="pill">空闲</span>`;
+      const bat = (hp.battery !== undefined && hp.battery >= 0) ? ` · 🔋${hp.battery}%` : '';
+      return `<div class="dev-card${d.waitingHuman ? ' human' : ''}">`
+        + `<div class="dev-hd">`
+        + `<label style="display:flex;align-items:center;gap:6px;font-weight:700;cursor:pointer;overflow:hidden;">`
+        + `<input type="checkbox" ${checked} onchange="toggleDevCheck('${esc(d.deviceId)}', this.checked)" />`
+        + `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(d.alias)}</span></label>`
+        + runBadge
+        + `</div>`
+        + `<div class="screen-wrap" onclick="openRemoteModal('${esc(d.deviceId)}')">`
+        + `<img src="${frameUrl(d.deviceId, d.lastFrameTs || 1)}" alt="screen" />`
+        + (d.waitingHuman ? `<div class="human-tag">🖐 等待人工: ${esc(d.humanReason)} (点击代滑)</div>` : '')
+        + `</div>`
+        + `<div class="dev-meta">`
+        + `<div>📱 ${esc(d.model)} · iOS ${esc(d.systemVersion)} · ${d.widthPt}x${d.heightPt}</div>`
+        + `<div>🧠 RAM ${esc(hp.footprintMB ?? '-')}MB${bat} · 🌐 ${esc(d.wifiIP)}</div>`
+        + `<div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">前台: ${esc(d.foregroundApp || '-')}</div>`
+        + `</div>`
+        + `<div class="dev-ft">`
+        + `<button class="pri" onclick="openRemoteModal('${esc(d.deviceId)}')">👆 远程控屏</button>`
+        + (d.waitingHuman
+            ? `<button class="ok" onclick="sendSingleCmd('${esc(d.deviceId)}','human_resume',{approved:true})">✅ 放行</button>`
+            : `<button onclick="runPkgOnSingle('${esc(d.deviceId)}')">▶ 跑包</button>`)
+        + `<button class="err" onclick="sendSingleCmd('${esc(d.deviceId)}','stop',{})">⏹</button>`
+        + `</div>`
+        + `</div>`;
+    }).join('');
+  }
+
+  function runPkgOnSingle(devId) {
+    const code = document.getElementById('selPkg').value;
+    if (!code) { alert('请先在顶部下拉框选择要下发的脚本包'); return; }
+    sendSingleCmd(devId, 'run_package', { packageCode: code, forceUpdate: true });
+  }
+
+  function renderLogs(logs) {
+    const box = document.getElementById('logStream');
+    if (!logs.length) return;
+    const atBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 40;
+    box.innerHTML = logs.slice(-140).map(x =>
+      `<div><span style="color:#58a6ff;">[${esc(x.alias)}]</span> <span style="color:#8b949e;">[${esc(x.ts)}]</span> ${esc(x.msg)}</div>`
+    ).join('');
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function openFirstWaitingDevice() {
+    const hit = devices.find(d => d.waitingHuman);
+    if (hit) openRemoteModal(hit.deviceId);
+  }
+
+  async function openRemoteModal(devId) {
+    activeModalDevId = devId;
+    document.getElementById('remoteModal').style.display = 'flex';
+    syncActiveModal();
+    await sendCmd([devId], 'screen_start', { mode: 'control', leaseSeconds: 60 });
+    if (modalFrameTimer) clearInterval(modalFrameTimer);
+    modalFrameTimer = setInterval(() => {
+      if (!activeModalDevId) return;
+      document.getElementById('remoteImg').src = frameUrl(activeModalDevId, Date.now());
+    }, 350);
+  }
+
+  function closeRemoteModal() {
+    const oldId = activeModalDevId;
+    activeModalDevId = '';
+    document.getElementById('remoteModal').style.display = 'none';
+    if (modalFrameTimer) { clearInterval(modalFrameTimer); modalFrameTimer = null; }
+    if (oldId && !wallActive) sendCmd([oldId], 'screen_stop', {});
+  }
+
+  function syncActiveModal() {
+    if (!activeModalDevId) return;
+    const d = devices.find(x => x.deviceId === activeModalDevId);
+    if (!d) return;
+    document.getElementById('modalTitle').textContent = `${d.alias} (${d.model} iOS ${d.systemVersion})`;
+    document.getElementById('remoteImg').src = frameUrl(d.deviceId, d.lastFrameTs || Date.now());
+    const hBox = document.getElementById('modalHumanBox');
+    if (d.waitingHuman) {
+      hBox.style.display = 'block';
+      document.getElementById('modalHumanReason').textContent = `⚠️ 脚本挂起原因: ${d.humanReason}`;
+    } else {
+      hBox.style.display = 'none';
+    }
+    if (d.lastEvalResult) {
+      document.getElementById('modalEvalOut').textContent = d.lastEvalResult;
+    }
+  }
+
+  async function resolveHuman(approved) {
+    if (!activeModalDevId) return;
+    await sendCmd([activeModalDevId], 'human_resume', { approved });
+    setTimeout(refreshState, 250);
+  }
+  async function sendModalKey(key) {
+    if (!activeModalDevId) return;
+    await sendCmd([activeModalDevId], 'touch', { action: 'key', key });
+  }
+  async function sendModalText() {
+    const inp = document.getElementById('inpModalText');
+    if (!activeModalDevId || !inp.value) return;
+    await sendCmd([activeModalDevId], 'touch', { action: 'text', text: inp.value });
+    inp.value = '';
+  }
+  async function sendModalEval() {
+    const code = document.getElementById('inpModalEval').value.trim();
+    if (!activeModalDevId || !code) return;
+    document.getElementById('modalEvalOut').textContent = '执行中...';
+    await sendCmd([activeModalDevId], 'eval', { code });
+    setTimeout(refreshState, 400);
+  }
+
+  // 远程画面鼠标点选与拖拽滑块事件 (自动换算 0.0~1.0 归一化比例坐标适配任意 iPhone 分辨率)
+  const rImg = document.getElementById('remoteImg');
+  function imgNormPt(e) {
+    const r = rImg.getBoundingClientRect();
+    return {
+      rx: Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width))),
+      ry: Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height))),
+      pxDist: (other) => Math.hypot(e.clientX - other.cx, e.clientY - other.cy),
+      cx: e.clientX, cy: e.clientY
+    };
+  }
+  rImg.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    touchDragStart = Object.assign(imgNormPt(e), { ts: Date.now() });
+  });
+  window.addEventListener('mouseup', async (e) => {
+    if (!touchDragStart || !activeModalDevId) return;
+    const start = touchDragStart;
+    touchDragStart = null;
+    const end = imgNormPt(e);
+    const dt = Math.max(45, Math.min(900, Date.now() - start.ts));
+    if (end.pxDist(start) > 12) {
+      await sendCmd([activeModalDevId], 'touch', {
+        action: 'swipe', rx: start.rx, ry: start.ry, rx2: end.rx, ry2: end.ry, durationMs: Math.max(240, dt)
+      });
+    } else {
+      await sendCmd([activeModalDevId], 'touch', {
+        action: 'tap', rx: end.rx, ry: end.ry, durationMs: dt > 450 ? dt : 45
+      });
+    }
+  });
+
+  refreshState();
+  setInterval(refreshState, 1600);
+</script>
+</body>
+</html>
+"""
+
+
 async def handle_plain_http(
     method: str,
     raw_path: str,
     headers: Dict[str, str],
+    body_bytes: bytes,
     writer: asyncio.StreamWriter,
     packages_dir: Path,
     auth_token: str = "",
 ) -> None:
     parsed_path = urllib.parse.unquote(raw_path.split("?", 1)[0])
     is_authed = _verify_request_token(raw_path, headers, auth_token)
+    accept_hdr = headers.get("accept", "").lower()
+
+    # 浏览器直接访问 /admin 或用浏览器打开 / 时直接呈现可视化云控群控大屏
+    if method == "GET" and (parsed_path in ("/admin", "/admin/") or (parsed_path == "/" and "text/html" in accept_hdr)):
+        await send_http_response(writer, "200 OK", "text/html; charset=utf-8", ADMIN_DASHBOARD_HTML.encode("utf-8"))
+        return
 
     if method == "GET" and parsed_path in ("/", "/status"):
         pkgs = list_hosted_packages(packages_dir)
         info: Dict[str, Any] = {
             "ok": True,
-            "service": "iAutoJS Package & Cloud Server v0.5.0",
+            "service": "iAutoJS Package & Cloud Matrix Server v0.6.0",
             "authRequired": bool(auth_token),
             "onlineDevices": len(AGENTS),
             "hostedPackageCount": len(pkgs),
+            "adminDashboard": "/admin",
         }
         if is_authed:
             info["hostedPackages"] = [
@@ -191,6 +695,96 @@ async def handle_plain_http(
     if not is_authed:
         err = json.dumps({"ok": False, "error": "Unauthorized: invalid or missing server token"}, ensure_ascii=False).encode("utf-8")
         await send_http_response(writer, "401 Unauthorized", "application/json; charset=utf-8", err)
+        return
+
+    if method == "GET" and parsed_path == "/api/admin/state":
+        pkgs = list_hosted_packages(packages_dir)
+        devs = [ag.to_summary_dict() for ag in AGENTS.values()]
+        payload = {
+            "ok": True,
+            "serverVersion": "0.6.0",
+            "devices": devs,
+            "packages": pkgs,
+            "logs": list(GLOBAL_LOGS)[-140:],
+        }
+        await send_http_response(writer, "200 OK", "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        return
+
+    if method == "GET" and parsed_path.startswith("/api/admin/frame/"):
+        dev_id = parsed_path[len("/api/admin/frame/") :].strip("/")
+        ag = AGENTS.get(dev_id)
+        if ag is not None and ag.latest_jpeg:
+            await send_http_response(writer, "200 OK", "image/jpeg", ag.latest_jpeg)
+        else:
+            await send_http_response(writer, "200 OK", "image/svg+xml; charset=utf-8", _PLACEHOLDER_SVG)
+        return
+
+    if method == "POST" and parsed_path == "/api/admin/command":
+        if not _is_same_origin_post(headers):
+            err = json.dumps({"ok": False, "error": "Cross-origin POST forbidden"}, ensure_ascii=False).encode("utf-8")
+            await send_http_response(writer, "403 Forbidden", "application/json; charset=utf-8", err)
+            return
+        try:
+            req = json.loads(body_bytes.decode("utf-8") or "{}")
+        except Exception:
+            req = {}
+        cmd = str(req.get("command") or "")
+        raw_targets = req.get("deviceIds")
+        if raw_targets == "*" or raw_targets is None:
+            targets = list(AGENTS.values())
+        elif isinstance(raw_targets, list):
+            targets = [AGENTS[str(did)] for did in raw_targets if str(did) in AGENTS]
+        else:
+            targets = []
+
+        sent = 0
+        for ag in targets:
+            try:
+                if cmd == "run_package":
+                    code = str(req.get("packageCode") or "").strip()
+                    if code:
+                        await ag.send_json("task.start", {
+                            "packageCode": code,
+                            "forceUpdate": bool(req.get("forceUpdate", True)),
+                            "replaceRunning": True,
+                        })
+                        sent += 1
+                elif cmd == "stop":
+                    ag.waiting_human = False
+                    ag.human_reason = ""
+                    await ag.send_json("task.stop", {})
+                    sent += 1
+                elif cmd == "eval":
+                    expr = str(req.get("code") or "")
+                    await ag.send_json("cmd.eval", {"code": expr})
+                    sent += 1
+                elif cmd == "screen_start":
+                    mode = str(req.get("mode") or "wall")
+                    lease = float(req.get("leaseSeconds") or 60.0)
+                    await ag.send_json("screen.start", {"mode": mode, "format": "binary", "leaseSeconds": lease})
+                    sent += 1
+                elif cmd == "screen_stop":
+                    await ag.send_json("screen.stop", {})
+                    sent += 1
+                elif cmd == "touch":
+                    touch_payload: Dict[str, Any] = {"action": str(req.get("action") or "tap")}
+                    for k in ("rx", "ry", "rx2", "ry2", "x", "y", "x1", "y1", "x2", "y2", "durationMs", "text", "key"):
+                        if k in req and req[k] is not None:
+                            touch_payload[k] = req[k]
+                    await ag.send_json("cmd.touch", touch_payload)
+                    await ag.send_json("screen.start", {"mode": "control", "format": "binary", "leaseSeconds": 45.0})
+                    sent += 1
+                elif cmd == "human_resume":
+                    approved = bool(req.get("approved", True))
+                    ag.waiting_human = False
+                    ag.human_reason = ""
+                    await ag.send_json("human.resume", {"approved": approved})
+                    sent += 1
+            except Exception:
+                pass
+
+        resp = json.dumps({"ok": True, "command": cmd, "dispatched": sent}, ensure_ascii=False).encode("utf-8")
+        await send_http_response(writer, "200 OK", "application/json; charset=utf-8", resp)
         return
 
     if method == "GET" and parsed_path in ("/packages", "/packages/"):
@@ -258,7 +852,12 @@ async def handle_client(
 
         ws_key = headers.get("sec-websocket-key")
         if not ws_key:
-            await handle_plain_http(method, raw_path, headers, writer, packages_dir, auth_token=auth_token)
+            cl = max(0, int(headers.get("content-length", "0") or "0"))
+            if cl > 4 * 1024 * 1024:
+                await send_http_response(writer, "413 Payload Too Large", "text/plain; charset=utf-8", b"Payload Too Large")
+                return
+            body_bytes = await asyncio.wait_for(reader.readexactly(cl), timeout=15.0) if cl > 0 else b""
+            await handle_plain_http(method, raw_path, headers, body_bytes, writer, packages_dir, auth_token=auth_token)
             return
 
         if not _verify_request_token(raw_path, headers, auth_token):
@@ -276,7 +875,7 @@ async def handle_client(
         writer.write(handshake.encode("ascii"))
         await writer.drain()
 
-        await agent.send_json("server.welcome", {"serverVersion": "0.5.0"})
+        await agent.send_json("server.welcome", {"serverVersion": "0.6.0"})
 
         # 支持 RFC 6455 分片帧重组 (URLSessionWebSocketTask 发送 >16KB 验证码大截图时会自动拆为 FIN=0 + opcode=0x0 延续帧)
         frag_opcode: Optional[int] = None
@@ -327,9 +926,12 @@ async def handle_client(
 
             if opcode == 0x2:
                 if len(data) > 16 and data[:4] == b"IAJS":
-                    _, mode, w_pt, h_pt = struct.unpack("!BBHH", data[4:10])
-                    jpg_len = len(data) - 16
-                    print(f"[投屏帧] {agent.alias or agent.device_id}: {w_pt}x{h_pt}pt mode={mode} jpeg={jpg_len}B")
+                    _, _mode, w_pt, h_pt = struct.unpack("!BBHH", data[4:10])
+                    if w_pt > 0 and h_pt > 0:
+                        agent.screen_w_pt = w_pt
+                        agent.screen_h_pt = h_pt
+                    agent.latest_jpeg = data[16:]
+                    agent.latest_jpeg_ts = time.time()
                 continue
             if opcode == 0x1:
                 msg = json.loads(data.decode("utf-8"))
@@ -339,14 +941,23 @@ async def handle_client(
                     agent.device_id = _sanitize_log_str(payload.get("deviceId") or msg.get("deviceId") or peer, 80)
                     agent.alias = _sanitize_log_str(payload.get("alias") or agent.device_id, 64)
                     agent.info = payload
+                    if payload.get("widthPt"):
+                        agent.screen_w_pt = int(payload.get("widthPt") or 375)
+                    if payload.get("heightPt"):
+                        agent.screen_h_pt = int(payload.get("heightPt") or 667)
                     AGENTS[agent.device_id] = agent
                     hp = payload.get("health") or {}
+                    _push_global_log(agent.device_id, agent.alias, "INFO", "", f"设备已上线 ({hp.get('modelName') or payload.get('machine')} iOS {payload.get('systemVersion')})")
                     print(
                         f"\n✅ [设备上线] {agent.alias} ({agent.device_id}) | "
                         f"{_sanitize_log_str(hp.get('modelName') or payload.get('machine'), 48)} iOS {_sanitize_log_str(payload.get('systemVersion'), 24)} | "
                         f"内存={_sanitize_log_str(hp.get('footprintMB'), 16)}MB 电量={_sanitize_log_str(hp.get('battery'), 16)}% | IP={_sanitize_log_str(payload.get('wifiIP'), 48)}"
                     )
                 elif mtype == "agent.heartbeat":
+                    agent.heartbeat = payload
+                    if not payload.get("waitingHuman"):
+                        agent.waiting_human = False
+                        agent.human_reason = ""
                     hp = payload.get("health") or {}
                     print(
                         f"💓 [心跳] {agent.alias}: 运行中={bool(payload.get('jsRunning'))} "
@@ -354,12 +965,30 @@ async def handle_client(
                     )
                 elif mtype == "log.batch":
                     for item in (payload.get("items") or [])[:200]:
-                        print(
-                            f"📜 [{agent.alias}] [{_sanitize_log_str(item.get('ts'), 24)}] "
-                            f"[{_sanitize_log_str(item.get('level'), 12)}] {_sanitize_log_str(item.get('msg'), 500)}"
-                        )
+                        lv = _sanitize_log_str(item.get("level"), 12)
+                        ts_str = _sanitize_log_str(item.get("ts"), 24)
+                        m_str = _sanitize_log_str(item.get("msg"), 500)
+                        _push_global_log(agent.device_id, agent.alias, lv, ts_str, m_str)
+                        print(f"📜 [{agent.alias}] [{ts_str}] [{lv}] {m_str}")
                 elif mtype == "human.required":
-                    print(f"⚠️ [人工接管请求] {agent.alias}: 原因={_sanitize_log_str(payload.get('reason'), 160)} (输入 `resume` 放行)")
+                    reason_str = _sanitize_log_str(payload.get("reason"), 160)
+                    agent.waiting_human = True
+                    agent.human_reason = reason_str
+                    shot_b64 = payload.get("screenshotBase64")
+                    if isinstance(shot_b64, str) and len(shot_b64) >= 16:
+                        try:
+                            agent.latest_jpeg = base64.b64decode(shot_b64)
+                            agent.latest_jpeg_ts = time.time()
+                        except Exception:
+                            pass
+                    _push_global_log(agent.device_id, agent.alias, "WARN", "", f"⚠️ 请求人工过验证: {reason_str}")
+                    print(f"⚠️ [人工接管请求] {agent.alias}: 原因={reason_str} (打开 http://127.0.0.1:9100/admin 网页远程代滑，或输入 `resume` 放行)")
+                elif mtype == "cmd.result":
+                    ok_flag = payload.get("ok")
+                    res_txt = str(payload.get("result") if ok_flag else payload.get("error") or "")
+                    agent.last_eval_result = _sanitize_log_str(res_txt, 600)
+                    _push_global_log(agent.device_id, agent.alias, "JS", "", f"Eval 结果: {agent.last_eval_result}")
+                    print(f"📩 [{agent.alias}] Eval 结果: {agent.last_eval_result}")
                 else:
                     print(f"📩 [{agent.alias or peer}] {mtype}: {_sanitize_log_str(json.dumps(payload, ensure_ascii=False), 240)}")
     except (asyncio.IncompleteReadError, asyncio.TimeoutError, asyncio.LimitOverrunError, ConnectionResetError):
@@ -666,7 +1295,8 @@ async def main_async(
     pkgs = list_hosted_packages(packages_dir)
     auth_desc = "已启用 Token 鉴权保护" if auth_token else "开放模式 (公网部署建议加 --token <口令>)"
     print("==========================================================================")
-    print(f" ☁️ iAutoJS v0.5.0 脚本包编号下载 & 云控 & 无线自激活反射服务器已启动！")
+    print(f" ☁️ iAutoJS v0.6.0 脚本包编号下载 & 可视化群控大屏 & 无线自激活服务器已启动！")
+    print(f" 🖥️ 网页可视化群控大屏 : http://127.0.0.1:{port}/admin  (投屏墙 / 批量群发 / 远程过滑块)")
     print(f" 📦 手机输编号下载地址 : http://<服务器IP>:{port}  (托管目录: {packages_dir}, 现有 {len(pkgs)} 个包)")
     print(f" 🔗 手机群控 WebSocket : ws://<服务器IP>:{port}/ws/v1/agent")
     print(f" 🔒 服务端访问鉴权模式 : {auth_desc}")

@@ -60,6 +60,19 @@
 		<string>_remotepairing-pairable-host._tcp</string>
 		<string>_iautoprobe._tcp</string>
 	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.iautojs.urlscheme</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>iautojs</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

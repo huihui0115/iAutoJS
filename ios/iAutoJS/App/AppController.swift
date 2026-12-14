@@ -1,7 +1,7 @@
 //
 //  AppController.swift
-//  iAutoJS v0.5.0 应用核心协调器
-//  （冷启动全自动无感自激活、加密脚本包运行、跨 App 手机弹窗 Toast、四重保活、内存自愈、本地 Web Studio 与自建云控底座）
+//  iAutoJS v0.6.0 应用核心协调器
+//  （冷启动全自动无感自激活、URL Scheme 快捷指令唤醒、双击音量键急停、每日多时段定时调度、加密脚本包运行、跨 App Toast、四重保活与云控底座）
 //
 
 import Combine
@@ -17,6 +17,12 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
     @Published var autoKeepAliveWhenRunning: Bool = true
     @Published var loopIntervalSeconds: Int = 0
     @Published private(set) var isLoopingEnabled: Bool = false
+    @Published var dailyScheduleTimesText: String = UserDefaults.standard.string(forKey: "iauto.daily.schedule.times") ?? "09:00, 14:30, 21:00" {
+        didSet {
+            UserDefaults.standard.set(dailyScheduleTimesText, forKey: "iauto.daily.schedule.times")
+        }
+    }
+    @Published private(set) var isDailyScheduleEnabled: Bool = false
     @Published var inAppToastText: String? = nil
 
     let jsRuntime = JSRuntime(driver: InactiveProbeDriver())
@@ -29,6 +35,9 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
     private(set) var localServer: LocalServer!
 
     private var loopTimer: DispatchSourceTimer?
+    private var dailyScheduleTimer: DispatchSourceTimer?
+    private var lastTriggeredScheduleSlot: String = ""
+    private var pendingReadyRunToken: UUID?
     private var toastDismissWorkItem: DispatchWorkItem?
     private var notificationAuthRequested = false
     private var cancellables = Set<AnyCancellable>()
@@ -60,6 +69,10 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         }
         self.keepAliveManager.onStopScriptRequested = { [weak self] in
             self?.stopAllExecution()
+        }
+        self.keepAliveManager.onVolumeEmergencyStopRequested = { [weak self] in
+            self?.stopAllExecution()
+            self?.showToast(message: "⛔ 已通过双击音量键紧急停止脚本", banner: true, durationMs: 3200)
         }
 
         // 转发子模块状态变更以驱动顶层视图刷新
@@ -101,10 +114,15 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
             self?.attemptAutoSelfActivationOnLaunch()
         }
+
+        if UserDefaults.standard.bool(forKey: "iauto.daily.schedule.enabled") {
+            setDailyScheduleEnabled(true)
+        }
     }
 
     deinit {
         loopTimer?.cancel()
+        dailyScheduleTimer?.cancel()
     }
 
     /// 冷启动检测到本机已有配对凭证时，自动静默执行本机自激活，无需用户再次点激活按钮
@@ -205,8 +223,8 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         let fgBundleId = (fgInfo["bundleId"] as? String) ?? ""
 
         return [
-            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0",
-            "buildNumber": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "19",
+            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0",
+            "buildNumber": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "20",
             "bundleId": Bundle.main.bundleIdentifier ?? "",
             "pid": Int(SelfRunnerBridge.currentProcessID()),
             "model": snap.model,
@@ -233,6 +251,9 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
             "packageServerURL": packageStore.packageServerBaseURL,
             "keepAliveActive": keepAliveManager.isBackgroundAudioActive,
             "locationKeepAliveActive": keepAliveManager.isLocationKeepAliveActive,
+            "volumeEmergencyStopEnabled": keepAliveManager.volumeEmergencyStopEnabled,
+            "dailyScheduleEnabled": isDailyScheduleEnabled,
+            "dailyScheduleTimes": Self.parseNormalizedScheduleTimes(dailyScheduleTimesText),
             "pipActive": keepAliveManager.isPiPActive,
             "pipStatus": keepAliveManager.statusBanner,
             "foregroundApp": fgBundleId,
@@ -388,9 +409,193 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
     }
 
     func stopAllExecution() {
+        pendingReadyRunToken = nil
         stopLoopTimerOnly()
         cloudAgent.resumeHumanIntervention(approved: false)
         jsRuntime.stop()
+    }
+
+    // MARK: - URL Scheme (iautojs://) 快捷指令无人值守唤醒与每日多时段定时调度
+
+    static func parseNormalizedScheduleTimes(_ raw: String) -> [String] {
+        let normalizedSep = raw
+            .replacingOccurrences(of: "，", with: ",")
+            .replacingOccurrences(of: ";", with: ",")
+            .replacingOccurrences(of: "；", with: ",")
+            .replacingOccurrences(of: "\n", with: ",")
+        var out: [String] = []
+        for token in normalizedSep.split(separator: ",") {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "：", with: ":")
+            let parts = trimmed.split(separator: ":")
+            guard parts.count == 2,
+                  let hh = Int(parts[0]),
+                  let mm = Int(parts[1]),
+                  (0...23).contains(hh),
+                  (0...59).contains(mm) else {
+                continue
+            }
+            let slot = String(format: "%02d:%02d", hh, mm)
+            if !out.contains(slot) {
+                out.append(slot)
+            }
+        }
+        return out
+    }
+
+    func setDailyScheduleEnabled(_ enabled: Bool) {
+        dailyScheduleTimer?.cancel()
+        dailyScheduleTimer = nil
+        UserDefaults.standard.set(enabled, forKey: "iauto.daily.schedule.enabled")
+        DispatchQueue.main.async {
+            self.isDailyScheduleEnabled = enabled
+        }
+        guard enabled else {
+            LogStore.shared.info("已关闭每日定时自动开跑任务")
+            return
+        }
+        if !keepAliveManager.isBackgroundAudioActive {
+            keepAliveManager.setBackgroundAudioEnabled(true)
+        }
+        let slots = Self.parseNormalizedScheduleTimes(dailyScheduleTimesText)
+        LogStore.shared.info("已开启每日定时任务，设定时刻: \(slots.isEmpty ? "(未配置有效 HH:mm)" : slots.joined(separator: ", "))")
+
+        let fmtDayMin = DateFormatter()
+        fmtDayMin.locale = Locale(identifier: "en_US_POSIX")
+        fmtDayMin.dateFormat = "yyyy-MM-dd HH:mm"
+        let fmtHHMM = DateFormatter()
+        fmtHHMM.locale = Locale(identifier: "en_US_POSIX")
+        fmtHHMM.dateFormat = "HH:mm"
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 2.0, repeating: .seconds(15))
+        timer.setEventHandler { [weak self] in
+            guard let self = self, !self.jsRuntime.isRunning else { return }
+            let currentSlots = Self.parseNormalizedScheduleTimes(self.dailyScheduleTimesText)
+            guard !currentSlots.isEmpty else { return }
+            let now = Date()
+            let hhmm = fmtHHMM.string(from: now)
+            guard currentSlots.contains(hhmm) else { return }
+            let uniqueKey = fmtDayMin.string(from: now)
+            guard self.lastTriggeredScheduleSlot != uniqueKey else { return }
+            self.lastTriggeredScheduleSlot = uniqueKey
+
+            let targetCode = self.packageStore.selectedPackageCode.isEmpty
+                ? (self.packageStore.packagesSnapshot().first?.code ?? "")
+                : self.packageStore.selectedPackageCode
+            if !targetCode.isEmpty {
+                LogStore.shared.info("⏰ 命中每日定时时刻 [\(hhmm)]，正在自动启动脚本包 #\(targetCode)...")
+                self.launchPackageWhenDriverReady(code: targetCode, allowDownloadIfMissing: false)
+            } else if let script = self.scriptStore.selectedScript {
+                LogStore.shared.info("⏰ 命中每日定时时刻 [\(hhmm)]，正在自动启动脚本 \(script.name)...")
+                _ = self.runScript(code: script.code, name: script.name)
+            }
+        }
+        timer.resume()
+        dailyScheduleTimer = timer
+    }
+
+    /// 供 URL Scheme / 定时调度调用：若 App 刚被系统快捷指令从冷启动拉起（驱动尚在自激活），自动等待自激活完成后无缝启动脚本包
+    func launchPackageWhenDriverReady(code: String, allowDownloadIfMissing: Bool = true, forceUpdate: Bool = false) {
+        let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanCode.isEmpty else { return }
+        let token = UUID()
+        pendingReadyRunToken = token
+
+        if !jsRuntime.driver.isActive {
+            attemptAutoSelfActivationOnLaunch()
+        }
+
+        let executeLaunch: () -> Void = { [weak self] in
+            guard let self = self, self.pendingReadyRunToken == token else { return }
+            let hasInstalled = self.packageStore.packagesSnapshot().contains { $0.code == cleanCode }
+            if forceUpdate || (!hasInstalled && allowDownloadIfMissing) {
+                LogStore.shared.info("正在从服务器自动拉取脚本包 #\(cleanCode)...")
+                self.packageStore.downloadAndInstallPackage(byCode: cleanCode) { [weak self] res in
+                    guard let self = self, self.pendingReadyRunToken == token else { return }
+                    switch res {
+                    case .success:
+                        let (ok, err) = self.runInstalledPackage(code: cleanCode)
+                        if ok {
+                            self.showToast(message: "🚀 已自动下载并启动 #\(cleanCode)", banner: true)
+                        } else if let err = err {
+                            self.showToast(message: "启动 #\(cleanCode) 失败: \(err)", banner: true)
+                        }
+                    case .failure(let err):
+                        if hasInstalled {
+                            _ = self.runInstalledPackage(code: cleanCode)
+                        } else {
+                            self.showToast(message: "下载 #\(cleanCode) 失败: \(err.localizedDescription)", banner: true)
+                        }
+                    }
+                }
+            } else {
+                let (ok, err) = self.runInstalledPackage(code: cleanCode)
+                if ok {
+                    self.showToast(message: "🚀 已自动启动脚本包 #\(cleanCode)", banner: true)
+                } else if let err = err {
+                    self.showToast(message: "启动 #\(cleanCode) 失败: \(err)", banner: true)
+                }
+            }
+        }
+
+        if jsRuntime.driver.isActive {
+            executeLaunch()
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let deadline = Date().addingTimeInterval(22.0)
+            while Date() < deadline {
+                guard let self = self, self.pendingReadyRunToken == token else { return }
+                if self.jsRuntime.driver.isActive {
+                    DispatchQueue.main.async { executeLaunch() }
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.35)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.pendingReadyRunToken == token else { return }
+                LogStore.shared.warn("等待驱动自激活超时，尝试直接启动脚本包 #\(cleanCode)")
+                executeLaunch()
+            }
+        }
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "iautojs" else { return }
+        let action = (url.host ?? "").lowercased()
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        var queryMap: [String: String] = [:]
+        for item in comps?.queryItems ?? [] {
+            queryMap[item.name.lowercased()] = item.value ?? ""
+        }
+        LogStore.shared.info("收到外部 URL Scheme 指令: \(url.absoluteString)")
+
+        switch action {
+        case "stop":
+            stopAllExecution()
+            showToast(message: "⛔ 已通过快捷指令停止脚本", banner: true)
+        case "activate":
+            pairingController.startOnDeviceSelfActivation(silentAuto: false)
+            showToast(message: "⚡ 正在执行本机驱动自激活...", banner: false)
+        case "run":
+            let pathCode = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            let code = !(queryMap["code"] ?? "").isEmpty
+                ? (queryMap["code"] ?? "")
+                : (!pathCode.isEmpty ? pathCode : packageStore.selectedPackageCode)
+            let forceUpdate = (queryMap["update"] == "1" || queryMap["update"] == "true")
+            if code.isEmpty {
+                showToast(message: "⚠️ URL 未指定脚本编号 (示例: iautojs://run?code=1001)", banner: false)
+                return
+            }
+            if jsRuntime.isRunning {
+                stopAllExecution()
+            }
+            launchPackageWhenDriverReady(code: code, allowDownloadIfMissing: true, forceUpdate: forceUpdate)
+        default:
+            break
+        }
     }
 
     // MARK: - 引擎激活与底层探针

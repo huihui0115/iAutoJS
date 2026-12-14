@@ -56,8 +56,15 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         }
     }
     @Published private(set) var statusBanner: String = "待命"
+    /// 跨 App 运行脚本时连续按 2 下物理音量键毫秒级紧急刹停脚本（默认开启，防抢屏）
+    @Published var volumeEmergencyStopEnabled: Bool = (UserDefaults.standard.object(forKey: "iauto.volume.emergency.stop") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(volumeEmergencyStopEnabled, forKey: "iauto.volume.emergency.stop")
+        }
+    }
 
     var onStopScriptRequested: (() -> Void)?
+    var onVolumeEmergencyStopRequested: (() -> Void)?
     var isScriptRunningProvider: (() -> Bool)?
 
     private let stateLock = NSLock()
@@ -69,6 +76,9 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     private var audioWatchdogTimer: DispatchSourceTimer?
     private var locationManager: CLLocationManager?
     private var transientBgTask: UIBackgroundTaskIdentifier = .invalid
+    private var volumeObservation: NSKeyValueObservation?
+    private var lastVolumePressUptime: TimeInterval = 0
+    private var ignoreVolumeUntilUptime: TimeInterval = 0
 
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
@@ -104,13 +114,72 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             name: UIApplication.didEnterBackgroundNotification,
             object: nil
         )
+        nc.addObserver(
+            self,
+            selector: #selector(handleAudioRouteChange(_:)),
+            name: AVAudioSession.routeChangeNotification,
+            object: nil
+        )
+        setupVolumeEmergencyStopObserver()
     }
 
     deinit {
+        volumeObservation?.invalidate()
         renderTimer?.cancel()
         audioWatchdogTimer?.cancel()
         endTransientBackgroundShield()
         NotificationCenter.default.removeObserver(self)
+    }
+
+    private func setupVolumeEmergencyStopObserver() {
+        let session = AVAudioSession.sharedInstance()
+        volumeObservation = session.observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
+            guard let self = self,
+                  self.volumeEmergencyStopEnabled,
+                  let oldVal = change.oldValue,
+                  let newVal = change.newValue,
+                  abs(newVal - oldVal) >= 0.008 else {
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            self.stateLock.lock()
+            let ignoreUntil = self.ignoreVolumeUntilUptime
+            let prevPress = self.lastVolumePressUptime
+            if now < ignoreUntil {
+                self.stateLock.unlock()
+                return
+            }
+            guard self.isScriptRunningProvider?() == true else {
+                self.lastVolumePressUptime = 0
+                self.stateLock.unlock()
+                return
+            }
+            let delta = now - prevPress
+            if prevPress > 0 && delta >= 0.04 && delta <= 1.45 {
+                self.lastVolumePressUptime = 0
+                self.ignoreVolumeUntilUptime = now + 1.0
+                self.stateLock.unlock()
+                LogStore.shared.warn("⛔ 检测到连续双击物理音量键，正在紧急刹停运行中脚本！")
+                DispatchQueue.main.async { [weak self] in
+                    if let cb = self?.onVolumeEmergencyStopRequested {
+                        cb()
+                    } else {
+                        self?.onStopScriptRequested?()
+                    }
+                }
+            } else {
+                self.lastVolumePressUptime = now
+                self.stateLock.unlock()
+            }
+        }
+    }
+
+    @objc private func handleAudioRouteChange(_ notification: Notification) {
+        // 插拔耳机或蓝牙断开引起系统自动恢复默认音量时屏蔽 1.5s，绝不误触发急停
+        stateLock.lock()
+        ignoreVolumeUntilUptime = max(ignoreVolumeUntilUptime, ProcessInfo.processInfo.systemUptime + 1.5)
+        lastVolumePressUptime = 0
+        stateLock.unlock()
     }
 
     // MARK: - 第一重 & 第三重：微幅无声混音 + 2.5s 自动巡检复活 + 瞬态后台接力护盾
@@ -156,6 +225,9 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     private func configureAudioSession() -> Bool {
         let session = AVAudioSession.sharedInstance()
         do {
+            stateLock.lock()
+            ignoreVolumeUntilUptime = max(ignoreVolumeUntilUptime, ProcessInfo.processInfo.systemUptime + 0.8)
+            stateLock.unlock()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
             return true

@@ -527,6 +527,21 @@ final class LocalServer: ObservableObject {
             ).map { $0.toDictionary() }
             let costMs = Int(Date().timeIntervalSince(t0) * 1000)
             sendJSON(connection: connection, object: ["ok": true, "costMs": costMs, "count": hits.count, "matches": hits])
+        case ("POST", "/api/vision/slider-gap"):
+            var region: NodeRect?
+            if let arr = jsonBody?["region"] as? [NSNumber], arr.count >= 4 {
+                region = NodeRect(x: arr[0].doubleValue, y: arr[1].doubleValue, width: arr[2].doubleValue, height: arr[3].doubleValue)
+            }
+            let skipLeft = (jsonBody?["skipLeftRatio"] as? NSNumber)?.doubleValue ?? 0.24
+            let boxSize = (jsonBody?["boxSize"] as? NSNumber)?.intValue ?? 0
+            let t0 = Date()
+            let gap = VisionEngine.detectSliderGap(regionPt: region, skipLeftRatio: skipLeft, expectedBoxSizePt: boxSize)
+            let costMs = Int(Date().timeIntervalSince(t0) * 1000)
+            var resp: [String: Any] = ["ok": gap != nil, "costMs": costMs]
+            if let gap = gap {
+                resp["gap"] = gap
+            }
+            sendJSON(connection: connection, object: resp)
 
         // 远程触控、输入与应用控制
         case ("POST", "/api/action/tap"):
@@ -1379,17 +1394,42 @@ final class LocalServer: ObservableObject {
             <div style="display:flex;gap:8px;align-items:center;font-size:11.5px;flex-wrap:wrap;">
               <label style="cursor:pointer;"><input type="checkbox" id="chkRelCoord" checked onchange="rebuildGestureCode()" />使用屏幕比例自适应 (<code>device.width * ...</code>)</label>
               <select id="selGestureAction" onchange="rebuildGestureCode()">
-                <option value="auto">自动 (点选=click / 拖动=swipe)</option>
+                <option value="auto">自动拟人 (点选=humanTap / 拖动=humanSwipe)</option>
+                <option value="raw">基础直线 (click / swipe)</option>
                 <option value="doubleTap">双击点赞 doubleTap</option>
                 <option value="longClick">长按 longClick</option>
                 <option value="dragSlider">拟人过滑块验证 dragSlider</option>
               </select>
             </div>
-            <textarea class="code-box" id="gestureCodeBox" spellcheck="false">// 在左屏任意点击或拖拽滑动，自动生成比例自适应坐标代码</textarea>
+            <textarea class="code-box" id="gestureCodeBox" spellcheck="false">// 在左屏任意点击或拖拽滑动，自动生成比例自适应拟人代码</textarea>
             <div class="btn-bar">
               <button class="ok xs" onclick="execGeneratedCodeNow('gestureCodeBox')">▶ 真机重放</button>
               <button class="xs" id="btnCopyGes" onclick="copyCodeFrom('gestureCodeBox', 'btnCopyGes')">📋 复制代码</button>
               <button class="sec xs" onclick="insertCodeFrom('gestureCodeBox')">⤵ 插入脚本</button>
+              <button class="sec xs" onclick="testSliderGapOnDevice()" title="可先框选拼图背景框再点此实测缺口坐标">🧩 识别滑块缺口</button>
+              <span id="sliderGapRes" style="font-size:11px;color:#58a6ff;"></span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="sec-title">
+              <span>🎬 智能语义动作连续录制器 (优先生成节点选择器 + 贝塞尔滑动 + 随机延迟)</span>
+              <div style="display:flex;gap:5px;align-items:center;">
+                <span id="recStepBadge" class="badge">0 步</span>
+                <button class="xs danger" id="btnToggleRec" onclick="toggleSmartRecording()">🔴 开始录制</button>
+              </div>
+            </div>
+            <div style="display:flex;gap:10px;align-items:center;font-size:11.5px;flex-wrap:wrap;color:var(--sub);">
+              <label style="cursor:pointer;"><input type="checkbox" id="chkRecSemantic" checked />优先反查唯一节点 (<code>id/text</code>)</label>
+              <label style="cursor:pointer;"><input type="checkbox" id="chkRecDelay" checked />自动插入拟人随机停顿</label>
+            </div>
+            <textarea class="code-box" id="recCodeBox" style="min-height:92px;" spellcheck="false">// 点击『🔴 开始录制』后在左侧真机画面直接操作手机，自动录制成防风控 JS 脚本...</textarea>
+            <div class="btn-bar">
+              <button class="ok xs" onclick="execGeneratedCodeNow('recCodeBox')">▶ 真机回放全部</button>
+              <button class="xs" id="btnCopyRec" onclick="copyCodeFrom('recCodeBox', 'btnCopyRec')">📋 复制整段</button>
+              <button class="sec xs" onclick="insertCodeFrom('recCodeBox')">⤵ 插入编辑器</button>
+              <button class="sec xs" onclick="undoLastRecordedStep()">↶ 撤销一步</button>
+              <button class="sec xs" onclick="clearRecordedSteps()">🗑 清空</button>
             </div>
           </div>
         </div>
@@ -1455,6 +1495,10 @@ final class LocalServer: ObservableObject {
     let ocrItems = [];
     let selectedOcrItem = null;
     let lastGesture = { type: 'tap', x1: 180, y1: 350, x2: 180, y2: 350, durationMs: 320 };
+    let sliderGapMarker = null; // { gapLeftX, gapTopY, boxWidth, boxHeight, x, y, confidence }
+    let isSmartRecording = false;
+    let recordedLines = [];
+    let lastRecordActionTs = 0;
 
     let liveTimer = null;
     let scriptsList = [];
@@ -1610,6 +1654,7 @@ final class LocalServer: ObservableObject {
     async function refreshSnapshotAndTree() {
       imageMatches = [];
       colorHitMarker = null;
+      sliderGapMarker = null;
       if (!deviceStatus.loaded) await fetchStatus();
       await Promise.all([refreshScreenshotOnly(), fetchNodes()]);
       syncCanvasSize();
@@ -1711,13 +1756,34 @@ final class LocalServer: ObservableObject {
         }
       }
 
-      // 3. 找图匹配框
+      // 3. 找图匹配框与滑块缺口识别定位框
       for (const m of imageMatches) {
         ctx.strokeStyle = '#ff7b72';
         ctx.fillStyle = 'rgba(255,123,114,0.20)';
         ctx.lineWidth = 2;
         ctx.fillRect(m.x * sx, m.y * sy, m.width * sx, m.height * sy);
         ctx.strokeRect(m.x * sx, m.y * sy, m.width * sx, m.height * sy);
+      }
+      if (sliderGapMarker) {
+        const g = sliderGapMarker;
+        const gx = g.gapLeftX * sx, gy = g.gapTopY * sy;
+        const gw = (g.boxWidth || 44) * sx, gh = (g.boxHeight || 44) * sy;
+        ctx.save();
+        ctx.strokeStyle = '#39d353';
+        ctx.fillStyle = 'rgba(57,211,83,0.18)';
+        ctx.lineWidth = 2.2;
+        ctx.fillRect(gx, gy, gw, gh);
+        ctx.strokeRect(gx, gy, gw, gh);
+        ctx.beginPath();
+        ctx.strokeStyle = '#58a6ff';
+        ctx.setLineDash([4, 3]);
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, cvs.height);
+        ctx.stroke();
+        ctx.fillStyle = '#58a6ff';
+        ctx.font = 'bold 11px Consolas,monospace';
+        ctx.fillText(`缺口 X=${g.gapLeftX}`, Math.max(4, gx + 4), Math.max(14, gy - 4));
+        ctx.restore();
       }
 
       // 4. 多点取色特征点与找色命中十字靶心
@@ -1874,20 +1940,26 @@ final class LocalServer: ObservableObject {
           const dur = Math.min(800, Math.max(220, dt));
           lastGesture = { type: 'swipe', x1, y1, x2, y2, durationMs: dur };
           rebuildGestureCode();
+          if (isSmartRecording) recordSwipeStep(x1, y1, x2, y2, dur);
           await fetch('/api/action/swipe', {
             method:'POST', headers:{'Content-Type':'application/json'},
             body: JSON.stringify({ x1, y1, x2, y2, durationMs: dur })
           });
         } else {
           const dur = dt > 450 ? dt : 45;
+          const hitNodeBeforeTap = isSmartRecording ? hitTestSmallestNode({ x: x2, y: y2 }) : null;
           lastGesture = { type: dur > 450 ? 'long' : 'tap', x1: x2, y1: y2, x2, y2, durationMs: dur };
           rebuildGestureCode();
+          if (isSmartRecording) recordTapStep(x2, y2, dur, hitNodeBeforeTap);
           await fetch('/api/action/tap', {
             method:'POST', headers:{'Content-Type':'application/json'},
             body: JSON.stringify({ x: x2, y: y2, durationMs: dur })
           });
         }
-        setTimeout(refreshScreenshotOnly, 360);
+        setTimeout(() => {
+          if (isSmartRecording) refreshSnapshotAndTree();
+          else refreshScreenshotOnly();
+        }, isSmartRecording ? 560 : 360);
       }
       dragStart = null;
     });
@@ -2717,7 +2789,7 @@ final class LocalServer: ObservableObject {
 
       if (mode === 'doubleTap') {
         box.value = `doubleTap(${fmtCoord(g.x2, g.y2, rel)});`;
-      } else if (mode === 'longClick' || (mode === 'auto' && g.type === 'long')) {
+      } else if (mode === 'longClick' || ((mode === 'auto' || mode === 'raw') && g.type === 'long')) {
         box.value = `longClick(${fmtCoord(g.x2, g.y2, rel)}, ${Math.max(600, g.durationMs)});`;
       } else if (mode === 'dragSlider') {
         const dist = Math.max(40, Math.round(g.x2 - g.x1));
@@ -2725,10 +2797,150 @@ final class LocalServer: ObservableObject {
         const distExpr = rel ? `device.width * ${(dist / logical.w).toFixed(3)}` : `${dist}`;
         box.value = `dragSlider(${fmtCoord(g.x1, g.y1, rel)}, ${distExpr});`;
       } else if (g.type === 'swipe') {
-        box.value = `swipe(${fmtCoord(g.x1, g.y1, rel)}, ${fmtCoord(g.x2, g.y2, rel)}, ${g.durationMs});`;
+        box.value = (mode === 'raw')
+          ? `swipe(${fmtCoord(g.x1, g.y1, rel)}, ${fmtCoord(g.x2, g.y2, rel)}, ${g.durationMs});`
+          : `humanSwipe(${fmtCoord(g.x1, g.y1, rel)}, ${fmtCoord(g.x2, g.y2, rel)}, ${g.durationMs});`;
       } else {
-        box.value = `click(${fmtCoord(g.x2, g.y2, rel)});`;
+        box.value = (mode === 'raw')
+          ? `click(${fmtCoord(g.x2, g.y2, rel)});`
+          : `humanTap(${fmtCoord(g.x2, g.y2, rel)});`;
       }
+    }
+
+    async function testSliderGapOnDevice() {
+      const resEl = document.getElementById('sliderGapRes');
+      resEl.textContent = '识别中...';
+      const payload = {};
+      if (roiRect && roiRect.w >= 60 && roiRect.h >= 36) {
+        payload.region = [roiRect.x, roiRect.y, roiRect.w, roiRect.h];
+      }
+      try {
+        const r = await fetch('/api/vision/slider-gap', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload)
+        }).then(x => x.json());
+        if (r.ok && r.gap) {
+          sliderGapMarker = r.gap;
+          resEl.style.color = 'var(--ok)';
+          resEl.textContent = `✅ 缺口左缘 X=${r.gap.gapLeftX} 中心(${r.gap.x},${r.gap.y}) 置信=${Math.round(r.gap.confidence*100)}% · ${r.costMs}ms`;
+          const regCode = payload.region ? `[${payload.region.join(', ')}]` : 'null';
+          document.getElementById('gestureCodeBox').value =
+            `const gap = findSliderGap(${regCode === 'null' ? '' : regCode});\nif (gap) {\n  log("缺口位置:", gap.gapLeftX, "置信度:", gap.confidence);\n  // 或直接一键拟人过滑块: solveSlider("滑块按钮选择器或小图.png", ${regCode});\n}`;
+          drawOverlay();
+        } else {
+          sliderGapMarker = null;
+          resEl.style.color = 'var(--err)';
+          resEl.textContent = `❌ 未检出明显拼图凹槽 (${r.costMs || 0}ms)`;
+          drawOverlay();
+        }
+      } catch (_) {
+        resEl.textContent = '请求失败';
+      }
+    }
+
+    // ==================== 智能语义动作连续录制器 ====================
+    function toggleSmartRecording() {
+      isSmartRecording = !isSmartRecording;
+      const btn = document.getElementById('btnToggleRec');
+      if (isSmartRecording) {
+        lastRecordActionTs = Date.now();
+        btn.textContent = '⏹ 停止录制';
+        btn.className = 'xs ok';
+        if (activeTab !== 'ocr') switchInspectorTab('ocr');
+        setMode('control');
+        fetchNodes();
+      } else {
+        btn.textContent = '🔴 开始录制';
+        btn.className = 'xs danger';
+      }
+    }
+
+    function flushSmartRecorderBox() {
+      document.getElementById('recStepBadge').textContent = `${recordedLines.length} 步`;
+      const box = document.getElementById('recCodeBox');
+      box.value = recordedLines.length
+        ? recordedLines.join('\n')
+        : '// 点击『🔴 开始录制』后在左侧真机画面直接操作手机，自动录制成防风控 JS 脚本...';
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function maybeRecordElapsedDelay() {
+      if (!document.getElementById('chkRecDelay').checked) {
+        lastRecordActionTs = Date.now();
+        return;
+      }
+      const now = Date.now();
+      const gap = now - lastRecordActionTs;
+      lastRecordActionTs = now;
+      if (recordedLines.length > 0 && gap >= 550) {
+        const clamped = Math.min(12000, gap);
+        const lo = Math.max(350, Math.round((clamped * 0.82) / 50) * 50);
+        const hi = Math.max(lo + 250, Math.round((clamped * 1.22) / 50) * 50);
+        recordedLines.push(`sleepRandom(${lo}, ${hi});`);
+      }
+    }
+
+    function inferUniqueSemanticTargetExpr(n) {
+      if (!n || !document.getElementById('chkRecSemantic').checked) return null;
+      const visPool = allNodes.filter(x => x.visible && x.width > 0 && x.height > 0);
+      const id = (n.identifier || '').trim();
+      if (id) {
+        const idHits = visPool.filter(x => (x.identifier || '') === id);
+        if (idHits.length === 1) return `{ id: ${JSON.stringify(id)} }`;
+      }
+      const txt = (n.text || n.label || n.title || '').trim();
+      const txtLen = Array.from(txt).length;
+      if (txt && txtLen >= 1 && txtLen <= 24) {
+        const txtHits = visPool.filter(x => {
+          const t = (x.text || x.label || x.title || x.value || '').trim();
+          return t === txt || (x.label || '') === txt || (x.title || '') === txt;
+        });
+        if (txtHits.length === 1) return `{ text: ${JSON.stringify(txt)} }`;
+        if (n.type) {
+          const typedHits = txtHits.filter(x => x.type === n.type);
+          if (typedHits.length === 1) return `{ type: ${JSON.stringify(n.type)}, text: ${JSON.stringify(txt)} }`;
+        }
+      }
+      return null;
+    }
+
+    function recordTapStep(x, y, dur, hitNode) {
+      maybeRecordElapsedDelay();
+      const rel = document.getElementById('chkRelCoord').checked;
+      if (dur > 450) {
+        recordedLines.push(`longClick(${fmtCoord(x, y, rel)}, ${Math.max(600, dur)});`);
+      } else {
+        const semExpr = inferUniqueSemanticTargetExpr(hitNode);
+        if (semExpr) {
+          recordedLines.push(`humanTap(${semExpr}); // [${hitNode.type}] (${x},${y})`);
+        } else {
+          const comment = hitNode ? ` // [${hitNode.type}]` : '';
+          recordedLines.push(`humanTap(${fmtCoord(x, y, rel)});${comment}`);
+        }
+      }
+      flushSmartRecorderBox();
+    }
+
+    function recordSwipeStep(x1, y1, x2, y2, dur) {
+      maybeRecordElapsedDelay();
+      const rel = document.getElementById('chkRelCoord').checked;
+      recordedLines.push(`humanSwipe(${fmtCoord(x1, y1, rel)}, ${fmtCoord(x2, y2, rel)}, ${dur});`);
+      flushSmartRecorderBox();
+    }
+
+    function undoLastRecordedStep() {
+      if (!recordedLines.length) return;
+      recordedLines.pop();
+      if (recordedLines.length && /^sleepRandom\(/.test(recordedLines[recordedLines.length - 1])) {
+        recordedLines.pop();
+      }
+      flushSmartRecorderBox();
+    }
+
+    function clearRecordedSteps() {
+      recordedLines = [];
+      lastRecordActionTs = Date.now();
+      flushSmartRecorderBox();
     }
 
     // ==================== 通用一键真机执行、复制与插入脚本 ====================
@@ -2769,16 +2981,29 @@ final class LocalServer: ObservableObject {
     }
 
     async function pressKey(key) {
+      if (isSmartRecording) {
+        maybeRecordElapsedDelay();
+        if (key === 'home') recordedLines.push('home();');
+        else if (key === 'lock') recordedLines.push('lock();');
+        else recordedLines.push(`gesture.pressKey(${JSON.stringify(key)});`);
+        flushSmartRecorderBox();
+      }
       await fetch('/api/action/key', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ key }) });
-      setTimeout(refreshScreenshotOnly, 400);
+      setTimeout(() => isSmartRecording ? refreshSnapshotAndTree() : refreshScreenshotOnly(), 450);
     }
 
     async function sendQuickText() {
       const inp = document.getElementById('quickText');
       if (!inp.value) return;
-      await fetch('/api/action/text', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ text: inp.value }) });
+      const val = inp.value;
+      if (isSmartRecording) {
+        maybeRecordElapsedDelay();
+        recordedLines.push(`humanType(${JSON.stringify(val)});`);
+        flushSmartRecorderBox();
+      }
+      await fetch('/api/action/text', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ text: val }) });
       inp.value = '';
-      setTimeout(refreshScreenshotOnly, 350);
+      setTimeout(() => isSmartRecording ? refreshSnapshotAndTree() : refreshScreenshotOnly(), 400);
     }
 
     async function loadScripts() {

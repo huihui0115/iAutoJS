@@ -1,6 +1,6 @@
 //
 //  ContentView.swift
-//  iAutoJS v0.5.0 手机端四标签工作台
+//  iAutoJS v0.6.0 手机端四标签工作台
 //  （按编号下载加密脚本包 + ui.json 原生动态参数界面 [禁止手机查看/编辑源码] + 冷启动自动自激活 + 底部安卓风悬浮 Toast，100% 兼容 iOS 15.0+）
 //
 
@@ -152,6 +152,11 @@ private struct PackageCenterTabView: View {
                     Toggle("挂机降亮度省电防烫模式", isOn: Binding(
                         get: { health.isPowerSaveEnabled },
                         set: { health.setPowerSaveMode($0) }
+                    ))
+
+                    Toggle("双击物理音量键毫秒急停（防跨App抢屏）", isOn: Binding(
+                        get: { keepAlive.volumeEmergencyStopEnabled },
+                        set: { keepAlive.volumeEmergencyStopEnabled = $0 }
                     ))
 
                     if keepAlive.isPiPSupported {
@@ -313,8 +318,40 @@ private struct PackageCenterTabView: View {
                     }
                 }
 
-                // 4. 定时循环挂机
-                Section(header: Text("⏱ 定时循环挂机 (当前选中: \(packageStore.selectedPackageCode.isEmpty ? "无" : "#" + packageStore.selectedPackageCode))")) {
+                // 4. 每日多时段定时调度、循环挂机与快捷指令 URL 联动
+                Section(
+                    header: Text("⏱ 每日定时开跑 & 快捷指令唤醒 (选中: \(packageStore.selectedPackageCode.isEmpty ? "默认首个包" : "#" + packageStore.selectedPackageCode))"),
+                    footer: Text("高阶免杀后台技巧：可在 iOS 自带『快捷指令 -> 自动化 -> 特定时间 -> 打开 URL』填入上方复制的 iautojs://run?code=编号，即使 App 被杀后台也能到点自动唤醒、自激活并开跑脚本！")
+                ) {
+                    Toggle("开启每日多时段定时开跑", isOn: Binding(
+                        get: { controller.isDailyScheduleEnabled },
+                        set: { controller.setDailyScheduleEnabled($0) }
+                    ))
+
+                    HStack {
+                        Image(systemName: "clock.fill")
+                            .foregroundColor(.blue)
+                        TextField("每日时刻，逗号分隔 (如 09:00, 14:30, 21:00)", text: $controller.dailyScheduleTimesText)
+                            .font(.system(size: 13, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                    }
+
+                    Button(action: {
+                        let targetCode = packageStore.selectedPackageCode.isEmpty
+                            ? (packageStore.packages.first?.code ?? "1001")
+                            : packageStore.selectedPackageCode
+                        let schemeURL = "iautojs://run?code=\(targetCode)"
+                        UIPasteboard.general.string = schemeURL
+                        controller.showToast(message: "已复制快捷指令 URL: \(schemeURL)", banner: false)
+                    }) {
+                        HStack {
+                            Image(systemName: "link.badge.plus")
+                            Text("复制 iOS 快捷指令定时唤醒链接 (iautojs://)")
+                                .font(.subheadline)
+                        }
+                    }
+
                     Button("每 30 秒自动循环运行选中脚本包") {
                         controller.startLoopingSelectedPackage(intervalSeconds: 30)
                     }
@@ -323,7 +360,7 @@ private struct PackageCenterTabView: View {
                     }
                 }
             }
-            .navigationTitle("iAutoJS v0.5.0")
+            .navigationTitle("iAutoJS v0.6.0")
             .onAppear {
                 if codeInput.isEmpty {
                     codeInput = packageStore.lastInputCode

@@ -453,10 +453,16 @@ function activate(context) {
       "iautojs.installPackedToPhone"
     ),
     new SimpleActionItem(
-      "☁️ 启动本机编号下载服务器",
-      "监听 :9100 供手机输编号下载实测",
+      "☁️ 启动本机编号下载 & 云控服",
+      "监听 :9100 供手机输编号下载与群控连接",
       "server-process",
       "iautojs.startLocalServer"
+    ),
+    new SimpleActionItem(
+      "🖥️ 打开可视化云控群控大屏",
+      "多机投屏墙 / 批量下发 / 远程过验证码 (:9100/admin)",
+      "vm-active",
+      "iautojs.openCloudAdmin"
     )
   ]);
 
@@ -709,7 +715,17 @@ function activate(context) {
       focus: true
     };
     await vscode.tasks.executeTask(task);
-    vscode.window.showInformationMessage("已启动本机脚本包服务器 (:9100)！在手机端填入 http://<电脑IP>:9100 并输入脚本编号即可下载。");
+    const act = await vscode.window.showInformationMessage(
+      "已启动本机脚本包 & 云控群控服务器 (:9100)！",
+      "打开可视化群控大屏 (:9100/admin)"
+    );
+    if (act) {
+      vscode.env.openExternal(vscode.Uri.parse("http://127.0.0.1:9100/admin"));
+    }
+  });
+
+  const cmdCloudAdmin = vscode.commands.registerCommand("iautojs.openCloudAdmin", async () => {
+    vscode.env.openExternal(vscode.Uri.parse("http://127.0.0.1:9100/admin"));
   });
 
   // 8. 打开新版左树单函数 API 开发手册
@@ -886,7 +902,7 @@ function activate(context) {
     outputChannel,
     statusItemDevice, statusItemProject, statusItemRun, statusItemPack, statusItemStop,
     cmdLoadFolder, cmdRunProject, cmdRunSmart, cmdStop, cmdPack, cmdInstallPkg,
-    cmdStartServer, cmdManual, cmdInspect, cmdWebStudio, cmdPullTemplates, cmdMenu,
+    cmdStartServer, cmdCloudAdmin, cmdManual, cmdInspect, cmdWebStudio, cmdPullTemplates, cmdMenu,
     cmdOpenFile, cmdRevealDir, cmdRefresh
   );
 }

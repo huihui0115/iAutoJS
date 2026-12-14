@@ -205,8 +205,8 @@
   <header class="navbar">
     <div class="brand-box">
       <span class="brand-logo">iA</span>
-      <span>iAutoJS 开发函数手册</span>
-      <span class="ver-pill">iOS 15 - 27 免越狱</span>
+      <span>iAutoJS v0.6.0 开发函数手册</span>
+      <span class="ver-pill">iOS 15 - 27 免越狱 · 拟人防风控</span>
     </div>
     <div class="search-box">
       <input id="filterInput" type="text" placeholder="🔍 过滤左侧函数树 (输入中文或函数名，如: VPN / 随机点击 / 相册 / 线程 / toast)..." oninput="renderTree()" />
@@ -970,6 +970,21 @@
             ],
             ret: "boolean | OCRItem[]",
             code: `setOcrLang(["en-US"]);\nsetOcrMode("fast");\nocrClick("Continue", 3000);`
+          },
+          {
+            id: "slider_qr_vision",
+            fn: "solveSlider / findSliderGap / generateQRCode",
+            cn: "自动过拼图滑块验证码与原生二维码生成",
+            tag: "v0.6 新增",
+            desc: "findSliderGap 基于 Sobel 凹槽边缘与暗影对比度在 5~10ms 内精准定位拼图滑块缺口；solveSlider 一键组合缺口测距 + 拟人过冲微回拉轨迹 + 失败自动呼叫 :9100/admin 云控大屏远程人工代滑；generateQRCode 原生生成高清二维码并可选存入相册。",
+            proto: "solveSlider(sliderTarget, puzzleRegion?, opts?)  |  findSliderGap(region?)  |  generateQRCode(text, opts?)",
+            params: [
+              ["sliderTarget", "Selector | string | [x,y]", "必填 (solveSlider)", "滑块拖动按钮的选择器、小图模板 .png 或中心坐标"],
+              ["puzzleRegion", "[x, y, w, h]", "可选", "拼图背景卡区域逻辑点坐标（不传则自动居中检测）"],
+              ["opts", "object", "可选", "{ retries: 2, offsetX: 0, fallbackHuman: true }"]
+            ],
+            ret: "{ ok, method, distance, gap } | SliderGapResult | QRCodeGenerateResult",
+            code: `// 1. 一键全自动拟人过拼图滑块（若重试未过自动推送高清截图到 :9100/admin 云控网页代滑）\nconst res = solveSlider("slider_btn.png", [24, 180, 327, 200]);\nlog("过滑块结果:", res);\n\n// 2. 生成引流二维码并自动存入系统相册\ngenerateQRCode("https://www.tiktok.com/@myshop", { path: "qr/shop.png", size: 480, saveToAlbum: true });`
           }
         ]
       },
@@ -1023,6 +1038,34 @@
             params: [],
             ret: "boolean | string | void",
             code: `tiktok.autoGuard();\ntiktok.open();\ntiktok.jumpProfile("khaby.lame");\nconst msg = spintax("{Great|Awesome} {video|clip}! {🔥|❤️|👏}");\ntiktok.comment(msg);`
+          },
+          {
+            id: "human_biometrics",
+            fn: "humanTap / humanSwipe / humanType",
+            cn: "高斯分布点击、三阶贝塞尔拇指滑动与拟人打字",
+            tag: "v0.6 防风控王炸",
+            desc: "专为 TikTok 行为生物特征风控打造：humanTap 采用 Box-Muller 二维正态分布聚焦元素中心甜点区并附带随机按压时长(38~86ms)；humanSwipe 自动生成带生理曲率与起手加速收尾阻尼的三阶贝塞尔拇指弧线（nextVideo/swipeUp 已默认启用）；humanType 按人类打字节奏分段输入，规避粘贴剪贴板风控标记。",
+            proto: "humanTap(target, opts?)  |  humanSwipe(x1, y1, x2, y2, opts?)  |  humanType(target, text, opts?)",
+            params: [
+              ["target", "Selector | 'icon.png' | [x,y]", "必填", "通吃节点选择器、小图模板路径或坐标点"],
+              ["opts", "object", "可选", "humanSwipe 支持 { durationMs, curvature }；humanType 支持 { minDelayMs: 45, maxDelayMs: 135 }"]
+            ],
+            ret: "boolean",
+            code: `// 高斯正态分布拟人点击节点或小图\nhumanTap({ id: "like_btn" });\nhumanTap("follow_icon.png");\n\n// 三阶贝塞尔拇指弧线滑动\nhumanSwipe(240, 560, 225, 160, { durationMs: 280 });\n\n// 拟人节奏逐词打字（自动展开 spintax 且安全支持 Emoji）\nhumanType("Add comment", "{Awesome|Love this} clip! {🔥|👏}");`
+          },
+          {
+            id: "storage_kv_db",
+            fn: "storage.open / get / set / incr / all",
+            cn: "多线程安全原子JSON键值持久化数据库",
+            tag: "v0.6 升级",
+            desc: "原生线程锁保护并原子落盘于 Documents/data/storage/<namespace>.json，支持直接存取 JSON 对象、数组、数字、布尔与字符串，支持命名空间隔离与 incr 原子自增计数器（记录每日已点赞数、断点续跑进度绝不丢数）。",
+            proto: "const db = storage.open('ns')  |  storage.get(k, def?)  |  storage.set(k, val)  |  storage.incr(k, delta?)",
+            params: [
+              ["namespace / key", "string", "必填", "命名空间名称或键名"],
+              ["value / def", "any", "可选", "任意可 JSON 序列化的数据（对象、数组、数字、字符串）"]
+            ],
+            ret: "any | number | boolean",
+            code: `const stats = storage.open("tiktok_daily");\nconst count = stats.incr("watched_videos", 1);\nstats.set("last_author", { handle: "@khaby.lame", ts: Date.now() });\nlog("今日累计刷视频:", count, "详情:", stats.all());`
           },
           {
             id: "flow_watcher_cloud",

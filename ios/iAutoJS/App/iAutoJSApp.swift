@@ -16,6 +16,9 @@ struct iAutoJSApp: App {
                 jsRuntime: controller.jsRuntime,
                 localServer: controller.localServer
             )
+            .onOpenURL { url in
+                controller.handleIncomingURL(url)
+            }
         }
     }
 }

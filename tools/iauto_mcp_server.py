@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v0.5.0 标准 MCP Server (stdio JSON-RPC 2.0)
+iAutoJS v0.6.0 标准 MCP Server (stdio JSON-RPC 2.0)
 兼容所有主流 AI 客户端：OpenAI Codex CLI、Claude Code、VS Code Cline/Roo Code (DeepSeek)、Cursor、Continue、Antigravity。
 同时自适应支持 newline-delimited JSON (MCP 2024-11-05+) 与分片安全的 Content-Length 帧头模式，并复用持久 USB/Wi-Fi 连接通道。
 """
@@ -23,7 +23,7 @@ from iauto_project import (
 
 SERVER_INFO = {
     "name": "iautojs-mcp",
-    "version": "0.5.0",
+    "version": "0.6.0",
 }
 
 _CLIENT_POOL: Dict[str, IAutoClient] = {}
@@ -262,6 +262,22 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "required": ["code"],
         },
     },
+    {
+        "name": "iauto_find_slider_gap",
+        "description": "Detect slider puzzle captcha notch/gap X-Y coordinates and confidence in <10ms using native Sobel groove + shadow analysis.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "region": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": "Optional [x, y, width, height] in logical points (pt) bounding the puzzle image.",
+                },
+                "skip_left_ratio": {"type": "number", "description": "Ratio of left side to skip (default 0.24)."},
+                "host": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -417,6 +433,15 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
         pkg_code = str(args.get("code", "")).strip()
         ui_cfg = args.get("ui_config") if isinstance(args.get("ui_config"), dict) else None
         return json.dumps(client.run_installed_package(pkg_code, ui_config=ui_cfg), ensure_ascii=False, indent=2)
+
+    if name == "iauto_find_slider_gap":
+        payload: Dict[str, Any] = {}
+        if isinstance(args.get("region"), list) and len(args["region"]) >= 4:
+            payload["region"] = args["region"][:4]
+        if args.get("skip_left_ratio") is not None:
+            payload["skipLeftRatio"] = float(args["skip_left_ratio"])
+        res = client.request_json("POST", "/api/vision/slider-gap", payload)
+        return json.dumps(res, ensure_ascii=False, indent=2)
 
     if name == "iauto_stop_script":
         return json.dumps(client.stop_script(), ensure_ascii=False)

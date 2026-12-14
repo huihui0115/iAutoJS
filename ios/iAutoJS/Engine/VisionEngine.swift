@@ -9,6 +9,7 @@
 
 import Accelerate
 import CoreGraphics
+import CoreImage
 import Foundation
 import UIKit
 import Vision
@@ -1817,6 +1818,242 @@ enum VisionEngine {
             hexOut.append(String(format: "%x", nibble))
         }
         return hexOut
+        }
+    }
+
+    // MARK: - 原生高清二维码生成 (generateQRCode) 与拼图滑块验证码缺口高速定位 (detectSliderGap)
+
+    static func generateQRCode(
+        text: String,
+        saveRelPath: String? = nil,
+        sizePx: Int = 360
+    ) -> [String: Any] {
+        autoreleasepool {
+            guard !text.isEmpty else {
+                return ["ok": false, "error": "二维码文本内容不能为空"]
+            }
+            let targetSize = min(max(sizePx, 96), 2048)
+            guard let filter = CIFilter(name: "CIQRCodeGenerator") else {
+                return ["ok": false, "error": "系统不支持 CIQRCodeGenerator"]
+            }
+            filter.setValue(Data(text.utf8), forKey: "inputMessage")
+            filter.setValue("M", forKey: "inputCorrectionLevel")
+            guard let outputCI = filter.outputImage else {
+                return ["ok": false, "error": "生成二维码矩阵失败"]
+            }
+            let extent = outputCI.extent.integral
+            guard extent.width > 0, extent.height > 0 else {
+                return ["ok": false, "error": "二维码尺寸异常"]
+            }
+            let scaleX = CGFloat(targetSize) / extent.width
+            let scaleY = CGFloat(targetSize) / extent.height
+            let transformed = outputCI.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+            let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
+            guard let cgImg = ciCtx.createCGImage(transformed, from: transformed.extent),
+                  let pngData = UIImage(cgImage: cgImg).pngData() else {
+                return ["ok": false, "error": "编码二维码 PNG 失败"]
+            }
+
+            let cleanRel = (saveRelPath?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "qr/latest_qr.png"
+            let finalRel = cleanRel.lowercased().hasSuffix(".png") ? cleanRel : (cleanRel + ".png")
+            guard JSFileSystemBridge.writeRawData(relativePath: finalRel, data: pngData),
+                  let savedURL = JSFileSystemBridge.resolveSafeDataURL(finalRel) else {
+                return ["ok": false, "error": "写入二维码文件失败: \(finalRel)"]
+            }
+            return [
+                "ok": true,
+                "path": finalRel,
+                "fullPath": savedURL.path,
+                "width": cgImg.width,
+                "height": cgImg.height,
+                "bytes": pngData.count
+            ]
+        }
+    }
+
+    /// 基于 1x 亮度图 Sobel 垂直凹槽边缘峰值 + 水平描边 + 内部暗影对比度三重特征，5~10ms 定位拼图滑块验证码缺口位置
+    static func detectSliderGap(
+        regionPt: NodeRect? = nil,
+        skipLeftRatio: Double = 0.24,
+        expectedBoxSizePt: Int = 0
+    ) -> [String: Any]? {
+        autoreleasepool {
+            guard let (fullCG, mapper) = captureScreenCGImage() else { return nil }
+            let screenW = mapper.screenWidthPt
+            let screenH = mapper.screenHeightPt
+            let searchRegion: NodeRect
+            if let explicit = regionPt {
+                guard !explicit.isEmpty else { return nil }
+                searchRegion = explicit
+            } else {
+                // 默认聚焦常见弹窗滑块验证码拼图主卡区域
+                searchRegion = NodeRect(
+                    x: screenW * 0.05,
+                    y: screenH * 0.20,
+                    width: screenW * 0.90,
+                    height: screenH * 0.48
+                )
+            }
+
+            let fullBoundsPx = CGRect(x: 0, y: 0, width: fullCG.width, height: fullCG.height)
+            let cropPx = CGRect(
+                x: searchRegion.x * mapper.scale,
+                y: searchRegion.y * mapper.scale,
+                width: searchRegion.width * mapper.scale,
+                height: searchRegion.height * mapper.scale
+            ).intersection(fullBoundsPx).integral
+            let rw = Int((Double(cropPx.width) / mapper.scale).rounded())
+            let rh = Int((Double(cropPx.height) / mapper.scale).rounded())
+            guard rw >= 72, rh >= 42, let croppedCG = fullCG.cropping(to: cropPx) else {
+                return nil
+            }
+
+            // 光栅化为 1x 逻辑点灰度矩阵 (0..255)
+            var rgba = [UInt8](repeating: 0, count: rw * rh * 4)
+            guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+            let bmpInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            let drawn = rgba.withUnsafeMutableBytes { ptr -> Bool in
+                guard let base = ptr.baseAddress,
+                      let ctx = CGContext(
+                          data: base,
+                          width: rw,
+                          height: rh,
+                          bitsPerComponent: 8,
+                          bytesPerRow: rw * 4,
+                          space: cs,
+                          bitmapInfo: bmpInfo
+                      ) else { return false }
+                ctx.interpolationQuality = .medium
+                ctx.draw(croppedCG, in: CGRect(x: 0, y: 0, width: rw, height: rh))
+                return true
+            }
+            guard drawn else { return nil }
+
+            var luma = [Float](repeating: 0, count: rw * rh)
+            for i in 0..<(rw * rh) {
+                let off = i * 4
+                luma[i] = Float(rgba[off]) * 0.299 + Float(rgba[off + 1]) * 0.587 + Float(rgba[off + 2]) * 0.114
+            }
+
+            let boxSize: Int
+            if expectedBoxSizePt >= 24 && expectedBoxSizePt <= min(rw / 2, rh - 6) {
+                boxSize = expectedBoxSizePt
+            } else {
+                boxSize = min(max(36, Int((Double(min(rw, rh)) * 0.24).rounded())), 56)
+            }
+            let safeRatio = min(max(skipLeftRatio, 0.10), 0.65)
+            let startX = max(boxSize / 2 + 8, Int((Double(rw) * safeRatio).rounded()))
+            let endX = rw - boxSize - 4
+            let startY = 4
+            let endY = rh - boxSize - 4
+            guard startX < endX, startY < endY else { return nil }
+
+            // 预计算水平梯度 |Gx| 与垂直梯度 |Gy|
+            var gxAbs = [Float](repeating: 0, count: rw * rh)
+            var gyAbs = [Float](repeating: 0, count: rw * rh)
+            for y in 1..<(rh - 1) {
+                let rowOff = y * rw
+                for x in 1..<(rw - 1) {
+                    let idx = rowOff + x
+                    gxAbs[idx] = abs(luma[idx + 1] - luma[idx - 1])
+                    gyAbs[idx] = abs(luma[idx + rw] - luma[idx - rw])
+                }
+            }
+
+            var bestScore: Float = -1.0
+            var secondClusterScore: Float = 0.0
+            var bestX = startX
+            var bestY = startY
+
+            // 扫描每个候选滑块凹槽框 (x, y, boxSize, boxSize)
+            var colBestScores = [Float](repeating: 0, count: rw)
+            for x in startX...endX {
+                let xRight = x + boxSize - 1
+                var colMax: Float = 0
+                for y in stride(from: startY, through: endY, by: 2) {
+                    let yBottom = y + boxSize - 1
+                    // 1. 左右两道竖直凹槽边梯度均值
+                    var vEdgeSum: Float = 0
+                    let vMargin = max(3, boxSize / 6)
+                    var vCount = 0
+                    for yy in (y + vMargin)...(yBottom - vMargin) {
+                        let rOff = yy * rw
+                        vEdgeSum += max(gxAbs[rOff + x], gxAbs[rOff + x + 1])
+                        vEdgeSum += max(gxAbs[rOff + xRight], gxAbs[rOff + xRight - 1]) * 0.75
+                        vCount += 1
+                    }
+                    let vScore = vCount > 0 ? (vEdgeSum / Float(vCount)) : 0
+
+                    // 2. 上下两道水平凹槽边梯度均值
+                    var hEdgeSum: Float = 0
+                    var hCount = 0
+                    for xx in (x + vMargin)...(xRight - vMargin) {
+                        hEdgeSum += max(gyAbs[y * rw + xx], gyAbs[(y + 1) * rw + xx])
+                        hEdgeSum += max(gyAbs[yBottom * rw + xx], gyAbs[(yBottom - 1) * rw + xx]) * 0.85
+                        hCount += 1
+                    }
+                    let hScore = hCount > 0 ? (hEdgeSum / Float(hCount)) : 0
+
+                    // 3. 缺口框内中心暗影与框外邻域亮度差（主流拼图缺口带半透明黑底蒙层）
+                    var innerSum: Float = 0
+                    var innerCnt = 0
+                    let innerStep = max(2, boxSize / 7)
+                    for yy in stride(from: y + 5, through: yBottom - 5, by: innerStep) {
+                        for xx in stride(from: x + 5, through: xRight - 5, by: innerStep) {
+                            innerSum += luma[yy * rw + xx]
+                            innerCnt += 1
+                        }
+                    }
+                    let innerMean = innerCnt > 0 ? (innerSum / Float(innerCnt)) : 128.0
+                    let leftOutX = max(1, x - 5)
+                    let rightOutX = min(rw - 2, xRight + 5)
+                    let midY = y + boxSize / 2
+                    let outerMean = (luma[midY * rw + leftOutX] + luma[midY * rw + rightOutX]) * 0.5
+                    // 暗底缺口加权更高，亮底缺口保留绝对差兜底
+                    let darkDiff = max(outerMean - innerMean, abs(outerMean - innerMean) * 0.45)
+
+                    let total = vScore * 0.52 + hScore * 0.28 + min(darkDiff, 95.0) * 0.35
+                    if total > colMax {
+                        colMax = total
+                    }
+                    if total > bestScore {
+                        bestScore = total
+                        bestX = x
+                        bestY = y
+                    }
+                }
+                colBestScores[x] = colMax
+            }
+
+            guard bestScore >= 16.0 else { return nil }
+            for x in startX...endX where abs(x - bestX) > boxSize {
+                if colBestScores[x] > secondClusterScore {
+                    secondClusterScore = colBestScores[x]
+                }
+            }
+
+            let distinctiveness = bestScore / max(1.0, secondClusterScore + 12.0)
+            let rawConf = min(0.99, max(0.35, Double((bestScore - 14.0) / 72.0) * 0.65 + Double(min(distinctiveness, 1.8) / 1.8) * 0.35))
+
+            let originXPt = Double(cropPx.minX) / mapper.scale
+            let originYPt = Double(cropPx.minY) / mapper.scale
+            let gapLeftX = originXPt + Double(bestX)
+            let gapTopY = originYPt + Double(bestY)
+            let gapCenterX = gapLeftX + Double(boxSize) * 0.5
+            let gapCenterY = gapTopY + Double(boxSize) * 0.5
+
+            return [
+                "x": round(gapCenterX * 10.0) / 10.0,
+                "y": round(gapCenterY * 10.0) / 10.0,
+                "gapLeftX": round(gapLeftX * 10.0) / 10.0,
+                "gapTopY": round(gapTopY * 10.0) / 10.0,
+                "boxWidth": boxSize,
+                "boxHeight": boxSize,
+                "regionOriginX": round(originXPt * 10.0) / 10.0,
+                "offsetFromRegionLeft": bestX,
+                "score": round(Double(bestScore) * 100.0) / 100.0,
+                "confidence": round(rawConf * 1000.0) / 1000.0
+            ]
         }
     }
 }

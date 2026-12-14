@@ -979,6 +979,8 @@ final class JSExecutionSession {
     func findMultiColor() -> [String: Double]?
     func findImage() -> [String: Any]?
     func findAllImages() -> [[String: Any]]
+    func findSliderGap() -> [String: Any]?
+    func generateQRCode() -> [String: Any]
     func screenshot() -> [String: Any]
 }
 
@@ -1145,6 +1147,56 @@ final class JSExecutionSession {
         ).map { $0.toDictionary() }
     }
 
+    /// JS 调用: images.findSliderGap(regionOrOptions?)
+    func findSliderGap() -> [String: Any]? {
+        if session?.throwCancelledIfNeeded() == true { return nil }
+        var region: NodeRect?
+        var skipLeft = 0.24
+        var boxSize = 0
+        if let arg0 = JSArgs.value(at: 0), !arg0.isUndefined, !arg0.isNull {
+            if arg0.isArray {
+                region = JSArgs.rect(from: arg0)
+            } else if arg0.isObject {
+                if let rVal = arg0.objectForKeyedSubscript("region"), !rVal.isUndefined, !rVal.isNull {
+                    region = JSArgs.rect(from: rVal)
+                } else {
+                    region = JSArgs.rect(from: arg0)
+                }
+                if let slVal = arg0.objectForKeyedSubscript("skipLeftRatio"), slVal.isNumber {
+                    let d = slVal.toDouble()
+                    if d.isFinite && d > 0.05 && d < 0.8 { skipLeft = d }
+                }
+                if let bsVal = arg0.objectForKeyedSubscript("boxSize"), bsVal.isNumber {
+                    let b = Int(bsVal.toInt32())
+                    if b >= 20 && b <= 120 { boxSize = b }
+                }
+            }
+        }
+        return VisionEngine.detectSliderGap(regionPt: region, skipLeftRatio: skipLeft, expectedBoxSizePt: boxSize)
+    }
+
+    /// JS 调用: images.generateQRCode(text, savePath?, sizePx?)
+    func generateQRCode() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["ok": false, "error": "cancelled"] }
+        let text = JSArgs.string(at: 0)
+        var savePath: String?
+        var sizePx = 360
+        if let arg1 = JSArgs.value(at: 1), !arg1.isUndefined, !arg1.isNull {
+            if arg1.isString {
+                savePath = arg1.toString()
+                sizePx = JSArgs.int(at: 2, default: 360)
+            } else if arg1.isObject {
+                if let pVal = arg1.objectForKeyedSubscript("path"), pVal.isString {
+                    savePath = pVal.toString()
+                }
+                if let sVal = arg1.objectForKeyedSubscript("size"), sVal.isNumber {
+                    sizePx = Int(sVal.toInt32())
+                }
+            }
+        }
+        return VisionEngine.generateQRCode(text: text, saveRelPath: savePath, sizePx: sizePx)
+    }
+
     /// JS 调用: images.screenshot(savePath?, region?, quality?)
     func screenshot() -> [String: Any] {
         if session?.throwCancelledIfNeeded() == true { return ["ok": false, "error": "cancelled"] }
@@ -1211,43 +1263,200 @@ struct WatcherRule {
     }
 }
 
-// MARK: - 8. 本地键值持久化存储 (storage)
+// MARK: - 8. 多线程安全原子 JSON 键值持久化数据库 (storage，落盘于 Documents/data/storage/<namespace>.json)
 
 @objc protocol JSStorageExport: JSExport {
-    func get() -> String?
-    func set()
+    func open(_ namespace: String) -> JSStorageBridge
+    func get() -> Any?
+    func set() -> Bool
+    func incr() -> Double
+    func has(_ key: String) -> Bool
+    func keys() -> [String]
+    func all() -> [String: Any]
     func remove(_ key: String)
     func clear()
 }
 
 @objc final class JSStorageBridge: NSObject, JSStorageExport {
-    private let prefix = "com.iautojs.script.storage."
+    private static let storeLock = NSRecursiveLock()
+    private static var memoryNamespaces: [String: [String: Any]] = [:]
+    private let legacyPrefix = "com.iautojs.script.storage."
+    private let namespace: String
 
-    func get() -> String? {
-        let key = JSArgs.string(at: 0)
-        guard !key.isEmpty else { return JSArgs.optString(at: 1) }
-        if let val = UserDefaults.standard.string(forKey: prefix + key) {
-            return val
-        }
-        return JSArgs.optString(at: 1)
+    override convenience init() {
+        self.init(namespace: "default")
     }
 
-    func set() {
+    init(namespace rawNamespace: String) {
+        let cleaned = rawNamespace
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "..", with: "_")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+        self.namespace = cleaned.isEmpty ? "default" : String(cleaned.prefix(64))
+        super.init()
+    }
+
+    func open(_ namespace: String) -> JSStorageBridge {
+        JSStorageBridge(namespace: namespace)
+    }
+
+    private var storageRelativePath: String {
+        "storage/\(namespace).json"
+    }
+
+    private func loadNamespaceDictLocked() -> [String: Any] {
+        if let cached = Self.memoryNamespaces[namespace] {
+            return cached
+        }
+        var loaded: [String: Any] = [:]
+        if let url = JSFileSystemBridge.resolveSafeDataURL(storageRelativePath),
+           let data = try? Data(contentsOf: url),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            loaded = obj
+        }
+        Self.memoryNamespaces[namespace] = loaded
+        return loaded
+    }
+
+    @discardableResult
+    private func saveNamespaceDictLocked(_ dict: [String: Any]) -> Bool {
+        Self.memoryNamespaces[namespace] = dict
+        guard JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) else {
+            return false
+        }
+        return JSFileSystemBridge.writeRawData(relativePath: storageRelativePath, data: data)
+    }
+
+    private static func sanitizeJSONValue(_ raw: Any?) -> Any? {
+        guard let val = raw else { return nil }
+        if val is NSNull { return NSNull() }
+        if let s = val as? String { return s }
+        if let b = val as? Bool { return b }
+        if let n = val as? NSNumber {
+            if !n.doubleValue.isFinite { return 0 }
+            return n
+        }
+        if let arr = val as? [Any] {
+            return arr.map { sanitizeJSONValue($0) ?? NSNull() }
+        }
+        if let dict = val as? [AnyHashable: Any] {
+            var out: [String: Any] = [:]
+            for (k, v) in dict {
+                if let cleanV = sanitizeJSONValue(v) {
+                    out[String(describing: k)] = cleanV
+                }
+            }
+            return out
+        }
+        return String(describing: val)
+    }
+
+    func get() -> Any? {
         let key = JSArgs.string(at: 0)
-        guard !key.isEmpty else { return }
-        let val = JSArgs.string(at: 1)
-        UserDefaults.standard.set(val, forKey: prefix + key)
+        let defVal = JSArgs.value(at: 1)
+        let fallback: Any? = (defVal != nil && !defVal!.isUndefined) ? defVal!.toObject() : nil
+        guard !key.isEmpty else { return fallback }
+
+        Self.storeLock.lock()
+        defer { Self.storeLock.unlock() }
+        let dict = loadNamespaceDictLocked()
+        if let hit = dict[key], !(hit is NSNull) {
+            return hit
+        }
+        // 向下兼容读取早期版本写在 UserDefaults 中的旧键值
+        if namespace == "default", let legacy = UserDefaults.standard.string(forKey: legacyPrefix + key) {
+            return legacy
+        }
+        return fallback
+    }
+
+    @discardableResult
+    func set() -> Bool {
+        let key = JSArgs.string(at: 0)
+        guard !key.isEmpty else { return false }
+        guard let rawVal = JSArgs.value(at: 1), !rawVal.isUndefined else {
+            remove(key)
+            return true
+        }
+        let cleanObj = Self.sanitizeJSONValue(rawVal.toObject()) ?? NSNull()
+        Self.storeLock.lock()
+        defer { Self.storeLock.unlock() }
+        var dict = loadNamespaceDictLocked()
+        dict[key] = cleanObj
+        return saveNamespaceDictLocked(dict)
+    }
+
+    /// 原子数值自增/自减计数器：storage.incr("today_likes", 1) -> 最新数值
+    func incr() -> Double {
+        let key = JSArgs.string(at: 0)
+        let delta = JSArgs.double(at: 1, default: 1.0)
+        guard !key.isEmpty else { return 0 }
+        Self.storeLock.lock()
+        defer { Self.storeLock.unlock() }
+        var dict = loadNamespaceDictLocked()
+        var current = 0.0
+        if let n = dict[key] as? NSNumber {
+            current = n.doubleValue
+        } else if let s = dict[key] as? String, let parsed = Double(s) {
+            current = parsed
+        }
+        let next = current + (delta.isFinite ? delta : 0.0)
+        if next.rounded() == next && abs(next) < Double(Int64.max) {
+            dict[key] = Int64(next)
+        } else {
+            dict[key] = next
+        }
+        _ = saveNamespaceDictLocked(dict)
+        return next
+    }
+
+    func has(_ key: String) -> Bool {
+        guard !key.isEmpty else { return false }
+        Self.storeLock.lock()
+        defer { Self.storeLock.unlock() }
+        let dict = loadNamespaceDictLocked()
+        if let val = dict[key], !(val is NSNull) { return true }
+        if namespace == "default", UserDefaults.standard.object(forKey: legacyPrefix + key) != nil {
+            return true
+        }
+        return false
+    }
+
+    func keys() -> [String] {
+        Self.storeLock.lock()
+        defer { Self.storeLock.unlock() }
+        return loadNamespaceDictLocked().keys.sorted()
+    }
+
+    func all() -> [String: Any] {
+        Self.storeLock.lock()
+        defer { Self.storeLock.unlock() }
+        return loadNamespaceDictLocked()
     }
 
     func remove(_ key: String) {
         guard !key.isEmpty else { return }
-        UserDefaults.standard.removeObject(forKey: prefix + key)
+        Self.storeLock.lock()
+        defer { Self.storeLock.unlock() }
+        var dict = loadNamespaceDictLocked()
+        dict.removeValue(forKey: key)
+        _ = saveNamespaceDictLocked(dict)
+        if namespace == "default" {
+            UserDefaults.standard.removeObject(forKey: legacyPrefix + key)
+        }
     }
 
     func clear() {
-        let defaults = UserDefaults.standard
-        for k in defaults.dictionaryRepresentation().keys where k.hasPrefix(prefix) {
-            defaults.removeObject(forKey: k)
+        Self.storeLock.lock()
+        defer { Self.storeLock.unlock() }
+        _ = saveNamespaceDictLocked([:])
+        if namespace == "default" {
+            let defaults = UserDefaults.standard
+            for k in defaults.dictionaryRepresentation().keys where k.hasPrefix(legacyPrefix) {
+                defaults.removeObject(forKey: k)
+            }
         }
     }
 }
