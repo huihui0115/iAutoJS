@@ -1581,8 +1581,7 @@ final class LocalServer: ObservableObject {
         const img = document.getElementById('screenImg');
         img.onload = () => { onScreenImgLoaded(); resolve(); };
         img.onerror = () => resolve();
-        const tokParam = __iautoToken ? ('&token=' + encodeURIComponent(__iautoToken)) : '';
-        img.src = '/api/screenshot?q=0.68&t=' + Date.now() + tokParam;
+        img.src = '/api/screenshot?q=0.68&t=' + Date.now();
       });
     }
 

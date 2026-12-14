@@ -312,6 +312,12 @@ async def sign_install_and_activate(
             "请在苹果开发者后台 Devices 添加该 UDID，并在 Profiles 编辑勾选该设备后重新下载描述文件。"
         )
 
+    # 覆盖安装前先将前台切至系统设置释放旧进程调试态文件锁，避免 iOS 17-27 installd 挂起等待
+    try:
+        pmd3_run("developer", "core-device", "launch-application", "--udid", udid, "com.apple.Preferences", timeout=8)
+    except Exception:
+        pass
+
     inst = pmd3_run("apps", "install", "--udid", udid, str(signed_path), timeout=120)
     if inst.returncode != 0:
         raise RuntimeError(f"安装 IPA 到真机失败:\n{inst.stdout}\n{inst.stderr}")
