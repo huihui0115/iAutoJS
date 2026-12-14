@@ -18,11 +18,12 @@ on:
           - Release
           - Debug
       runner:
-        description: "GitHub macOS 构建节点（默认 macos-latest 秒分配免排队）"
+        description: "GitHub macOS 构建节点（arm64 拥堵时自动可选 macos-15-intel 零排队交叉编译）"
         required: false
-        default: "macos-latest"
+        default: "macos-15-intel"
         type: choice
         options:
+          - macos-15-intel
           - macos-latest
           - macos-15
           - macos-26
