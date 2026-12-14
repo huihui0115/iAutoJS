@@ -511,21 +511,20 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
             let hasInstalled = self.packageStore.packagesSnapshot().contains { $0.code == cleanCode }
             if forceUpdate || (!hasInstalled && allowDownloadIfMissing) {
                 LogStore.shared.info("正在从服务器自动拉取脚本包 #\(cleanCode)...")
-                self.packageStore.downloadAndInstallPackage(byCode: cleanCode) { [weak self] res in
+                self.packageStore.downloadAndInstallPackage(byCode: cleanCode) { [weak self] dlOk, dlMsg in
                     guard let self = self, self.pendingReadyRunToken == token else { return }
-                    switch res {
-                    case .success:
+                    if dlOk {
                         let (ok, err) = self.runInstalledPackage(code: cleanCode)
                         if ok {
                             self.showToast(message: "🚀 已自动下载并启动 #\(cleanCode)", banner: true)
                         } else if let err = err {
                             self.showToast(message: "启动 #\(cleanCode) 失败: \(err)", banner: true)
                         }
-                    case .failure(let err):
+                    } else {
                         if hasInstalled {
                             _ = self.runInstalledPackage(code: cleanCode)
                         } else {
-                            self.showToast(message: "下载 #\(cleanCode) 失败: \(err.localizedDescription)", banner: true)
+                            self.showToast(message: "下载 #\(cleanCode) 失败: \(dlMsg)", banner: true)
                         }
                     }
                 }
