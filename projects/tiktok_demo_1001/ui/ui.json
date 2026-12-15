@@ -1,58 +1,87 @@
 {
-  "title": "TikTok自动养号工程 参数设置",
-  "subtitle": "修改下方参数后点击『保存配置并立即启动』即可生效",
-  "items": [
+  "title": "TikTok 智能矩阵工程 参数设置",
+  "subtitle": "支持多标签分组、滑块与多套预设方案保存切换，点击下方启动生效",
+  "tabs": [
     {
-      "type": "select",
-      "key": "country",
-      "label": "目标代理国家",
-      "options": [
-        "US",
-        "GB",
-        "JP",
-        "DE",
-        "SG"
-      ],
-      "default": "US"
+      "title": "基础任务",
+      "items": [
+        {
+          "type": "segmented",
+          "key": "mode",
+          "label": "运行模式",
+          "options": ["智能养号", "精准截流", "视频发布"],
+          "default": "智能养号"
+        },
+        {
+          "type": "select",
+          "key": "country",
+          "label": "目标代理国家",
+          "options": ["US", "GB", "JP", "DE", "SG"],
+          "default": "US"
+        },
+        {
+          "type": "slider",
+          "key": "maxCount",
+          "label": "单轮刷视频总条数",
+          "default": 25,
+          "min": 5,
+          "max": 300,
+          "step": 5,
+          "unit": "条"
+        },
+        {
+          "type": "number",
+          "key": "likeRate",
+          "label": "随机点赞概率 (0~1)",
+          "default": 0.15,
+          "min": 0,
+          "max": 1
+        },
+        {
+          "type": "multiselect",
+          "key": "actions",
+          "label": "随机互动组合",
+          "options": ["点赞", "收藏", "看评论", "随机关注"],
+          "default": ["点赞", "看评论"]
+        }
+      ]
     },
     {
-      "type": "number",
-      "key": "maxCount",
-      "label": "刷视频总条数",
-      "default": 25,
-      "min": 1,
-      "max": 500
-    },
-    {
-      "type": "number",
-      "key": "likeRate",
-      "label": "随机点赞概率 (0~1)",
-      "default": 0.15
-    },
-    {
-      "type": "switch",
-      "key": "autoVpn",
-      "label": "未开 VPN 时自动连接 VPN",
-      "default": true
-    },
-    {
-      "type": "switch",
-      "key": "launchTikTok",
-      "label": "自检完成后自动启动 TikTok",
-      "default": false
-    },
-    {
-      "type": "text",
-      "key": "keyword",
-      "label": "搜索关键词",
-      "default": "fitness",
-      "placeholder": "留空则直接刷推荐流"
-    },
-    {
-      "type": "textarea",
-      "key": "commentTpl",
-      "label": "随机评论 Spintax 话术",
-      "default": "{Awesome|Great|Nice} {video|clip}! {🔥|❤️|👏}"
+      "title": "话术与通知",
+      "items": [
+        {
+          "type": "switch",
+          "key": "autoVpn",
+          "label": "未开 VPN 时自动连接 VPN",
+          "default": true
+        },
+        {
+          "type": "switch",
+          "key": "launchTikTok",
+          "label": "自检完成后自动启动 TikTok",
+          "default": false
+        },
+        {
+          "type": "text",
+          "key": "keyword",
+          "label": "搜索关键词",
+          "default": "fitness",
+          "placeholder": "留空则直接刷推荐流"
+        },
+        {
+          "type": "password",
+          "key": "barkKey",
+          "label": "Bark 推送密钥 (可选)",
+          "default": "",
+          "placeholder": "填后任务结束自动推送战报通知"
+        },
+        {
+          "type": "textarea",
+          "key": "commentTpl",
+          "label": "随机评论 Spintax 话术",
+          "default": "{Awesome|Great|Nice} {video|clip}! {🔥|❤️|👏}"
+        }
+      ]
     }
   ]
 }

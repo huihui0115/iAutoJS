@@ -72,13 +72,14 @@ private enum JSArgs {
     }
 }
 
-/// 打包工程运行时上下文（承载加密 bundle.iaenc 内存解码后的多文件模块字典、包专属 images 目录与 UI 表单配置参数）
+/// 打包工程运行时上下文（承载加密 bundle.iaenc 内存解码后的多文件模块字典、包专属 images 目录、UI 表单配置与商业授权信息）
 struct JSExecutionPackageContext {
     let packageCode: String
     let packageDirURL: URL?
     let entryModule: String
     let inMemoryModules: [String: String]
     let uiConfig: [String: Any]
+    var licenseInfo: [String: Any] = ["licensed": true, "mode": "free"]
 
     /// 入口模块所在的相对子目录（例如 "src/main.js" -> "src"，"main.js" -> ""）
     var entryDirectory: String {
@@ -1835,7 +1836,8 @@ struct WatcherRule {
                 runtime.injectGlobals(into: childCtx, session: childSession)
                 _ = childCtx.evaluateScript(PreludeJS.source, withSourceURL: URL(string: "iautojs:///prelude.js"))
                 let wrapped = "(\(trimmed))();"
-                _ = childCtx.evaluateScript(wrapped, withSourceURL: URL(string: "iautojs:///thread_\(tid).js"))
+                let topRes = childCtx.evaluateScript(wrapped, withSourceURL: URL(string: "iautojs:///thread_\(tid).js"))
+                runtime.drainJSEventLoop(in: childCtx, session: childSession, topResult: topRes)
             }
         }
         return handle
@@ -1886,6 +1888,7 @@ final class JSRuntime: ObservableObject {
     }
 
     weak var scriptStore: ScriptStore?
+    weak var packageStore: PackageStore?
     weak var keepAliveManager: KeepAlivePiPManager?
     weak var cloudAgent: CloudAgent?
     var onPiPStatusUpdate: ((String) -> Void)?
@@ -2042,7 +2045,10 @@ final class JSRuntime: ObservableObject {
                 self.injectGlobals(into: context, session: session)
                 _ = context.evaluateScript(PreludeJS.source, withSourceURL: URL(string: "iautojs:///prelude.js"))
                 let start = Date()
-                _ = context.evaluateScript(code, withSourceURL: URL(string: "iautojs:///\(name)"))
+                let topResult = context.evaluateScript(code, withSourceURL: URL(string: "iautojs:///\(name)"))
+                if uncaughtError == nil {
+                    self.drainJSEventLoop(in: context, session: session, topResult: topResult)
+                }
                 let costMs = Int(Date().timeIntervalSince(start) * 1000)
                 if !session.isCancelled && uncaughtError == nil {
                     LogStore.shared.info("脚本执行结束: \(name) (耗时 \(costMs) ms)")
@@ -2050,6 +2056,35 @@ final class JSRuntime: ObservableObject {
             }
         }
         return true
+    }
+
+    /// 每次单步调用 __stepEventLoop 并立即退出 JS 栈帧让 JavaScriptCore 自动排空 async/await 微任务队列
+    fileprivate func drainJSEventLoop(in context: JSContext, session: JSExecutionSession, topResult: JSValue?) {
+        guard !session.isCancelled else { return }
+        if let top = topResult, !top.isUndefined, !top.isNull,
+           let trackFn = context.objectForKeyedSubscript("__trackTopPromise"), !trackFn.isUndefined {
+            _ = trackFn.call(withArguments: [top])
+        }
+        guard let stepFn = context.objectForKeyedSubscript("__stepEventLoop"), !stepFn.isUndefined else {
+            return
+        }
+        var orphanTicks = 0
+        while !session.isCancelled {
+            guard let res = stepFn.call(withArguments: []), res.isNumber else { break }
+            let waitMs = Int(res.toInt32())
+            if waitMs < 0 {
+                break
+            }
+            if waitMs == 15 {
+                orphanTicks += 1
+                if orphanTicks > 1200 { break } // 保护孤立未决 Promise 最多等待约 18s
+            } else {
+                orphanTicks = 0
+            }
+            if waitMs > 0 {
+                session.interruptibleSleep(ms: min(waitMs, 60))
+            }
+        }
     }
 
     /// 停止当前正在运行的主脚本会话及其派生出的全部后台子线程
@@ -2072,6 +2107,19 @@ final class JSRuntime: ObservableObject {
             LogStore.shared.js(line)
         }
         context.setObject(logBlock, forKeyedSubscript: "log" as NSString)
+
+        let logLevelBlock: @convention(block) () -> Void = { [weak session] in
+            if session?.throwCancelledIfNeeded() == true { return }
+            let lv = JSArgs.string(at: 0, default: "JS").uppercased()
+            let msg = JSArgs.string(at: 1)
+            switch lv {
+            case "WARN": LogStore.shared.warn(msg)
+            case "ERROR": LogStore.shared.error(msg)
+            case "INFO": LogStore.shared.info(msg)
+            default: LogStore.shared.js(msg)
+            }
+        }
+        context.setObject(logLevelBlock, forKeyedSubscript: "__logLevel" as NSString)
 
         let sleepBlock: @convention(block) (Int) -> Void = { [weak session] ms in
             guard let session = session else { return }
@@ -2257,11 +2305,30 @@ final class JSRuntime: ObservableObject {
         }
         context.setObject(dialogBlock, forKeyedSubscript: "__showDialog" as NSString)
 
-        // 动态 UI 配置表单读取与加密脚本包内存模块读取
+        // 动态 UI 配置表单读取、商业卡密状态读取与加密脚本包内存模块读取
         let uiCfgBlock: @convention(block) () -> [String: Any] = { [weak session] in
             session?.packageContext?.uiConfig ?? [:]
         }
         context.setObject(uiCfgBlock, forKeyedSubscript: "__getUIConfig" as NSString)
+
+        let licInfoBlock: @convention(block) () -> [String: Any] = { [weak session] in
+            session?.packageContext?.licenseInfo ?? ["licensed": true, "mode": "free"]
+        }
+        context.setObject(licInfoBlock, forKeyedSubscript: "__getLicenseInfo" as NSString)
+
+        let cloudConnBlock: @convention(block) () -> [String: String] = { [weak self] in
+            let fallbackBase = self?.packageStore?.packageServerBaseURL ?? ""
+            if let cloud = self?.cloudAgent {
+                return cloud.connectionContextSnapshot(fallbackServerURL: fallbackBase)
+            }
+            return [
+                "httpBaseURL": PackageStore.normalizeServerHTTPBase(fallbackBase),
+                "token": "",
+                "deviceId": PackageStore.persistentHardwareDeviceId(),
+                "alias": DeviceMetricsCache.shared.snapshot.deviceName
+            ]
+        }
+        context.setObject(cloudConnBlock, forKeyedSubscript: "__cloudConnectionInfo" as NSString)
 
         let fsBridge = JSFileSystemBridge(scriptStore: scriptStore)
         let readModBlock: @convention(block) (String) -> [String: String]? = { [weak session] modPath in

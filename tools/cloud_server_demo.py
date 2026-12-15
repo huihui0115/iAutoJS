@@ -14,13 +14,16 @@ import argparse
 import asyncio
 import base64
 import collections
+import csv
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import mimetypes
 import os
 import re
+import secrets
 import socket
 import struct
 import subprocess
@@ -123,6 +126,91 @@ class ConnectedAgent:
 
 AGENTS: Dict[str, ConnectedAgent] = {}
 GLOBAL_LOGS: "collections.deque[Dict[str, Any]]" = collections.deque(maxlen=400)
+DATA_STORE_LOCK = asyncio.Lock()
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+
+
+def _derive_license_ticket_mac_key() -> bytes:
+    mask = [
+        0x5A, 0xA5, 0x3C, 0xC3, 0x7E, 0x81, 0x19, 0xE6,
+        0x4B, 0xB4, 0x2D, 0xD2, 0x6F, 0x90, 0x08, 0xF7,
+    ]
+    obf = [
+        0x13, 0xE4, 0x69, 0x97, 0x31, 0xDE, 0x53, 0xB5,
+        0x14, 0xE4, 0x66, 0x95, 0x30, 0xC6, 0x3A, 0xA8,
+        0x1B, 0xE0, 0x7D, 0x87, 0x21, 0xB3, 0x29, 0xD4,
+        0x7D, 0xEB, 0x60, 0x93, 0x2C, 0xCF, 0x43, 0xC6,
+    ]
+    root = bytes(obf[i] ^ mask[i & 15] for i in range(len(obf)))
+    return hashlib.sha256(root + b":IAUTO_LICENSE_TICKET_V1").digest()
+
+
+def compute_license_ticket_sig(
+    code: str,
+    license_key: str,
+    device_id: str,
+    expires_at_ts: int,
+    grace_until_ts: int,
+    plan_name: str,
+) -> str:
+    canonical = f"{code}|{license_key}|{device_id}|{expires_at_ts}|{grace_until_ts}|{plan_name}".encode("utf-8")
+    return hmac.new(_derive_license_ticket_mac_key(), canonical, hashlib.sha256).hexdigest()
+
+
+def _sanitize_pool_name(raw: Any, default_name: str = "default") -> str:
+    s = str(raw or "").strip()
+    return s if _SAFE_NAME_RE.match(s) else default_name
+
+
+def _licenses_file(packages_dir: Path) -> Path:
+    packages_dir.mkdir(parents=True, exist_ok=True)
+    return packages_dir / "licenses.json"
+
+
+def _load_licenses(packages_dir: Path) -> Dict[str, Dict[str, Any]]:
+    fp = _licenses_file(packages_dir)
+    if not fp.is_file():
+        return {}
+    try:
+        obj = json.loads(fp.read_text(encoding="utf-8-sig"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_licenses(packages_dir: Path, data: Dict[str, Dict[str, Any]]) -> None:
+    fp = _licenses_file(packages_dir)
+    tmp = fp.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(fp)
+
+
+def _pools_dir(packages_dir: Path) -> Path:
+    d = packages_dir / "pools"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _list_pools_summary(packages_dir: Path) -> Dict[str, Any]:
+    pdir = _pools_dir(packages_dir)
+    queues = []
+    results = []
+    for f in sorted(pdir.glob("*.queue.json")):
+        name = f.name[: -len(".queue.json")]
+        try:
+            arr = json.loads(f.read_text(encoding="utf-8"))
+            cnt = len(arr) if isinstance(arr, list) else 0
+        except Exception:
+            cnt = 0
+        queues.append({"name": name, "remaining": cnt})
+    for f in sorted(pdir.glob("*.results.jsonl")):
+        name = f.name[: -len(".results.jsonl")]
+        try:
+            cnt = sum(1 for line in f.read_text(encoding="utf-8").splitlines() if line.strip())
+        except Exception:
+            cnt = 0
+        results.append({"name": name, "count": cnt})
+    return {"queues": queues, "results": results}
 
 
 def _push_global_log(device_id: str, alias: str, level: str, ts: str, msg: str) -> None:
@@ -233,7 +321,7 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>iAutoJS v0.6.0 云控群控矩阵 & 远程验证码接管中心</title>
+<title>iAutoJS v0.7.0 云控群控矩阵 · 中央号池 · 商业卡密发卡中心</title>
 <style>
   :root { --bg:#0b0f17; --panel:#141b26; --card:#192231; --bd:#283448; --txt:#e6edf3; --sub:#8b949e; --pri:#2f81f7; --ok:#2ea043; --warn:#d29922; --err:#f85149; }
   * { box-sizing:border-box; }
@@ -244,12 +332,19 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
   .pill.ok { background:rgba(46,160,67,0.16); color:#56d364; border-color:rgba(46,160,67,0.4); }
   .pill.warn { background:rgba(248,81,73,0.18); color:#ff7b72; border-color:rgba(248,81,73,0.5); animation:pulse 1.4s infinite; }
   @keyframes pulse { 0%,100%{opacity:1;} 50%{opacity:0.55;} }
-  button, select, input { background:#212c3d; color:var(--txt); border:1px solid var(--bd); border-radius:6px; padding:6px 11px; font-size:12.5px; outline:none; }
+  button, select, input, textarea { background:#212c3d; color:var(--txt); border:1px solid var(--bd); border-radius:6px; padding:6px 11px; font-size:12.5px; outline:none; font-family:inherit; }
   button { cursor:pointer; font-weight:600; transition:0.15s; }
   button:hover { filter:brightness(1.12); }
   button.pri { background:var(--pri); border-color:var(--pri); color:#fff; }
   button.ok { background:var(--ok); border-color:var(--ok); color:#fff; }
   button.err { background:var(--err); border-color:var(--err); color:#fff; }
+  .nav-tabs { display:flex; gap:6px; }
+  .nav-tab { background:#182130; border:1px solid var(--bd); color:var(--sub); padding:5px 12px; border-radius:7px; }
+  .nav-tab.act { background:var(--pri); border-color:var(--pri); color:#fff; }
+  .panel-box { margin:16px 18px; background:var(--panel); border:1px solid var(--bd); border-radius:10px; padding:16px; }
+  table.adm-tbl { width:100%; border-collapse:collapse; font-size:12px; margin-top:10px; }
+  .adm-tbl th, .adm-tbl td { border-bottom:1px solid var(--bd); padding:8px 10px; text-align:left; }
+  .adm-tbl th { color:var(--sub); background:rgba(0,0,0,0.2); }
   .toolbar { display:flex; align-items:center; gap:8px; padding:10px 18px; background:#101620; border-bottom:1px solid var(--bd); flex-wrap:wrap; }
   .alert-bar { display:none; align-items:center; justify-content:space-between; padding:9px 18px; background:rgba(248,81,73,0.16); border-bottom:1px solid var(--err); color:#ffa198; font-weight:600; }
   .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(235px, 1fr)); gap:14px; padding:16px 18px; }
@@ -276,14 +371,19 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
 <body>
   <header>
     <div class="brand">
-      <span>☁️ iAutoJS v0.6.0 云控群控矩阵</span>
+      <span>☁️ iAutoJS v0.7.0 云控矩阵</span>
       <span class="pill ok" id="statOnline">在线 0 台</span>
       <span class="pill" id="statRunning">运行中 0 台</span>
       <span class="pill" id="statPkgs">托管包 0 个</span>
     </div>
+    <div class="nav-tabs">
+      <button class="nav-tab act" id="tabBtnMatrix" onclick="switchView('matrix')">📱 群控投屏矩阵</button>
+      <button class="nav-tab" id="tabBtnPool" onclick="switchView('pool')">🗂 中央号池 &amp; CSV 战报</button>
+      <button class="nav-tab" id="tabBtnLicense" onclick="switchView('license')">🔑 商业卡密发卡中心</button>
+    </div>
     <div style="display:flex;gap:8px;align-items:center;">
-      <input id="inpToken" type="password" placeholder="访问 Token (未设可留空)" style="width:165px;" onchange="saveToken()" />
-      <button onclick="refreshState()">🔄 立即刷新</button>
+      <input id="inpToken" type="password" placeholder="访问 Token (未设可留空)" style="width:155px;" onchange="saveToken()" />
+      <button onclick="refreshState()">🔄 刷新</button>
     </div>
   </header>
 
@@ -292,6 +392,7 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
     <button class="err" onclick="openFirstWaitingDevice()">🖐 立即打开远程代滑放行</button>
   </div>
 
+  <div id="viewMatrix">
   <div class="toolbar">
     <label style="display:flex;align-items:center;gap:4px;cursor:pointer;font-weight:600;">
       <input type="checkbox" id="chkSelectAll" checked onchange="toggleSelectAll(this.checked)" /> 全选设备
@@ -316,6 +417,62 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
       <span style="font-size:11px;color:var(--sub);" id="logCountInfo">自动实时滚动</span>
     </div>
     <div id="logStream">暂无设备日志...</div>
+  </div>
+  </div>
+
+  <!-- ========== 视图 2：中央共享号池原子分发 & 采集战果 CSV 汇总 ========== -->
+  <div id="viewPool" style="display:none;">
+    <div class="panel-box">
+      <h3 style="margin:0 0 8px;">📥 批量灌入中央共享号池 / 任务队列（多台手机调用 <code>cloud.popTask("池名")</code> 自动一人领一条零撞号）</h3>
+      <div style="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap;align-items:center;">
+        <label>号池名称: <input id="inpPoolName" value="tiktok_accounts" style="width:170px;font-family:monospace;" /></label>
+        <label style="cursor:pointer;"><input type="checkbox" id="chkPoolDedup" checked /> 自动去重</label>
+        <button class="ok" onclick="pushPoolLines()">➕ 批量导入到号池</button>
+      </div>
+      <textarea id="txtPoolLines" rows="5" style="width:100%;font-family:Consolas,monospace;" placeholder="每行一条账号、密码、2FA密钥或目标博主链接（也可每行写 JSON 对象，如 {&quot;user&quot;:&quot;acc1&quot;,&quot;totp&quot;:&quot;JBSW...&quot;}）"></textarea>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px;">
+        <div>
+          <strong>📦 当前待领号池列表</strong>
+          <div id="poolQueueList" style="margin-top:8px;color:var(--sub);">暂无数据</div>
+        </div>
+        <div>
+          <strong>📊 手机回传战果池列表（调用 <code>cloud.pushResult("池名", {...})</code> 自动汇总）</strong>
+          <div id="poolResultList" style="margin-top:8px;color:var(--sub);">暂无回传数据</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========== 视图 3：商业卡密发卡、设备绑定与封卡中心 ========== -->
+  <div id="viewLicense" style="display:none;">
+    <div class="panel-box">
+      <h3 style="margin:0 0 8px;">🔑 商业授权卡密在线生成与设备绑定管理（工程 <code>project.json</code> 设 <code>"requireLicense": true</code> 即可启用）</h3>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+        <label>适用脚本编号: <input id="licPkgCode" value="*" style="width:85px;font-family:monospace;" title="* 表示通用于全部脚本包，或填如 1001" /></label>
+        <label>套餐时长:
+          <select id="licDays">
+            <option value="1">天卡 (1天)</option>
+            <option value="7">周卡 (7天)</option>
+            <option value="30" selected>月卡 (30天)</option>
+            <option value="90">季卡 (90天)</option>
+            <option value="365">年卡 (365天)</option>
+            <option value="3650">永久卡 (10年)</option>
+          </select>
+        </label>
+        <label>最大绑定手机数: <input id="licMaxDevs" type="number" value="1" min="1" max="500" style="width:68px;" /></label>
+        <label>生成张数: <input id="licCount" type="number" value="1" min="1" max="100" style="width:60px;" /></label>
+        <input id="licNote" placeholder="客户备注 (可选)" style="width:140px;" />
+        <button class="ok" onclick="generateLicensesNow()">⚡ 立即生成卡密</button>
+      </div>
+      <div id="newLicOut" style="display:none;padding:10px;background:#0d141f;border:1px solid var(--ok);border-radius:7px;font-family:Consolas,monospace;margin-bottom:10px;white-space:pre-wrap;color:#56d364;"></div>
+      <table class="adm-tbl">
+        <thead>
+          <tr><th>卡密 (点击复制)</th><th>适用包</th><th>套餐</th><th>状态 / 到期时间 (首次激活起算)</th><th>已绑设备</th><th>备注</th><th>操作</th></tr>
+        </thead>
+        <tbody id="licenseTableBody"><tr><td colspan="7" style="color:var(--sub);">暂无已生成卡密</td></tr></tbody>
+      </table>
+    </div>
   </div>
 
   <!-- 单机高清远程控屏 & 人工过验证码接管台 -->
@@ -489,8 +646,117 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       renderDevices();
       renderLogs(data.logs || []);
+      renderPools(data.pools || {});
+      renderLicenses(data.licenses || []);
       syncActiveModal();
     } catch (_) {}
+  }
+
+  function switchView(v) {
+    ['matrix','pool','license'].forEach(k => {
+      const cap = k.charAt(0).toUpperCase() + k.slice(1);
+      document.getElementById('view' + cap).style.display = (k === v) ? 'block' : 'none';
+      document.getElementById('tabBtn' + cap).classList.toggle('act', k === v);
+    });
+  }
+
+  function renderPools(pools) {
+    const qList = pools.queues || [];
+    const rList = pools.results || [];
+    document.getElementById('poolQueueList').innerHTML = qList.length
+      ? qList.map(q => `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--bd);">`
+          + `<span><code>${esc(q.name)}</code> · 剩余 <b>${q.remaining}</b> 条</span>`
+          + `<button class="err" style="padding:2px 8px;font-size:11px;" onclick="poolAction('clear_queue','${esc(q.name)}')">清空</button></div>`).join('')
+      : '暂无待领队列';
+    const tok = getToken();
+    document.getElementById('poolResultList').innerHTML = rList.length
+      ? rList.map(r => `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--bd);">`
+          + `<span><code>${esc(r.name)}</code> · 已收集 <b>${r.count}</b> 条</span>`
+          + `<span style="display:flex;gap:6px;">`
+          + `<a href="/api/admin/pool/export?pool=${encodeURIComponent(r.name)}${tok ? '&token='+encodeURIComponent(tok) : ''}" style="color:#58a6ff;text-decoration:none;font-weight:700;">⬇ 导出 CSV</a>`
+          + `<button class="err" style="padding:2px 8px;font-size:11px;" onclick="poolAction('clear_results','${esc(r.name)}')">清空</button>`
+          + `</span></div>`).join('')
+      : '暂无回传战果';
+  }
+
+  async function pushPoolLines() {
+    const pool = document.getElementById('inpPoolName').value.trim() || 'tiktok_accounts';
+    const raw = document.getElementById('txtPoolLines').value;
+    const dedup = document.getElementById('chkPoolDedup').checked;
+    const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    if (!lines.length) { alert('请先粘贴至少一行数据'); return; }
+    const res = await fetch('/api/admin/pool', {
+      method: 'POST', headers: authHeaders(),
+      body: JSON.stringify({ action: 'push_lines', pool, lines, dedup })
+    }).then(x => x.json());
+    if (res.ok) {
+      document.getElementById('txtPoolLines').value = '';
+      refreshState();
+    }
+  }
+
+  async function poolAction(action, pool) {
+    await fetch('/api/admin/pool', {
+      method: 'POST', headers: authHeaders(),
+      body: JSON.stringify({ action, pool })
+    });
+    refreshState();
+  }
+
+  function renderLicenses(list) {
+    const tb = document.getElementById('licenseTableBody');
+    if (!list.length) {
+      tb.innerHTML = '<tr><td colspan="7" style="color:var(--sub);">暂无已生成卡密</td></tr>';
+      return;
+    }
+    tb.innerHTML = list.map(lic => {
+      const boundCnt = Object.keys(lic.boundDevices || {}).length;
+      let statusHtml = '';
+      if (lic.disabled) statusHtml = '<span style="color:var(--err);font-weight:700;">⛔ 已封禁</span>';
+      else if (!lic.activatedAtTs) statusHtml = '<span style="color:#58a6ff;">未激活 (待首次使用起算)</span>';
+      else if (lic.expired) statusHtml = `<span style="color:var(--err);">已过期 (${esc(lic.expiresAt)})</span>`;
+      else statusHtml = `<span style="color:#56d364;">有效至 ${esc(lic.expiresAt)}</span>`;
+      return `<tr>`
+        + `<td style="font-family:Consolas,monospace;font-weight:700;cursor:pointer;color:#79c0ff;" onclick="navigator.clipboard?.writeText('${esc(lic.key)}')" title="点击复制">${esc(lic.key)}</td>`
+        + `<td><code>${esc(lic.packageCode)}</code></td>`
+        + `<td>${esc(lic.planName)}</td>`
+        + `<td>${statusHtml}</td>`
+        + `<td>${boundCnt} / ${lic.maxDevices} 台</td>`
+        + `<td>${esc(lic.note || '-')}</td>`
+        + `<td style="display:flex;gap:4px;">`
+        + `<button style="padding:2px 7px;font-size:11px;" onclick="licAction('unbind_devices','${esc(lic.key)}')">解绑</button>`
+        + `<button style="padding:2px 7px;font-size:11px;" onclick="licAction('toggle_disable','${esc(lic.key)}')">${lic.disabled ? '解封' : '封卡'}</button>`
+        + `<button class="err" style="padding:2px 7px;font-size:11px;" onclick="licAction('delete','${esc(lic.key)}')">删</button>`
+        + `</td></tr>`;
+    }).join('');
+  }
+
+  async function generateLicensesNow() {
+    const packageCode = document.getElementById('licPkgCode').value.trim() || '*';
+    const sel = document.getElementById('licDays');
+    const durationDays = Number(sel.value || 30);
+    const planName = sel.options[sel.selectedIndex].text;
+    const maxDevices = Math.max(1, Number(document.getElementById('licMaxDevs').value || 1));
+    const count = Math.min(100, Math.max(1, Number(document.getElementById('licCount').value || 1)));
+    const note = document.getElementById('licNote').value.trim();
+    const res = await fetch('/api/admin/license', {
+      method: 'POST', headers: authHeaders(),
+      body: JSON.stringify({ action: 'create', packageCode, durationDays, planName, maxDevices, count, note })
+    }).then(x => x.json());
+    if (res.ok && res.createdKeys) {
+      const out = document.getElementById('newLicOut');
+      out.style.display = 'block';
+      out.textContent = '✅ 新生成卡密（已可直接发给客户在手机端输入）：\n' + res.createdKeys.join('\n');
+      refreshState();
+    }
+  }
+
+  async function licAction(action, key) {
+    await fetch('/api/admin/license', {
+      method: 'POST', headers: authHeaders(),
+      body: JSON.stringify({ action, key })
+    });
+    refreshState();
   }
 
   function renderDevices() {
@@ -677,7 +943,7 @@ async def handle_plain_http(
         pkgs = list_hosted_packages(packages_dir)
         info: Dict[str, Any] = {
             "ok": True,
-            "service": "iAutoJS Package & Cloud Matrix Server v0.6.0",
+            "service": "iAutoJS Package & Cloud Matrix Server v0.7.0",
             "authRequired": bool(auth_token),
             "onlineDevices": len(AGENTS),
             "hostedPackageCount": len(pkgs),
@@ -692,22 +958,334 @@ async def handle_plain_http(
         await send_http_response(writer, "200 OK", "application/json; charset=utf-8", body)
         return
 
+    # 客户手机端商业卡密激活与防伪离线宽限票据签发接口（以卡密本身为凭证，无需管理员后台 Token）
+    if method == "POST" and parsed_path == "/api/license/verify":
+        try:
+            req = json.loads(body_bytes.decode("utf-8") or "{}")
+        except Exception:
+            req = {}
+        pkg_code = _sanitize_log_str(req.get("packageCode"), 48).strip()
+        lic_key = _sanitize_log_str(req.get("licenseKey"), 80).strip()
+        dev_id = _sanitize_log_str(req.get("deviceId"), 96).strip()
+        dev_model = _sanitize_log_str(req.get("deviceModel"), 64).strip()
+        if not pkg_code or not lic_key or not dev_id:
+            resp = json.dumps({"ok": False, "error": "缺少卡密或设备标识参数"}, ensure_ascii=False).encode("utf-8")
+            await send_http_response(writer, "400 Bad Request", "application/json; charset=utf-8", resp)
+            return
+
+        now_ts = int(time.time())
+        async with DATA_STORE_LOCK:
+            all_lics = _load_licenses(packages_dir)
+            lic = all_lics.get(lic_key)
+            if not lic:
+                resp = json.dumps({"ok": False, "error": "卡密不存在，请核对输入是否正确"}, ensure_ascii=False).encode("utf-8")
+                await send_http_response(writer, "200 OK", "application/json; charset=utf-8", resp)
+                return
+            if lic.get("disabled"):
+                resp = json.dumps({"ok": False, "error": "该卡密已被管理员停用封禁"}, ensure_ascii=False).encode("utf-8")
+                await send_http_response(writer, "200 OK", "application/json; charset=utf-8", resp)
+                return
+            allowed_pkg = str(lic.get("packageCode") or "*")
+            if allowed_pkg not in ("*", pkg_code):
+                resp = json.dumps({"ok": False, "error": f"该卡密仅限脚本包 #{allowed_pkg} 使用"}, ensure_ascii=False).encode("utf-8")
+                await send_http_response(writer, "200 OK", "application/json; charset=utf-8", resp)
+                return
+
+            bound: Dict[str, Any] = lic.setdefault("boundDevices", {})
+            max_devs = max(1, int(lic.get("maxDevices") or 1))
+            if dev_id not in bound and len(bound) >= max_devs:
+                resp = json.dumps({"ok": False, "error": f"该卡密绑定手机数已达上限 ({len(bound)}/{max_devs})"}, ensure_ascii=False).encode("utf-8")
+                await send_http_response(writer, "200 OK", "application/json; charset=utf-8", resp)
+                return
+
+            if not int(lic.get("activatedAtTs") or 0):
+                days = max(1, int(lic.get("durationDays") or 30))
+                lic["activatedAtTs"] = now_ts
+                lic["expiresAtTs"] = now_ts + days * 86400
+
+            exp_ts = int(lic.get("expiresAtTs") or 0)
+            if now_ts >= exp_ts:
+                exp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(exp_ts))
+                resp = json.dumps({"ok": False, "error": f"该卡密已于 {exp_str} 到期"}, ensure_ascii=False).encode("utf-8")
+                await send_http_response(writer, "200 OK", "application/json; charset=utf-8", resp)
+                return
+
+            bound[dev_id] = {"model": dev_model or "iPhone", "lastVerifyTs": now_ts}
+            _save_licenses(packages_dir, all_lics)
+
+        plan_name = str(lic.get("planName") or "商业授权版")
+        exp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(exp_ts))
+        grace_ts = min(exp_ts, now_ts + 86400)
+        sig = compute_license_ticket_sig(pkg_code, lic_key, dev_id, exp_ts, grace_ts, plan_name)
+        rem_hours = round(max(0.0, (exp_ts - now_ts) / 3600.0), 1)
+        out = {
+            "ok": True,
+            "planName": plan_name,
+            "expiresAt": exp_str,
+            "expiresAtTs": exp_ts,
+            "graceUntilTs": grace_ts,
+            "remainingHours": rem_hours,
+            "ticketSig": sig,
+        }
+        await send_http_response(writer, "200 OK", "application/json; charset=utf-8", json.dumps(out, ensure_ascii=False).encode("utf-8"))
+        return
+
     if not is_authed:
         err = json.dumps({"ok": False, "error": "Unauthorized: invalid or missing server token"}, ensure_ascii=False).encode("utf-8")
         await send_http_response(writer, "401 Unauthorized", "application/json; charset=utf-8", err)
         return
 
+    # 手机端中央共享号池原子领号与战果回传接口
+    if method == "POST" and parsed_path == "/api/pool/pop":
+        try:
+            req = json.loads(body_bytes.decode("utf-8") or "{}")
+        except Exception:
+            req = {}
+        pool_name = _sanitize_pool_name(req.get("pool"), "default")
+        dev_id = _sanitize_log_str(req.get("deviceId"), 80)
+        alias = _sanitize_log_str(req.get("alias"), 64)
+        qfile = _pools_dir(packages_dir) / f"{pool_name}.queue.json"
+        hfile = _pools_dir(packages_dir) / f"{pool_name}.history.jsonl"
+
+        async with DATA_STORE_LOCK:
+            arr: list[Any] = []
+            if qfile.is_file():
+                try:
+                    loaded = json.loads(qfile.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        arr = loaded
+                except Exception:
+                    arr = []
+            if not arr:
+                item = None
+                rem = 0
+            else:
+                raw_item = arr.pop(0)
+                rem = len(arr)
+                qfile.write_text(json.dumps(arr, ensure_ascii=False, indent=2), encoding="utf-8")
+                item = raw_item
+                if isinstance(raw_item, str) and raw_item.startswith("{") and raw_item.endswith("}"):
+                    try:
+                        item = json.loads(raw_item)
+                    except Exception:
+                        pass
+                rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "deviceId": dev_id, "alias": alias, "item": item}
+                with hfile.open("a", encoding="utf-8") as hf:
+                    hf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+        out = {"ok": True, "pool": pool_name, "item": item, "remaining": rem}
+        await send_http_response(writer, "200 OK", "application/json; charset=utf-8", json.dumps(out, ensure_ascii=False).encode("utf-8"))
+        return
+
+    if method == "POST" and parsed_path == "/api/pool/push":
+        try:
+            req = json.loads(body_bytes.decode("utf-8") or "{}")
+        except Exception:
+            req = {}
+        pool_name = _sanitize_pool_name(req.get("pool"), "results")
+        dev_id = _sanitize_log_str(req.get("deviceId"), 80)
+        alias = _sanitize_log_str(req.get("alias"), 64)
+        row_data = req.get("data")
+        rfile = _pools_dir(packages_dir) / f"{pool_name}.results.jsonl"
+
+        record: Dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "deviceAlias": alias,
+            "deviceId": dev_id,
+        }
+        if isinstance(row_data, dict):
+            record.update(row_data)
+        else:
+            record["value"] = row_data
+
+        async with DATA_STORE_LOCK:
+            with rfile.open("a", encoding="utf-8") as rf:
+                rf.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        out = {"ok": True, "pool": pool_name}
+        await send_http_response(writer, "200 OK", "application/json; charset=utf-8", json.dumps(out, ensure_ascii=False).encode("utf-8"))
+        return
+
     if method == "GET" and parsed_path == "/api/admin/state":
         pkgs = list_hosted_packages(packages_dir)
         devs = [ag.to_summary_dict() for ag in AGENTS.values()]
+        now_ts = int(time.time())
+        async with DATA_STORE_LOCK:
+            raw_lics = _load_licenses(packages_dir)
+            pools_info = _list_pools_summary(packages_dir)
+        lic_list = []
+        for k, v in sorted(raw_lics.items(), key=lambda kv: kv[1].get("createdAtTs", 0), reverse=True):
+            exp_ts = int(v.get("expiresAtTs") or 0)
+            lic_list.append({
+                "key": k,
+                "packageCode": v.get("packageCode", "*"),
+                "planName": v.get("planName", "商业授权"),
+                "durationDays": v.get("durationDays", 30),
+                "maxDevices": v.get("maxDevices", 1),
+                "note": v.get("note", ""),
+                "disabled": bool(v.get("disabled", False)),
+                "activatedAtTs": int(v.get("activatedAtTs") or 0),
+                "expiresAtTs": exp_ts,
+                "expiresAt": time.strftime("%Y-%m-%d %H:%M", time.localtime(exp_ts)) if exp_ts > 0 else "",
+                "expired": bool(exp_ts > 0 and now_ts >= exp_ts),
+                "boundDevices": v.get("boundDevices") or {},
+            })
         payload = {
             "ok": True,
-            "serverVersion": "0.6.0",
+            "serverVersion": "0.7.0",
             "devices": devs,
             "packages": pkgs,
+            "pools": pools_info,
+            "licenses": lic_list,
             "logs": list(GLOBAL_LOGS)[-140:],
         }
         await send_http_response(writer, "200 OK", "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        return
+
+    if method == "POST" and parsed_path == "/api/admin/pool":
+        if not _is_same_origin_post(headers):
+            await send_http_response(writer, "403 Forbidden", "application/json; charset=utf-8", b'{"ok":false,"error":"Cross-origin POST forbidden"}')
+            return
+        try:
+            req = json.loads(body_bytes.decode("utf-8") or "{}")
+        except Exception:
+            req = {}
+        act = str(req.get("action") or "")
+        pool_name = _sanitize_pool_name(req.get("pool"), "tiktok_accounts")
+        pdir = _pools_dir(packages_dir)
+        async with DATA_STORE_LOCK:
+            if act == "push_lines":
+                qfile = pdir / f"{pool_name}.queue.json"
+                existing: list[Any] = []
+                if qfile.is_file():
+                    try:
+                        loaded = json.loads(qfile.read_text(encoding="utf-8"))
+                        if isinstance(loaded, list):
+                            existing = loaded
+                    except Exception:
+                        pass
+                dedup = bool(req.get("dedup", True))
+                seen = set(existing) if dedup else set()
+                added = 0
+                for line in req.get("lines") or []:
+                    s = str(line).strip()
+                    if not s:
+                        continue
+                    if dedup and s in seen:
+                        continue
+                    existing.append(s)
+                    seen.add(s)
+                    added += 1
+                qfile.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+                out = {"ok": True, "added": added, "remaining": len(existing)}
+            elif act == "clear_queue":
+                qfile = pdir / f"{pool_name}.queue.json"
+                if qfile.is_file():
+                    qfile.unlink()
+                out = {"ok": True}
+            elif act == "clear_results":
+                rfile = pdir / f"{pool_name}.results.jsonl"
+                if rfile.is_file():
+                    rfile.unlink()
+                out = {"ok": True}
+            else:
+                out = {"ok": False, "error": "未知池操作"}
+        await send_http_response(writer, "200 OK", "application/json; charset=utf-8", json.dumps(out, ensure_ascii=False).encode("utf-8"))
+        return
+
+    if method == "GET" and parsed_path == "/api/admin/pool/export":
+        qs = urllib.parse.parse_qs(raw_path.split("?", 1)[1] if "?" in raw_path else "")
+        pool_name = _sanitize_pool_name((qs.get("pool") or ["results"])[0], "results")
+        rfile = _pools_dir(packages_dir) / f"{pool_name}.results.jsonl"
+        rows: list[Dict[str, Any]] = []
+        fieldnames: list[str] = []
+        if rfile.is_file():
+            for line in rfile.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        rows.append(obj)
+                        for k in obj.keys():
+                            if k not in fieldnames:
+                                fieldnames.append(k)
+                except Exception:
+                    pass
+        sio = io.StringIO()
+        if fieldnames:
+            writer_csv = csv.DictWriter(sio, fieldnames=fieldnames)
+            writer_csv.writeheader()
+            for r in rows:
+                writer_csv.writerow({k: r.get(k, "") for k in fieldnames})
+        csv_bytes = b"\xef\xbb\xbf" + sio.getvalue().encode("utf-8")
+        await send_http_response(
+            writer,
+            "200 OK",
+            "text/csv; charset=utf-8",
+            csv_bytes,
+            extra_headers=f'Content-Disposition: attachment; filename="{pool_name}.csv"\r\n',
+        )
+        return
+
+    if method == "POST" and parsed_path == "/api/admin/license":
+        if not _is_same_origin_post(headers):
+            await send_http_response(writer, "403 Forbidden", "application/json; charset=utf-8", b'{"ok":false,"error":"Cross-origin POST forbidden"}')
+            return
+        try:
+            req = json.loads(body_bytes.decode("utf-8") or "{}")
+        except Exception:
+            req = {}
+        act = str(req.get("action") or "")
+        async with DATA_STORE_LOCK:
+            all_lics = _load_licenses(packages_dir)
+            if act == "create":
+                pkg_code = _sanitize_log_str(req.get("packageCode") or "*", 48).strip() or "*"
+                days = max(1, min(36500, int(req.get("durationDays") or 30)))
+                plan_name = _sanitize_log_str(req.get("planName") or f"{days}天卡", 48)
+                max_devs = max(1, min(5000, int(req.get("maxDevices") or 1)))
+                cnt = max(1, min(100, int(req.get("count") or 1)))
+                note = _sanitize_log_str(req.get("note") or "", 120)
+                created_keys = []
+                now_ts = int(time.time())
+                for _ in range(cnt):
+                    parts = [secrets.token_hex(2).upper() for _ in range(3)]
+                    new_key = f"IAUTO-{'-'.join(parts)}"
+                    all_lics[new_key] = {
+                        "packageCode": pkg_code,
+                        "durationDays": days,
+                        "planName": plan_name,
+                        "maxDevices": max_devs,
+                        "note": note,
+                        "disabled": False,
+                        "createdAtTs": now_ts,
+                        "activatedAtTs": 0,
+                        "expiresAtTs": 0,
+                        "boundDevices": {},
+                    }
+                    created_keys.append(new_key)
+                _save_licenses(packages_dir, all_lics)
+                out = {"ok": True, "createdKeys": created_keys}
+            elif act == "toggle_disable":
+                k = str(req.get("key") or "")
+                if k in all_lics:
+                    all_lics[k]["disabled"] = not bool(all_lics[k].get("disabled"))
+                    _save_licenses(packages_dir, all_lics)
+                out = {"ok": True}
+            elif act == "unbind_devices":
+                k = str(req.get("key") or "")
+                if k in all_lics:
+                    all_lics[k]["boundDevices"] = {}
+                    _save_licenses(packages_dir, all_lics)
+                out = {"ok": True}
+            elif act == "delete":
+                k = str(req.get("key") or "")
+                all_lics.pop(k, None)
+                _save_licenses(packages_dir, all_lics)
+                out = {"ok": True}
+            else:
+                out = {"ok": False, "error": "未知卡密管理操作"}
+        await send_http_response(writer, "200 OK", "application/json; charset=utf-8", json.dumps(out, ensure_ascii=False).encode("utf-8"))
         return
 
     if method == "GET" and parsed_path.startswith("/api/admin/frame/"):
@@ -875,7 +1453,7 @@ async def handle_client(
         writer.write(handshake.encode("ascii"))
         await writer.drain()
 
-        await agent.send_json("server.welcome", {"serverVersion": "0.6.0"})
+        await agent.send_json("server.welcome", {"serverVersion": "0.7.0"})
 
         # 支持 RFC 6455 分片帧重组 (URLSessionWebSocketTask 发送 >16KB 验证码大截图时会自动拆为 FIN=0 + opcode=0x0 延续帧)
         frag_opcode: Optional[int] = None
@@ -1295,8 +1873,8 @@ async def main_async(
     pkgs = list_hosted_packages(packages_dir)
     auth_desc = "已启用 Token 鉴权保护" if auth_token else "开放模式 (公网部署建议加 --token <口令>)"
     print("==========================================================================")
-    print(f" ☁️ iAutoJS v0.6.0 脚本包编号下载 & 可视化群控大屏 & 无线自激活服务器已启动！")
-    print(f" 🖥️ 网页可视化群控大屏 : http://127.0.0.1:{port}/admin  (投屏墙 / 批量群发 / 远程过滑块)")
+    print(f" ☁️ iAutoJS v0.7.0 脚本包下载 · 群控大屏 · 中央号池 · 商业卡密服务器已启动！")
+    print(f" 🖥️ 网页可视化群控后台 : http://127.0.0.1:{port}/admin  (投屏墙 / 中央号池 / 在线发卡)")
     print(f" 📦 手机输编号下载地址 : http://<服务器IP>:{port}  (托管目录: {packages_dir}, 现有 {len(pkgs)} 个包)")
     print(f" 🔗 手机群控 WebSocket : ws://<服务器IP>:{port}/ws/v1/agent")
     print(f" 🔒 服务端访问鉴权模式 : {auth_desc}")

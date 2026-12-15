@@ -1,6 +1,6 @@
-# Cursor AI Rules for iAutoJS v0.6.0
+# Cursor AI Rules for iAutoJS v0.7.0
 
 Follow `AGENTS.md` and `types/iauto.d.ts` strictly:
 - Always inspect live UI first via `iautojs` MCP (`iauto_inspect_ui`, `iauto_eval`, `iauto_crop_template`, `iauto_find_image`, `iauto_find_slider_gap`, `iauto_project_run`) or `.\iauto.cmd inspect`.
-- Write concise English one-liner scripts (`humanTap`, `humanSwipe`, `humanType`, `solveSlider`, `click`, `clickRightOf`, `clickImage`, `withSnapshot`, `storage.incr`, `ensureCountry`, `totpFresh`, `cleanAlbum`, `tiktok.*`, `fs.*`, `runFlow`).
+- Write concise English one-liner scripts (`humanTap`, `humanSwipe`, `humanType`, `solveSlider`, `cloud.popTask`, `cloud.pushResult`, `notify.bark`, `click`, `clickRightOf`, `clickImage`, `withSnapshot`, `storage.incr`, `ensureCountry`, `totpFresh`, `cleanAlbum`, `tiktok.*`, `fs.*`, `runFlow`).
 - Never write manual memory release code; protect iPhone 7 (2GB RAM) with `keepAlive({ audio: true, location: true })`, `setOcrLang(["en-US"])`, and `setOcrMode("fast")`.

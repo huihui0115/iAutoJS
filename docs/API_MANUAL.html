@@ -205,8 +205,8 @@
   <header class="navbar">
     <div class="brand-box">
       <span class="brand-logo">iA</span>
-      <span>iAutoJS v0.6.0 开发函数手册</span>
-      <span class="ver-pill">iOS 15 - 27 免越狱 · 拟人防风控</span>
+      <span>iAutoJS v0.7.0 开发函数手册</span>
+      <span class="ver-pill">iOS 15 - 27 免越狱 · 拟人防风控 · 云控商业版</span>
     </div>
     <div class="search-box">
       <input id="filterInput" type="text" placeholder="🔍 过滤左侧函数树 (输入中文或函数名，如: VPN / 随机点击 / 相册 / 线程 / toast)..." oninput="renderTree()" />
@@ -995,15 +995,16 @@
         funcs: [
           {
             id: "ui_config_dialog",
-            fn: "ui.getConfig / alert / confirm / prompt",
-            cn: "读取打包UI界面参数与原生弹窗",
-            desc: "读取用户在手机端脚本配置界面填写的表单参数（开关、输入框、下拉框）；或弹出原生阻塞式对话框让用户确认/输入文字。",
-            proto: "const cfg = ui.getConfig()  |  alert(title, msg)  |  confirm(title, msg)  |  prompt(title, def?)",
+            fn: "ui.getConfig / ui.getLicense / alert / prompt",
+            cn: "动态UI 2.0多标签参数、商业卡密状态与原生弹窗",
+            tag: "v0.7 升级",
+            desc: "支持 ui.json 多标签页 tabs、slider 滑块、segmented 分段单选、multiselect 多选胶囊、password 密钥框及多套方案预设切换；project.json 开启 requireLicense: true 后可通过 ui.getLicense() 读取商业卡密套餐与剩余有效小时数。",
+            proto: "const cfg = ui.getConfig()  |  const lic = ui.getLicense()  |  confirm(title, msg)",
             params: [
-              ["title, msg", "string", "必填", "对话框标题与正文"]
+              ["title, msg", "string", "可选", "对话框标题与正文"]
             ],
-            ret: "object | boolean | string",
-            code: `const cfg = ui.getConfig();\nif (confirm("启动确认", "是否清空历史采集记录重新开始？")) {\n  fs.remove("visited.txt");\n}`
+            ret: "object | LicenseStatusInfo | boolean | string",
+            code: `const cfg = ui.getConfig();\nconst lic = ui.getLicense();\nlog("当前模式:", cfg.mode, "授权到期:", lic.expiresAt || "免费自用版");`
           },
           {
             id: "fs_queue",
@@ -1066,6 +1067,20 @@
             ],
             ret: "any | number | boolean",
             code: `const stats = storage.open("tiktok_daily");\nconst count = stats.incr("watched_videos", 1);\nstats.set("last_author", { handle: "@khaby.lame", ts: Date.now() });\nlog("今日累计刷视频:", count, "详情:", stats.all());`
+          },
+          {
+            id: "cloud_pool_notify",
+            fn: "cloud.popTask / cloud.pushResult / notify.*",
+            cn: "中央号池多机零撞号抢单、CSV战报汇总与微信/飞书/Bark通知",
+            tag: "v0.7 矩阵王炸",
+            desc: "多台手机并发调用 cloud.popTask('池名') 从 :9100 服务器中央号池原子领号（100% 零重复撞号）；跑完调用 cloud.pushResult('结果池', {...}) 自动汇总为服务器 Excel CSV 报表；notify.* 一行代码将战报推送到 Bark / 飞书 / 钉钉 / 企业微信 / Telegram；同时引擎现已原生内置 console.* 与 setTimeout / setInterval / async Promise 事件循环。",
+            proto: "cloud.popTask(pool)  |  cloud.pushResult(pool, obj)  |  notify.bark(key, title, body)  |  notify.feishu(url, title, text)",
+            params: [
+              ["pool", "string", "必填", "在 :9100/admin 网页后台创建的号池或结果池名称"],
+              ["rowData", "object", "必填 (pushResult)", "任意键值对对象，后台自动生成 CSV 表头与数据行"]
+            ],
+            ret: "any | null | boolean",
+            code: `// 1. 从 :9100 中央共享号池原子领取 1 条待跑账号（20台手机同时跑绝不撞号）\nconst acc = cloud.popTask("tiktok_accounts");\nif (!acc) abort("中央号池已全部跑完！");\n\n// 2. 回传本机采集战果到服务器统一汇总为 Excel CSV\ncloud.pushResult("tiktok_leads", { account: acc, followers: 52800, country: "US" });\n\n// 3. 任务结束秒推战报到手机 Bark 或飞书群\nnotify.bark("YOUR_BARK_KEY", "TikTok 矩阵战报", "账号 " + acc + " 养号完成！");`
           },
           {
             id: "flow_watcher_cloud",

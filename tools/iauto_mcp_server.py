@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v0.6.0 标准 MCP Server (stdio JSON-RPC 2.0)
+iAutoJS v0.7.0 标准 MCP Server (stdio JSON-RPC 2.0)
 兼容所有主流 AI 客户端：OpenAI Codex CLI、Claude Code、VS Code Cline/Roo Code (DeepSeek)、Cursor、Continue、Antigravity。
 同时自适应支持 newline-delimited JSON (MCP 2024-11-05+) 与分片安全的 Content-Length 帧头模式，并复用持久 USB/Wi-Fi 连接通道。
 """
@@ -23,7 +23,7 @@ from iauto_project import (
 
 SERVER_INFO = {
     "name": "iautojs-mcp",
-    "version": "0.6.0",
+    "version": "0.7.0",
 }
 
 _CLIENT_POOL: Dict[str, IAutoClient] = {}

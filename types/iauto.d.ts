@@ -500,11 +500,22 @@ declare const crypto: CryptoSuite;
 
 declare function require(modulePath: string): any;
 
+interface LicenseStatusInfo {
+  licensed: boolean;
+  requireLicense?: boolean;
+  mode: "free" | "online" | "offline_grace";
+  planName?: string;
+  expiresAt?: string;
+  remainingHours?: number;
+}
+
 interface UISuite {
-  /** 读取用户在手机端动态 UI 参数界面上填写保存的全部配置项（自动融合云控下发覆盖参数） */
+  /** 读取用户在手机端动态 UI 2.0 参数界面（含多标签 tabs / slider / segmented / multiselect）上填写保存的全部配置项 */
   getConfig<T extends Record<string, any> = Record<string, any>>(defaults?: T): T;
   /** 读取单个 UI 配置字段 */
   get<T = any>(key: string, defaultValue?: T): T;
+  /** 读取当前加密脚本包的商业授权卡密状态与剩余有效时长 */
+  getLicense(): LicenseStatusInfo;
 }
 declare const ui: UISuite;
 
@@ -571,10 +582,47 @@ interface CloudSuite {
   config(): Record<string, any>;
   report(eventName: string, payload?: Record<string, any>): boolean;
   requestHuman(reason?: string | { reason?: string; timeoutMs?: number }, timeoutMs?: number): boolean;
+  /** 从 :9100 云控服务器中央共享号池/任务池原子领取 1 条数据（多机并发 100% 零撞号，池空返回 null） */
+  popTask<T = any>(poolName?: string, serverUrl?: string): T | null;
+  /** 向 :9100 云控服务器中央战果池提交 1 条记录（服务器自动汇总生成 UTF-8 BOM Excel CSV 报表） */
+  pushResult(poolName: string, rowData: Record<string, any> | any, serverUrl?: string): boolean;
 }
 declare const cloud: CloudSuite;
 declare function requestHuman(reason?: string | { reason?: string; timeoutMs?: number }, timeoutMs?: number): boolean;
 declare function reportCloud(eventName: string, payload?: Record<string, any>): boolean;
+declare function popCloudTask<T = any>(poolName?: string, serverUrl?: string): T | null;
+declare function pushCloudResult(poolName: string, rowData: Record<string, any> | any, serverUrl?: string): boolean;
+
+interface NotifySuite {
+  /** 通用 Webhook JSON 推送 */
+  webhook(url: string, payload?: Record<string, any>, headers?: Record<string, string>, timeoutMs?: number): boolean;
+  /** iOS Bark 秒级通知推送（支持传纯 DeviceKey 或完整自建 Bark 服务器地址） */
+  bark(keyOrUrl: string, titleOrBody: string, maybeBodyOrOptions?: string | Record<string, any>, options?: Record<string, any>): boolean;
+  /** 飞书自定义群机器人推送 */
+  feishu(webhookUrl: string, titleOrText: string, maybeText?: string): boolean;
+  /** 钉钉自定义群机器人推送 */
+  dingtalk(webhookUrl: string, text: string): boolean;
+  /** 企业微信自定义群机器人推送 */
+  wecom(webhookUrl: string, text: string): boolean;
+  /** Telegram 机器人消息推送 */
+  telegram(botToken: string, chatId: string | number, text: string): boolean;
+}
+declare const notify: NotifySuite;
+
+interface ConsoleAPI {
+  log(...args: any[]): void;
+  info(...args: any[]): void;
+  debug(...args: any[]): void;
+  warn(...args: any[]): void;
+  error(...args: any[]): void;
+  time(label?: string): void;
+  timeEnd(label?: string): void;
+}
+declare const console: ConsoleAPI;
+declare function setTimeout(callback: (...args: any[]) => void, delayMs?: number, ...args: any[]): number;
+declare function clearTimeout(timerId: number): void;
+declare function setInterval(callback: (...args: any[]) => void, intervalMs?: number, ...args: any[]): number;
+declare function clearInterval(timerId: number): void;
 
 interface FlowRule {
   name?: string;

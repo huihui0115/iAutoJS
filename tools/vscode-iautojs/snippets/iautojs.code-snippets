@@ -1,9 +1,10 @@
 {
   "TikTok Warmup Loop": {
     "prefix": "ttwarm",
-    "description": "TikTok human-like video warmup loop",
+    "description": "TikTok human-like Bezier video warmup loop",
     "body": [
       "setOcrLang([\"en-US\"]);",
+      "setOcrMode(\"fast\");",
       "tiktok.autoGuard();",
       "",
       "if (tiktok.open()) {",
@@ -26,6 +27,41 @@
     "body": [
       "const ipInfo = ensureCountry(\"${1:US}\");",
       "log(\"Exit IP OK:\", ipInfo.ip, ipInfo.country, ipInfo.city);"
+    ]
+  },
+  "Auto Solve Slider Captcha": {
+    "prefix": "ttslider",
+    "description": "Auto solve puzzle slider captcha with cloud human fallback",
+    "body": [
+      "const cap = solveSlider(\"${1:slider_btn.png}\", ${2:null}, { retries: 2, fallbackHuman: true });",
+      "log(\"Slider result:\", cap);"
+    ]
+  },
+  "Cloud Central Account Pool & CSV Report": {
+    "prefix": "ttpool",
+    "description": "Atomically pop account from :9100 central pool and push result row to CSV",
+    "body": [
+      "const task = cloud.popTask(\"${1:tiktok_accounts}\");",
+      "if (!task) abort(\"中央号池已领完！\");",
+      "log(\"领到任务:\", task);",
+      "$0",
+      "cloud.pushResult(\"${2:tiktok_leads}\", { task: task, status: \"done\" });"
+    ]
+  },
+  "Webhook / Bark Report Notification": {
+    "prefix": "ttnotify",
+    "description": "Push completion report via Bark / Feishu / WeCom / Telegram",
+    "body": [
+      "notify.bark(\"${1:YOUR_BARK_KEY}\", \"${2:TikTok 矩阵战报}\", \"${3:本机任务已全部完成！}\");"
+    ]
+  },
+  "Persistent Atomic KV Storage": {
+    "prefix": "ttstore",
+    "description": "Open isolated persistent JSON KV storage namespace",
+    "body": [
+      "const db = storage.open(\"${1:tiktok_daily}\");",
+      "const total = db.incr(\"${2:watched_count}\", 1);",
+      "log(\"累计数量:\", total);"
     ]
   },
   "Anti-Stuck State Machine Flow": {

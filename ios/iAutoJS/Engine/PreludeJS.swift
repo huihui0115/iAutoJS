@@ -20,6 +20,173 @@ enum PreludeJS {
   }
 
   // =========================================================================
+  // 0. Standard `console.*` + Single-Thread Interruptible Timer & Async Promise Loop
+  // =========================================================================
+  function __formatConsoleArgs(args) {
+    const parts = [];
+    for (let i = 0; i < args.length; i++) {
+      const v = args[i];
+      if (v === null) parts.push("null");
+      else if (v === undefined) parts.push("undefined");
+      else if (v instanceof Error) parts.push(v.stack ? `${v.message}\n${v.stack}` : String(v));
+      else if (typeof v === "object") {
+        try { parts.push(JSON.stringify(v)); } catch (_) { parts.push(String(v)); }
+      } else {
+        parts.push(String(v));
+      }
+    }
+    return parts.join(" ");
+  }
+
+  const __consoleTimers = Object.create(null);
+  const console = {
+    log: function () {
+      const msg = __formatConsoleArgs(arguments);
+      if (typeof __logLevel === "function") __logLevel("JS", msg);
+      else log(msg);
+    },
+    info: function () {
+      const msg = __formatConsoleArgs(arguments);
+      if (typeof __logLevel === "function") __logLevel("INFO", msg);
+      else log("[INFO]", msg);
+    },
+    debug: function () {
+      const msg = __formatConsoleArgs(arguments);
+      if (typeof __logLevel === "function") __logLevel("JS", "[DEBUG] " + msg);
+      else log("[DEBUG]", msg);
+    },
+    warn: function () {
+      const msg = __formatConsoleArgs(arguments);
+      if (typeof __logLevel === "function") __logLevel("WARN", msg);
+      else log("[WARN]", msg);
+    },
+    error: function () {
+      const msg = __formatConsoleArgs(arguments);
+      if (typeof __logLevel === "function") __logLevel("ERROR", msg);
+      else log("[ERROR]", msg);
+    },
+    time: function (label) {
+      __consoleTimers[String(label || "default")] = Date.now();
+    },
+    timeEnd: function (label) {
+      const k = String(label || "default");
+      const t0 = __consoleTimers[k];
+      if (t0 !== undefined) {
+        delete __consoleTimers[k];
+        console.info(`${k}: ${Date.now() - t0}ms`);
+      }
+    }
+  };
+
+  let __nextTimerId = 1;
+  const __timerQueue = [];
+
+  function setTimeout(callback, delayMs) {
+    if (typeof callback !== "function") {
+      throw new TypeError("setTimeout expects a function callback");
+    }
+    const id = __nextTimerId++;
+    const waitMs = Math.max(0, Number(delayMs || 0));
+    const extraArgs = Array.prototype.slice.call(arguments, 2);
+    __timerQueue.push({
+      id: id,
+      dueAt: Date.now() + waitMs,
+      intervalMs: waitMs,
+      repeat: false,
+      fn: callback,
+      args: extraArgs
+    });
+    return id;
+  }
+
+  function setInterval(callback, intervalMs) {
+    if (typeof callback !== "function") {
+      throw new TypeError("setInterval expects a function callback");
+    }
+    const id = __nextTimerId++;
+    const gap = Math.max(10, Number(intervalMs || 10));
+    const extraArgs = Array.prototype.slice.call(arguments, 2);
+    __timerQueue.push({
+      id: id,
+      dueAt: Date.now() + gap,
+      intervalMs: gap,
+      repeat: true,
+      fn: callback,
+      args: extraArgs
+    });
+    return id;
+  }
+
+  function clearTimeout(timerId) {
+    const id = Number(timerId);
+    for (let i = __timerQueue.length - 1; i >= 0; i--) {
+      if (__timerQueue[i].id === id) {
+        __timerQueue.splice(i, 1);
+      }
+    }
+  }
+  const clearInterval = clearTimeout;
+
+  let __pendingTopPromises = 0;
+  let __topPromiseHasRejection = false;
+  let __topPromiseRejectedErr = null;
+
+  function __trackTopPromise(topResult) {
+    if (topResult && (typeof topResult === "object" || typeof topResult === "function") && typeof topResult.then === "function") {
+      __pendingTopPromises++;
+      topResult.then(
+        function () { __pendingTopPromises = Math.max(0, __pendingTopPromises - 1); },
+        function (err) {
+          __pendingTopPromises = Math.max(0, __pendingTopPromises - 1);
+          __topPromiseHasRejection = true;
+          __topPromiseRejectedErr = err;
+        }
+      );
+    }
+  }
+
+  /**
+   * 单步推进事件循环并立即将栈帧交还宿主，使 JavaScriptCore 自动排空所有 async/await Promise 微任务链：
+   * 返回值: -1 = 队列与顶层 Promise 已全部完成；>= 0 = 距离下一最近定时器的等待毫秒数
+   */
+  function __stepEventLoop() {
+    if (__topPromiseHasRejection) {
+      const err = __topPromiseRejectedErr;
+      __topPromiseHasRejection = false;
+      __topPromiseRejectedErr = null;
+      __timerQueue.length = 0;
+      throw err;
+    }
+    if (isStopped()) {
+      __timerQueue.length = 0;
+      return -1;
+    }
+    if (__timerQueue.length === 0) {
+      return __pendingTopPromises > 0 ? 15 : -1;
+    }
+
+    __timerQueue.sort(function (a, b) { return a.dueAt - b.dueAt; });
+    const now = Date.now();
+    if (__timerQueue[0].dueAt > now) {
+      return Math.min(60, Math.max(1, __timerQueue[0].dueAt - now));
+    }
+
+    // 触发当前已到期的所有定时器，随后立即返回宿主以排空回调内 resolve() 产生的微任务
+    let guardCount = 0;
+    while (!isStopped() && __timerQueue.length > 0 && __timerQueue[0].dueAt <= Date.now() && guardCount < 64) {
+      guardCount++;
+      const task = __timerQueue.shift();
+      if (task.repeat) {
+        task.dueAt = Date.now() + task.intervalMs;
+        __timerQueue.push(task);
+      }
+      task.fn.apply(global, task.args);
+      __timerQueue.sort(function (a, b) { return a.dueAt - b.dueAt; });
+    }
+    return 0;
+  }
+
+  // =========================================================================
   // 1. Overseas & TikTok Ecosystem App Registry + Device Extensions
   // =========================================================================
   const APP_MAP = {
@@ -1768,6 +1935,9 @@ enum PreludeJS {
     get: function (key, defaultValue) {
       const all = ui.getConfig();
       return (all && all[key] !== undefined) ? all[key] : defaultValue;
+    },
+    getLicense: function () {
+      return (typeof __getLicenseInfo === "function") ? (__getLicenseInfo() || { licensed: true, mode: "free" }) : { licensed: true, mode: "free" };
     }
   };
 
@@ -1854,6 +2024,25 @@ enum PreludeJS {
     storage.set(key, values || {});
   }
 
+  function __resolveCloudHttpTarget(serverOverride) {
+    const info = (typeof __cloudConnectionInfo === "function") ? (__cloudConnectionInfo() || {}) : {};
+    let base = String(serverOverride || info.httpBaseURL || "").trim().replace(/\/+$/, "");
+    if (base.indexOf("ws://") === 0) base = "http://" + base.slice(5);
+    else if (base.indexOf("wss://") === 0) base = "https://" + base.slice(6);
+    base = base.replace(/\/ws(\/.*)?$/, "");
+    const headers = {};
+    if (info.token) {
+      headers["X-IAuto-Token"] = String(info.token);
+      headers["Authorization"] = "Bearer " + String(info.token);
+    }
+    return {
+      base: base,
+      headers: headers,
+      deviceId: String(info.deviceId || ""),
+      alias: String(info.alias || "")
+    };
+  }
+
   const cloud = {
     config: function () { return (typeof __cloudGetConfig === "function") ? (__cloudGetConfig() || {}) : {}; },
     report: function (eventName, payload) {
@@ -1863,10 +2052,122 @@ enum PreludeJS {
       const msg = (typeof reason === "object" && reason !== null) ? String(reason.reason || "Human verification needed") : String(reason || "Human verification needed");
       const ms = (typeof reason === "object" && reason !== null && reason.timeoutMs) ? Number(reason.timeoutMs) : (timeoutMs || 300000);
       return (typeof __requestHuman === "function") ? __requestHuman(msg, ms) : false;
+    },
+    /**
+     * 从 :9100 云控服务器中央共享号池/任务池原子领取 1 条数据（多机并发 100% 零撞号，池空返回 null）
+     */
+    popTask: function (poolName, serverUrl) {
+      const pool = String(poolName || "default").trim();
+      const ctx = __resolveCloudHttpTarget(serverUrl);
+      if (!ctx.base) return null;
+      const resp = http.postJSON(ctx.base + "/api/pool/pop", {
+        pool: pool,
+        deviceId: ctx.deviceId,
+        alias: ctx.alias
+      }, ctx.headers, 8000);
+      if (!resp || !resp.ok || !resp.body) return null;
+      try {
+        const parsed = JSON.parse(resp.body);
+        return (parsed && parsed.ok && parsed.item !== undefined) ? parsed.item : null;
+      } catch (_) {
+        return null;
+      }
+    },
+    /**
+     * 向 :9100 云控服务器中央结果池提交 1 条采集线索或养号战报（服务器自动汇总生成 Excel 可直开的 CSV 总表）
+     */
+    pushResult: function (poolName, rowData, serverUrl) {
+      const pool = String(poolName || "results").trim();
+      const ctx = __resolveCloudHttpTarget(serverUrl);
+      if (!ctx.base) return false;
+      const resp = http.postJSON(ctx.base + "/api/pool/push", {
+        pool: pool,
+        deviceId: ctx.deviceId,
+        alias: ctx.alias,
+        data: rowData
+      }, ctx.headers, 8000);
+      if (!resp || !resp.ok || !resp.body) return false;
+      try {
+        const parsed = JSON.parse(resp.body);
+        return Boolean(parsed && parsed.ok);
+      } catch (_) {
+        return false;
+      }
     }
   };
   function requestHuman(reason, timeoutMs) { return cloud.requestHuman(reason, timeoutMs); }
   function reportCloud(eventName, payload) { return cloud.report(eventName, payload); }
+  function popCloudTask(poolName, serverUrl) { return cloud.popTask(poolName, serverUrl); }
+  function pushCloudResult(poolName, rowData, serverUrl) { return cloud.pushResult(poolName, rowData, serverUrl); }
+
+  // =========================================================================
+  // 8.5 Multi-Channel Notification & Alert Webhook Suite (`notify.*`)
+  // =========================================================================
+  const notify = {
+    webhook: function (url, payload, headers, timeoutMs) {
+      if (!url) return false;
+      const resp = http.postJSON(String(url), payload || {}, headers || {}, timeoutMs || 8000);
+      return Boolean(resp && resp.ok);
+    },
+    /** iOS Bark 秒级推送：支持传纯 DeviceKey 或完整自建 Bark 服务器地址 */
+    bark: function (keyOrUrl, titleOrBody, maybeBody, options) {
+      const raw = String(keyOrUrl || "").trim();
+      if (!raw) return false;
+      const endpoint = /^https?:\/\//i.test(raw) ? raw.replace(/\/+$/, "") : ("https://api.day.app/" + encodeURIComponent(raw));
+      const hasTwo = (maybeBody !== undefined && typeof maybeBody !== "object");
+      const title = hasTwo ? String(titleOrBody ?? "iAutoJS") : "iAutoJS 战报";
+      const body = hasTwo ? String(maybeBody ?? "") : String(titleOrBody ?? "");
+      const opts = (typeof maybeBody === "object" && maybeBody !== null) ? maybeBody : (options || {});
+      const payload = Object.assign({
+        title: title,
+        body: body,
+        group: opts.group || "iAutoJS"
+      }, opts);
+      const resp = http.postJSON(endpoint, payload, {}, 8000);
+      return Boolean(resp && resp.ok);
+    },
+    /** 飞书自定义群机器人推送 */
+    feishu: function (webhookUrl, titleOrText, maybeText) {
+      if (!webhookUrl) return false;
+      const text = (maybeText === undefined)
+        ? String(titleOrText ?? "")
+        : (`【${titleOrText}】\n${maybeText}`);
+      const resp = http.postJSON(String(webhookUrl), {
+        msg_type: "text",
+        content: { text: text }
+      }, {}, 8000);
+      return Boolean(resp && resp.ok);
+    },
+    /** 钉钉自定义群机器人推送 */
+    dingtalk: function (webhookUrl, text) {
+      if (!webhookUrl) return false;
+      const resp = http.postJSON(String(webhookUrl), {
+        msgtype: "text",
+        text: { content: String(text ?? "") }
+      }, {}, 8000);
+      return Boolean(resp && resp.ok);
+    },
+    /** 企业微信自定义群机器人推送 */
+    wecom: function (webhookUrl, text) {
+      if (!webhookUrl) return false;
+      const resp = http.postJSON(String(webhookUrl), {
+        msgtype: "text",
+        text: { content: String(text ?? "") }
+      }, {}, 8000);
+      return Boolean(resp && resp.ok);
+    },
+    /** Telegram 机器人消息推送 */
+    telegram: function (botToken, chatId, text) {
+      const tk = String(botToken || "").trim();
+      if (!tk || !chatId) return false;
+      const url = "https://api.telegram.org/bot" + tk + "/sendMessage";
+      const resp = http.postJSON(url, {
+        chat_id: String(chatId),
+        text: String(text ?? "")
+      }, {}, 10000);
+      return Boolean(resp && resp.ok);
+    }
+  };
 
   function runFlow(rules, options) {
     const opts = Object.assign({ maxSteps: 500, intervalMs: 600, stuckTimeoutMs: 45000, onStuck: null }, options || {});
@@ -2029,8 +2330,11 @@ enum PreludeJS {
     findImage, findAllImages, existsImage, waitImage, clickImage, clickImageRandom,
     scanQRCode, generateQRCode, findSliderGap, solveSlider, screenshot,
     getColor, matchColor, findColor, findColors, clickColor, clickColors,
-    fs, require, ui, threads, retry, defineConfig, saveConfig, cloud, requestHuman, reportCloud, runFlow,
-    autoDismiss, tiktok
+    fs, require, ui, threads, retry, defineConfig, saveConfig,
+    cloud, requestHuman, reportCloud, popCloudTask, pushCloudResult, notify,
+    console, setTimeout, clearTimeout, setInterval, clearInterval,
+    __trackTopPromise, __stepEventLoop,
+    runFlow, autoDismiss, tiktok
   };
 
   for (const name in exportsMap) {

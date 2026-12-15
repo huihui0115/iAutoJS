@@ -133,7 +133,23 @@ final class CloudAgent: NSObject, ObservableObject {
 
     // MARK: - Keychain 硬件级持久化设备唯一 ID（卸载重签安装保持不变）
 
-    private static func loadOrCreateKeychainDeviceID() -> String {
+    func connectionContextSnapshot(fallbackServerURL: String = "") -> [String: String] {
+        lock.lock()
+        let rawSrv = _serverURLSnapshot
+        let tok = _tokenSnapshot
+        let al = _aliasSnapshot
+        lock.unlock()
+        let picked = rawSrv.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallbackServerURL : rawSrv
+        let httpBase = PackageStore.normalizeServerHTTPBase(picked)
+        return [
+            "httpBaseURL": httpBase,
+            "token": tok,
+            "deviceId": deviceId,
+            "alias": al.isEmpty ? DeviceMetricsCache.shared.snapshot.deviceName : al
+        ]
+    }
+
+    static func loadOrCreateKeychainDeviceID() -> String {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "com.iautojs.runner",

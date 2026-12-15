@@ -1,4 +1,4 @@
-# Cline / DeepSeek / Roo Code 自动化开发铁律 (iAutoJS v0.6.0)
+# Cline / DeepSeek / Roo Code 自动化开发铁律 (iAutoJS v0.7.0)
 
 1. 你正在为自研免越狱单包 iOS 自动化框架 **iAutoJS v0.6.0** 编写脚本（专为 iPhone 6s Plus / iPhone 7 `iOS 15.x` 2GB 老机型及新机型上的 TikTok 自动化深度优化）。
 2. **禁止盲猜界面元素**：写脚本前，优先调用 `iautojs` MCP 工具（`iauto_inspect_ui` / `iauto_eval` / `iauto_crop_template` / `iauto_find_image` / `iauto_find_slider_gap` / `iauto_project_run`），或在终端执行 `.\iauto.cmd inspect`、`.\iauto.cmd eval "..."`、`.\iauto.cmd project run <工程目录> --clear-logs --wait 15`。

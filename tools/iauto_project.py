@@ -295,14 +295,23 @@ def _compute_hmac_v2(mac_key: bytes, code: str, salt: bytes, iv: bytes, cipher: 
     return h.digest()
 
 
-def encrypt_bundle_iaenc(main_entry: str, modules: Dict[str, str], code: str) -> bytes:
+def encrypt_bundle_iaenc(
+    main_entry: str,
+    modules: Dict[str, str],
+    code: str,
+    require_license: bool = False,
+    license_server: str = "",
+) -> bytes:
     """生成 IAPKG2 认证加密包：PBKDF2-SHA256(12000轮) + 16B随机Salt + AES-256-CBC(16B随机IV) + Encrypt-then-HMAC-SHA256"""
     safe_code = sanitize_package_code(code)
-    body_obj = {
+    body_obj: Dict[str, Any] = {
         "format": 2,
         "main": main_entry,
         "modules": modules,
+        "requireLicense": bool(require_license),
     }
+    if license_server:
+        body_obj["licenseServer"] = str(license_server).strip()
     plain_bytes = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     salt = os.urandom(16)
     iv = os.urandom(16)
@@ -380,6 +389,7 @@ def init_project_folder(
             "version": "1.0.0",
             "description": "多文件模块化 iOS 自动化脚本工程",
             "main": "src/main.js",
+            "requireLicense": False,
         }
         proj_json_path.write_text(json.dumps(proj_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         created_files.append("project.json")
@@ -388,53 +398,83 @@ def init_project_folder(
     if not ui_json_path.exists() and not (folder / "ui.json").exists():
         default_ui = {
             "title": f"{proj_name} 参数设置",
-            "subtitle": "修改下方参数后点击『保存配置并立即启动』即可生效",
-            "items": [
+            "subtitle": "支持多标签分组、滑块与多套预设方案切换，点击『保存配置并立即启动』生效",
+            "tabs": [
                 {
-                    "type": "select",
-                    "key": "country",
-                    "label": "目标代理国家",
-                    "options": ["US", "GB", "JP", "DE", "SG"],
-                    "default": "US",
+                    "title": "基础任务",
+                    "items": [
+                        {
+                            "type": "segmented",
+                            "key": "mode",
+                            "label": "运行模式",
+                            "options": ["智能养号", "精准截流", "视频发布"],
+                            "default": "智能养号",
+                        },
+                        {
+                            "type": "select",
+                            "key": "country",
+                            "label": "目标代理国家",
+                            "options": ["US", "GB", "JP", "DE", "SG"],
+                            "default": "US",
+                        },
+                        {
+                            "type": "slider",
+                            "key": "maxCount",
+                            "label": "单轮刷视频条数",
+                            "default": 25,
+                            "min": 5,
+                            "max": 300,
+                            "step": 5,
+                            "unit": "条",
+                        },
+                        {
+                            "type": "slider",
+                            "key": "likePercent",
+                            "label": "随机点赞概率",
+                            "default": 15,
+                            "min": 0,
+                            "max": 100,
+                            "step": 5,
+                            "unit": "%",
+                        },
+                        {
+                            "type": "multiselect",
+                            "key": "actions",
+                            "label": "随机互动组合",
+                            "options": ["点赞", "收藏", "看评论", "随机关注"],
+                            "default": ["点赞", "看评论"],
+                        },
+                    ],
                 },
                 {
-                    "type": "number",
-                    "key": "maxCount",
-                    "label": "刷视频总条数",
-                    "default": 25,
-                    "min": 1,
-                    "max": 500,
-                },
-                {
-                    "type": "number",
-                    "key": "likeRate",
-                    "label": "随机点赞概率 (0~1)",
-                    "default": 0.15,
-                },
-                {
-                    "type": "switch",
-                    "key": "autoVpn",
-                    "label": "未开 VPN 时自动连接 VPN",
-                    "default": True,
-                },
-                {
-                    "type": "switch",
-                    "key": "launchTikTok",
-                    "label": "自检完成后自动启动 TikTok",
-                    "default": False,
-                },
-                {
-                    "type": "text",
-                    "key": "keyword",
-                    "label": "搜索关键词",
-                    "default": "fitness",
-                    "placeholder": "留空则直接刷推荐流",
-                },
-                {
-                    "type": "textarea",
-                    "key": "commentTpl",
-                    "label": "随机评论 Spintax 话术",
-                    "default": "{Awesome|Great|Nice} {video|clip}! {🔥|❤️|👏}",
+                    "title": "话术与环境",
+                    "items": [
+                        {
+                            "type": "switch",
+                            "key": "autoVpn",
+                            "label": "未开 VPN 时自动连接 VPN",
+                            "default": True,
+                        },
+                        {
+                            "type": "switch",
+                            "key": "launchTikTok",
+                            "label": "自检完成后自动启动 TikTok",
+                            "default": False,
+                        },
+                        {
+                            "type": "text",
+                            "key": "keyword",
+                            "label": "搜索关键词",
+                            "default": "fitness",
+                            "placeholder": "留空则直接刷推荐流",
+                        },
+                        {
+                            "type": "textarea",
+                            "key": "commentTpl",
+                            "label": "随机评论 Spintax 话术",
+                            "default": "{Awesome|Great|Nice} {video|clip}! {🔥|❤️|👏}",
+                        },
+                    ],
                 },
             ],
         }
@@ -615,22 +655,32 @@ def _collect_project_assets(folder_path: Path) -> Tuple[Dict[str, Any], Dict[str
 
 def extract_default_ui_config(ui_obj: Dict[str, Any]) -> Dict[str, Any]:
     cfg: Dict[str, Any] = {}
-    for item in ui_obj.get("items") or []:
+    all_items: List[Any] = []
+    if isinstance(ui_obj.get("tabs"), list) and ui_obj["tabs"]:
+        for tab in ui_obj["tabs"]:
+            if isinstance(tab, dict) and isinstance(tab.get("items"), list):
+                all_items.extend(tab["items"])
+    else:
+        all_items.extend(ui_obj.get("items") or [])
+
+    for item in all_items:
         if not isinstance(item, dict):
             continue
         ftype = str(item.get("type") or "text").lower()
         key = str(item.get("key") or "").strip()
-        if not key or ftype == "label":
+        if not key or ftype in ("label", "section"):
             continue
         if "default" in item:
             cfg[key] = item["default"]
         elif ftype == "switch":
             cfg[key] = False
-        elif ftype == "number":
-            cfg[key] = 0
-        elif ftype == "select":
+        elif ftype in ("number", "slider"):
+            cfg[key] = item.get("min", 0)
+        elif ftype in ("select", "segmented"):
             opts = item.get("options") or []
             cfg[key] = opts[0] if opts else ""
+        elif ftype == "multiselect":
+            cfg[key] = []
         else:
             cfg[key] = ""
     return cfg
@@ -695,8 +745,16 @@ def pack_project_folder(
     code = proj["code"]
     main_entry = proj["main"]
 
+    req_license = bool(proj.get("requireLicense", False))
+    lic_server = str(proj.get("licenseServer") or "").strip()
     compact_modules = {k: strip_js_comments_safe(v) for k, v in raw_modules.items()}
-    encrypted_bytes = encrypt_bundle_iaenc(main_entry=main_entry, modules=compact_modules, code=code)
+    encrypted_bytes = encrypt_bundle_iaenc(
+        main_entry=main_entry,
+        modules=compact_modules,
+        code=code,
+        require_license=req_license,
+        license_server=lic_server,
+    )
 
     # 原地自校验 IAPKG2 认证加密与防篡改验签，确保 100% 无损一致
     dec_main, dec_mods = _verify_bundle_iaenc_internal(encrypted_bytes, code=code)
@@ -720,7 +778,7 @@ def pack_project_folder(
         file_list.append(rel_img)
 
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    manifest = {
+    manifest: Dict[str, Any] = {
         "formatVersion": 2,
         "code": code,
         "name": str(proj.get("name") or f"脚本 #{code}"),
@@ -729,7 +787,10 @@ def pack_project_folder(
         "main": main_entry,
         "files": file_list,
         "updatedAt": now_str,
+        "requireLicense": req_license,
     }
+    if lic_server:
+        manifest["licenseServer"] = lic_server
     (pkg_out_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

@@ -1,6 +1,6 @@
 //
 //  ContentView.swift
-//  iAutoJS v0.6.0 手机端四标签工作台
+//  iAutoJS v0.7.0 手机端四标签工作台
 //  （按编号下载加密脚本包 + ui.json 原生动态参数界面 [禁止手机查看/编辑源码] + 冷启动自动自激活 + 底部安卓风悬浮 Toast，100% 兼容 iOS 15.0+）
 //
 
@@ -299,9 +299,10 @@ private struct PackageCenterTabView: View {
                                     }
 
                                     HStack {
-                                        Image(systemName: "lock.shield.fill")
+                                        Image(systemName: pkg.isLicenseRequired ? "key.fill" : "lock.shield.fill")
                                             .font(.system(size: 10))
-                                        Text("加密包 v\(pkg.version) · 更新于 \(pkg.updatedAt) · 点击进入参数界面")
+                                            .foregroundColor(pkg.isLicenseRequired ? .orange : .secondary)
+                                        Text("\(pkg.isLicenseRequired ? "商业卡密包" : "加密包") v\(pkg.version) · 更新于 \(pkg.updatedAt) · 点击配置参数")
                                             .font(.caption2)
                                     }
                                     .foregroundColor(.secondary)
@@ -360,7 +361,7 @@ private struct PackageCenterTabView: View {
                     }
                 }
             }
-            .navigationTitle("iAutoJS v0.6.0")
+            .navigationTitle("iAutoJS v0.7.0")
             .onAppear {
                 if codeInput.isEmpty {
                     codeInput = packageStore.lastInputCode
@@ -384,7 +385,7 @@ private struct PackageCenterTabView: View {
     }
 }
 
-// MARK: - 加密脚本包动态 UI 参数配置界面 (渲染 ui.json，无任何源码查看/编辑功能)
+// MARK: - 加密脚本包动态 UI 2.0 参数配置界面 (支持多标签 Tabs / 滑块 / 分段单选 / 多选胶囊 / 密码框 / 商业卡密校验 / 多方案预设)
 
 private struct DynamicPackageConfigView: View {
     @Environment(\.presentationMode) private var presentationMode
@@ -392,16 +393,27 @@ private struct DynamicPackageConfigView: View {
     @ObservedObject var packageStore: PackageStore
     let manifest: InstalledPackageManifest
 
-    @State private var schema: PackageUISchema = PackageUISchema(title: "", subtitle: "", items: [])
+    @State private var schema: PackageUISchema = PackageUISchema(title: "", subtitle: "", tabs: [], items: [])
+    @State private var selectedTabIdx: Int = 0
     @State private var boolValues: [String: Bool] = [:]
+    @State private var numValues: [String: Double] = [:]
     @State private var textValues: [String: String] = [:]
+    @State private var multiValues: [String: Set<String>] = [:]
+    @State private var revealedPasswords: Set<String> = []
+
+    @State private var licenseKeyInput: String = ""
+    @State private var licenseStatusLine: String = ""
+    @State private var isVerifyingLicense: Bool = false
+
+    @State private var presetNames: [String] = []
+    @State private var newPresetName: String = ""
 
     var body: some View {
         Form {
             Section {
                 HStack(spacing: 10) {
-                    Image(systemName: "lock.fill")
-                        .foregroundColor(.blue)
+                    Image(systemName: manifest.isLicenseRequired ? "key.fill" : "lock.fill")
+                        .foregroundColor(manifest.isLicenseRequired ? .orange : .blue)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("#\(manifest.code) · \(manifest.name) (v\(manifest.version))")
                             .font(.subheadline.bold())
@@ -413,27 +425,130 @@ private struct DynamicPackageConfigView: View {
                 .padding(.vertical, 2)
             }
 
-            Section(header: Text(schema.title.isEmpty ? "运行参数设置" : schema.title)) {
-                if schema.items.isEmpty {
+            if manifest.isLicenseRequired {
+                Section(header: Text("🔑 商业授权卡密 (绑定本机硬件指纹)")) {
+                    HStack(spacing: 8) {
+                        TextField("请输入脚本授权卡密...", text: $licenseKeyInput)
+                            .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        Button(isVerifyingLicense ? "校验中..." : "在线验证") {
+                            verifyLicenseTapped()
+                        }
+                        .font(.caption.bold())
+                        .disabled(isVerifyingLicense)
+                    }
+                    if !licenseStatusLine.isEmpty {
+                        Text(licenseStatusLine)
+                            .font(.caption)
+                            .foregroundColor(licenseStatusLine.hasPrefix("✅") ? .green : .orange)
+                    }
+                }
+            }
+
+            if !schema.tabs.isEmpty {
+                Section {
+                    Picker("参数分组", selection: $selectedTabIdx) {
+                        ForEach(Array(schema.tabs.enumerated()), id: \.offset) { idx, tab in
+                            Text(tab.title).tag(idx)
+                        }
+                    }
+                    .pickerStyle(SegmentedPickerStyle())
+                }
+            }
+
+            Section(header: Text(currentSectionTitle)) {
+                let activeFields = currentVisibleFields
+                if activeFields.isEmpty {
                     Text("该脚本包无需额外配置参数，可直接点击下方启动运行。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
-                    ForEach(schema.items) { field in
+                    ForEach(activeFields) { field in
                         renderField(field)
                     }
+                }
+            }
+
+            if !schema.allFields.isEmpty {
+                Section(header: Text("🗂 多套配置方案预设 (如: 美区养号 / 英区带货)")) {
+                    HStack(spacing: 8) {
+                        TextField("新预设名称 (如: 方案A)", text: $newPresetName)
+                            .font(.subheadline)
+                        Button("保存为预设") {
+                            let name = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !name.isEmpty else {
+                                controller.showToast(message: "请先输入预设方案名称", banner: false)
+                                return
+                            }
+                            let cur = collectFormDictionary()
+                            packageStore.saveUserConfig(forCode: manifest.code, values: cur)
+                            if packageStore.savePreset(forCode: manifest.code, name: name, values: cur) {
+                                newPresetName = ""
+                                presetNames = packageStore.listPresetNames(forCode: manifest.code)
+                                controller.showToast(message: "✅ 已保存预设方案: \(name)", banner: false)
+                            }
+                        }
+                        .font(.caption.bold())
+                    }
+
+                    if !presetNames.isEmpty {
+                        ForEach(presetNames, id: \.self) { pName in
+                            HStack {
+                                Button(action: {
+                                    if let loaded = packageStore.loadPreset(forCode: manifest.code, name: pName) {
+                                        packageStore.saveUserConfig(forCode: manifest.code, values: loaded)
+                                        reloadSchemaAndValues()
+                                        controller.showToast(message: "已切换至预设: \(pName)", banner: false)
+                                    }
+                                }) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "slider.horizontal.3")
+                                            .foregroundColor(.blue)
+                                        Text("套用方案：\(pName)")
+                                            .foregroundColor(.primary)
+                                    }
+                                }
+                                Spacer()
+                                Button(action: {
+                                    packageStore.deletePreset(forCode: manifest.code, name: pName)
+                                    presetNames = packageStore.listPresetNames(forCode: manifest.code)
+                                }) {
+                                    Image(systemName: "trash")
+                                        .foregroundColor(.red)
+                                        .font(.caption)
+                                }
+                                .buttonStyle(BorderlessButtonStyle())
+                            }
+                        }
+                    }
+
+                    Button("↺ 恢复该脚本包默认出厂参数") {
+                        packageStore.resetUserConfigToDefault(forCode: manifest.code)
+                        reloadSchemaAndValues()
+                        controller.showToast(message: "已恢复默认参数", banner: false)
+                    }
+                    .font(.caption)
+                    .foregroundColor(.orange)
                 }
             }
 
             Section {
                 Button(action: {
                     saveCurrentForm()
-                    let (started, err) = controller.runInstalledPackage(code: manifest.code)
-                    if started {
-                        controller.showToast(message: "已保存配置并启动 #\(manifest.code)", banner: false)
-                        presentationMode.wrappedValue.dismiss()
-                    } else if let err = err {
-                        controller.showToast(message: err, banner: false)
+                    if manifest.isLicenseRequired {
+                        packageStore.updateLicenseKey(forCode: manifest.code, newKey: licenseKeyInput)
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let (started, err) = controller.runInstalledPackage(code: manifest.code)
+                        DispatchQueue.main.async {
+                            if started {
+                                controller.showToast(message: "已保存配置并启动 #\(manifest.code)", banner: false)
+                                presentationMode.wrappedValue.dismiss()
+                            } else if let err = err {
+                                controller.showToast(message: err, banner: false, durationMs: 3500)
+                            }
+                        }
                     }
                 }) {
                     HStack {
@@ -449,6 +564,9 @@ private struct DynamicPackageConfigView: View {
 
                 Button(action: {
                     saveCurrentForm()
+                    if manifest.isLicenseRequired {
+                        packageStore.updateLicenseKey(forCode: manifest.code, newKey: licenseKeyInput)
+                    }
                     controller.showToast(message: "参数已保存", banner: false)
                 }) {
                     HStack {
@@ -480,9 +598,65 @@ private struct DynamicPackageConfigView: View {
         }
     }
 
+    private var currentVisibleFields: [PackageUIField] {
+        if !schema.tabs.isEmpty {
+            let safeIdx = min(max(0, selectedTabIdx), schema.tabs.count - 1)
+            return schema.tabs[safeIdx].items
+        }
+        return schema.items
+    }
+
+    private var currentSectionTitle: String {
+        if !schema.tabs.isEmpty {
+            let safeIdx = min(max(0, selectedTabIdx), schema.tabs.count - 1)
+            return schema.tabs[safeIdx].title
+        }
+        return schema.title.isEmpty ? "运行参数设置" : schema.title
+    }
+
+    private func verifyLicenseTapped() {
+        let key = licenseKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            licenseStatusLine = "⚠️ 请先输入卡密"
+            return
+        }
+        isVerifyingLicense = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = packageStore.verifyLicenseOnlineOrGrace(
+                forCode: manifest.code,
+                explicitKey: key,
+                licenseServerOverride: manifest.licenseServer ?? ""
+            )
+            DispatchQueue.main.async {
+                self.isVerifyingLicense = false
+                switch res {
+                case .success(let info):
+                    let plan = (info["planName"] as? String) ?? "已授权"
+                    let exp = (info["expiresAt"] as? String) ?? ""
+                    let hrs = (info["remainingHours"] as? Double) ?? 0
+                    self.licenseStatusLine = "✅ \(plan) · 到期: \(exp) (剩余 \(String(format: "%.1f", hrs))h)"
+                case .failure(let err):
+                    self.licenseStatusLine = err.localizedDescription
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private func renderField(_ field: PackageUIField) -> some View {
         switch field.type {
+        case "section":
+            HStack(spacing: 6) {
+                Rectangle()
+                    .fill(Color.blue)
+                    .frame(width: 3, height: 14)
+                    .cornerRadius(1.5)
+                Text(field.label)
+                    .font(.subheadline.bold())
+                    .foregroundColor(.primary)
+            }
+            .padding(.top, 4)
+
         case "label":
             Text(field.label)
                 .font(.caption)
@@ -493,6 +667,27 @@ private struct DynamicPackageConfigView: View {
                 get: { boolValues[field.key] ?? false },
                 set: { boolValues[field.key] = $0 }
             ))
+
+        case "segmented":
+            VStack(alignment: .leading, spacing: 6) {
+                Text(field.label)
+                    .font(.subheadline)
+                if !field.options.isEmpty {
+                    Picker(field.label, selection: Binding(
+                        get: {
+                            let cur = textValues[field.key] ?? ""
+                            return field.options.contains(cur) ? cur : (field.options.first ?? "")
+                        },
+                        set: { textValues[field.key] = $0 }
+                    )) {
+                        ForEach(field.options, id: \.self) { opt in
+                            Text(opt).tag(opt)
+                        }
+                    }
+                    .pickerStyle(SegmentedPickerStyle())
+                }
+            }
+            .padding(.vertical, 2)
 
         case "select":
             if field.options.isEmpty {
@@ -513,12 +708,71 @@ private struct DynamicPackageConfigView: View {
                 }
             }
 
+        case "multiselect":
+            VStack(alignment: .leading, spacing: 8) {
+                Text(field.label)
+                    .font(.subheadline)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
+                    ForEach(field.options, id: \.self) { opt in
+                        let isSelected = (multiValues[field.key] ?? []).contains(opt)
+                        Button(action: {
+                            var cur = multiValues[field.key] ?? []
+                            if cur.contains(opt) { cur.remove(opt) } else { cur.insert(opt) }
+                            multiValues[field.key] = cur
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 12))
+                                Text(opt)
+                                    .font(.caption.bold())
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 6)
+                            .background(isSelected ? Color.blue.opacity(0.16) : Color.secondary.opacity(0.10))
+                            .foregroundColor(isSelected ? .blue : .primary)
+                            .cornerRadius(7)
+                        }
+                        .buttonStyle(BorderlessButtonStyle())
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+
+        case "slider":
+            let lo = field.min ?? 0
+            let hi = max(lo + 1, field.max ?? 100)
+            let st = max(0.01, field.step ?? 1)
+            let curVal = min(hi, max(lo, numValues[field.key] ?? lo))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(field.label)
+                        .font(.subheadline)
+                    Spacer()
+                    Text("\(formatNumber(curVal))\(field.unit)")
+                        .font(.system(.subheadline, design: .monospaced).bold())
+                        .foregroundColor(.blue)
+                }
+                Slider(
+                    value: Binding(
+                        get: { min(hi, max(lo, numValues[field.key] ?? lo)) },
+                        set: { raw in
+                            let stepped = (raw / st).rounded() * st
+                            numValues[field.key] = min(hi, max(lo, stepped))
+                        }
+                    ),
+                    in: lo...hi
+                )
+            }
+            .padding(.vertical, 2)
+
         case "number":
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(field.label)
                     if let lo = field.min, let hi = field.max {
-                        Text("范围: \(formatNumber(lo)) ~ \(formatNumber(hi))")
+                        Text("范围: \(formatNumber(lo)) ~ \(formatNumber(hi))\(field.unit)")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
@@ -534,6 +788,42 @@ private struct DynamicPackageConfigView: View {
                 .textFieldStyle(RoundedBorderTextFieldStyle())
                 .frame(width: 110)
             }
+
+        case "password":
+            VStack(alignment: .leading, spacing: 4) {
+                Text(field.label)
+                    .font(.subheadline)
+                HStack(spacing: 6) {
+                    let isShown = revealedPasswords.contains(field.key)
+                    if isShown {
+                        TextField(field.placeholder.isEmpty ? "请输入密钥/密码..." : field.placeholder, text: Binding(
+                            get: { textValues[field.key] ?? "" },
+                            set: { textValues[field.key] = $0 }
+                        ))
+                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    } else {
+                        SecureField(field.placeholder.isEmpty ? "请输入密钥/密码..." : field.placeholder, text: Binding(
+                            get: { textValues[field.key] ?? "" },
+                            set: { textValues[field.key] = $0 }
+                        ))
+                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                    }
+                    Button(action: {
+                        if revealedPasswords.contains(field.key) {
+                            revealedPasswords.remove(field.key)
+                        } else {
+                            revealedPasswords.insert(field.key)
+                        }
+                    }) {
+                        Image(systemName: revealedPasswords.contains(field.key) ? "eye.slash" : "eye")
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(BorderlessButtonStyle())
+                }
+            }
+            .padding(.vertical, 2)
 
         case "textarea":
             VStack(alignment: .leading, spacing: 6) {
@@ -572,11 +862,14 @@ private struct DynamicPackageConfigView: View {
         let loadedSchema = packageStore.loadUISchema(forCode: manifest.code)
         let merged = packageStore.loadMergedUserConfig(forCode: manifest.code)
         var nextBools: [String: Bool] = [:]
+        var nextNums: [String: Double] = [:]
         var nextTexts: [String: String] = [:]
+        var nextMultis: [String: Set<String>] = [:]
 
-        for item in loadedSchema.items where item.type != "label" && !item.key.isEmpty {
+        for item in loadedSchema.allFields where !item.isDisplayOnly && !item.key.isEmpty {
             let raw = merged[item.key]
-            if item.type == "switch" {
+            switch item.type {
+            case "switch":
                 if let b = raw as? Bool {
                     nextBools[item.key] = b
                 } else if let n = raw as? NSNumber {
@@ -584,7 +877,15 @@ private struct DynamicPackageConfigView: View {
                 } else {
                     nextBools[item.key] = false
                 }
-            } else if item.type == "number" {
+            case "slider":
+                if let n = raw as? NSNumber {
+                    nextNums[item.key] = n.doubleValue
+                } else if let s = raw as? String, let d = Double(s) {
+                    nextNums[item.key] = d
+                } else {
+                    nextNums[item.key] = item.min ?? 0
+                }
+            case "number":
                 if let n = raw as? NSNumber {
                     nextTexts[item.key] = formatNumber(n.doubleValue)
                 } else if let s = raw as? String {
@@ -592,21 +893,52 @@ private struct DynamicPackageConfigView: View {
                 } else {
                     nextTexts[item.key] = "0"
                 }
-            } else {
+            case "multiselect":
+                if let arr = raw as? [Any] {
+                    nextMultis[item.key] = Set(arr.map { String(describing: $0) })
+                } else {
+                    nextMultis[item.key] = []
+                }
+            default:
                 nextTexts[item.key] = (raw != nil) ? String(describing: raw!) : ""
             }
         }
+
         self.schema = loadedSchema
+        if self.selectedTabIdx >= max(1, loadedSchema.tabs.count) {
+            self.selectedTabIdx = 0
+        }
         self.boolValues = nextBools
+        self.numValues = nextNums
         self.textValues = nextTexts
+        self.multiValues = nextMultis
+        self.presetNames = packageStore.listPresetNames(forCode: manifest.code)
+
+        if manifest.isLicenseRequired {
+            let st = packageStore.loadSavedLicenseState(forCode: manifest.code)
+            self.licenseKeyInput = (st["licenseKey"] as? String) ?? ""
+            if let exp = st["expiresAt"] as? String, !exp.isEmpty,
+               let plan = st["planName"] as? String {
+                self.licenseStatusLine = "✅ 已存票据: \(plan) · 到期 \(exp)"
+            }
+        }
     }
 
-    private func saveCurrentForm() {
+    private func collectFormDictionary() -> [String: Any] {
         var out: [String: Any] = [:]
-        for item in schema.items where item.type != "label" && !item.key.isEmpty {
+        for item in schema.allFields where !item.isDisplayOnly && !item.key.isEmpty {
             switch item.type {
             case "switch":
                 out[item.key] = boolValues[item.key] ?? false
+            case "slider":
+                var num = numValues[item.key] ?? (item.min ?? 0.0)
+                if let lo = item.min { num = max(lo, num) }
+                if let hi = item.max { num = min(hi, num) }
+                if num.rounded() == num && num >= Double(Int32.min) && num <= Double(Int32.max) {
+                    out[item.key] = Int(num)
+                } else {
+                    out[item.key] = round(num * 1000.0) / 1000.0
+                }
             case "number":
                 let rawStr = (textValues[item.key] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)
                 var num = Double(rawStr) ?? 0.0
@@ -618,11 +950,23 @@ private struct DynamicPackageConfigView: View {
                 } else {
                     out[item.key] = num
                 }
+            case "multiselect":
+                let picked = multiValues[item.key] ?? []
+                // 保持与 options 声明一致的稳定顺序
+                if !item.options.isEmpty {
+                    out[item.key] = item.options.filter { picked.contains($0) }
+                } else {
+                    out[item.key] = Array(picked).sorted()
+                }
             default:
                 out[item.key] = textValues[item.key] ?? ""
             }
         }
-        packageStore.saveUserConfig(forCode: manifest.code, values: out)
+        return out
+    }
+
+    private func saveCurrentForm() {
+        packageStore.saveUserConfig(forCode: manifest.code, values: collectFormDictionary())
     }
 
     private func formatNumber(_ d: Double) -> String {
@@ -630,7 +974,7 @@ private struct DynamicPackageConfigView: View {
         if d.rounded() == d && d >= Double(Int32.min) && d <= Double(Int32.max) {
             return String(Int(d))
         }
-        return String(d)
+        return String(format: "%.2f", d).replacingOccurrences(of: "\\.?0+$", with: "", options: .regularExpression)
     }
 }
 

@@ -1,6 +1,6 @@
 //
 //  AppController.swift
-//  iAutoJS v0.6.0 应用核心协调器
+//  iAutoJS v0.7.0 应用核心协调器
 //  （冷启动全自动无感自激活、URL Scheme 快捷指令唤醒、双击音量键急停、每日多时段定时调度、加密脚本包运行、跨 App Toast、四重保活与云控底座）
 //
 
@@ -52,6 +52,7 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
 
         self.localServer = LocalServer(controller: self, port: 8900)
         self.jsRuntime.scriptStore = self.scriptStore
+        self.jsRuntime.packageStore = self.packageStore
         self.jsRuntime.keepAliveManager = self.keepAliveManager
         self.jsRuntime.cloudAgent = self.cloudAgent
         self.pairingController.attach(appController: self)
@@ -223,8 +224,8 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         let fgBundleId = (fgInfo["bundleId"] as? String) ?? ""
 
         return [
-            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0",
-            "buildNumber": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "20",
+            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.0",
+            "buildNumber": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "21",
             "bundleId": Bundle.main.bundleIdentifier ?? "",
             "pid": Int(SelfRunnerBridge.currentProcessID()),
             "model": snap.model,

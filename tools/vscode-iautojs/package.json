@@ -1,8 +1,8 @@
 {
   "name": "iautojs-studio",
   "displayName": "iAutoJS SDK (iOS 自动化工程工作台)",
-  "description": "iAutoJS v0.6.0 多文件工程管理工作台：选择文件夹载入/自动生成代码+图片+UI脚手架、局域网/USB发送工程到手机运行、加密打包服务器编号文件夹、可视化云控群控大屏与开发手册速查。",
-  "version": "0.6.0",
+  "description": "iAutoJS v0.7.0 多文件工程管理工作台：动态 UI 2.0 多标签界面、局域网/USB发送工程运行、加密打包与商业卡密保护、可视化云控群控大屏及中央号池分发。",
+  "version": "0.7.0",
   "publisher": "iautojs",
   "engines": {
     "vscode": "^1.75.0"
