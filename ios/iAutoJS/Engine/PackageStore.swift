@@ -810,7 +810,7 @@ final class PackageStore: ObservableObject {
                             graceUntilTs: graceTs,
                             planName: plan
                         )
-                        guard constantTimeEquals(Data(sig.utf8), Data(expectedSig.utf8)), expTs > nowSec else {
+                        guard Self.constantTimeEquals(Data(sig.utf8), Data(expectedSig.utf8)), expTs > nowSec else {
                             return .failure(NSError(domain: "License", code: 403, userInfo: [
                                 NSLocalizedDescriptionKey: "授权服务器响应签名校验未通过或卡密已过期"
                             ]))
@@ -860,7 +860,7 @@ final class PackageStore: ObservableObject {
             planName: plan
         )
         if !savedSig.isEmpty,
-           constantTimeEquals(Data(savedSig.utf8), Data(expectedSig.utf8)),
+           Self.constantTimeEquals(Data(savedSig.utf8), Data(expectedSig.utf8)),
            nowSec < expTs,
            nowSec < graceTs {
             let remHours = max(0.0, round(Double(expTs - nowSec) / 360.0) / 10.0)

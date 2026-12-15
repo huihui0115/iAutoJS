@@ -66,10 +66,19 @@ jobs:
           bash core-rust/build-xcframework.sh
           ls -la ios/Frameworks/IAutoDeviceFFI.xcframework
 
-      - name: 安装 XcodeGen
+      - name: 安装 XcodeGen (优先使用官方预编译二进制极速安装)
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+            if curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip && unzip -q /tmp/xcodegen.zip -d /tmp/xg && [ -x /tmp/xg/xcodegen/bin/xcodegen ]; then
+              sudo mkdir -p /usr/local/bin /usr/local/share/xcodegen
+              sudo cp /tmp/xg/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+              sudo chmod +x /usr/local/bin/xcodegen
+              if [ -d /tmp/xg/xcodegen/share/xcodegen ]; then
+                sudo cp -R /tmp/xg/xcodegen/share/xcodegen/* /usr/local/share/xcodegen/ || true
+              fi
+            else
+              brew install xcodegen
+            fi
           fi
           xcodegen --version
 
