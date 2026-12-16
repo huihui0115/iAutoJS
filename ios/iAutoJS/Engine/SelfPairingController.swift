@@ -357,11 +357,24 @@ final class SelfPairingController: ObservableObject {
         }
     }
 
+    /// 使用 8MB 独立大栈线程运行 Rust tokio + jktcp 用户态协议栈 FFI，彻底根治 iOS GCD 工作线程仅 512KB 栈引发的 stack guard SIGBUS
+    private static func spawnLargeStackRustThread(name: String, _ work: @escaping () -> Void) {
+        let thread = Thread {
+            autoreleasepool {
+                work()
+            }
+        }
+        thread.name = name
+        thread.stackSize = 8 * 1024 * 1024
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+
     private func launchRustPairHost() {
         let outPath = Self.rpPairingFilePath
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Self.spawnLargeStackRustThread(name: "com.iautojs.rust.pairhost") {
             var res = IAutoFFIResult()
             let rc = "0.0.0.0".withCString { bindC in
                 "iAutoJS".withCString { nameC in
@@ -578,7 +591,7 @@ final class SelfPairingController: ObservableObject {
         let major = UInt8(clamping: DeviceMetricsCache.shared.snapshot.iosMajorVersion)
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Self.spawnLargeStackRustThread(name: "com.iautojs.rust.rpself") {
             var finalRc: Int32 = 1
             var finalUuid = ""
             var finalSvcCount: Int32 = 0
@@ -727,7 +740,7 @@ final class SelfPairingController: ObservableObject {
         }
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Self.spawnLargeStackRustThread(name: "com.iautojs.rust.ldself") {
             var finalRc: Int32 = 1
             var finalUuid = ""
             var finalErr = ""

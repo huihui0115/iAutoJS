@@ -660,13 +660,13 @@ async def scan_connected_usb_iphones() -> List[Dict[str, str]]:
         ios_ver = ""
         paired = "yes"
         try:
-            with create_using_usbmux(serial=udid, autopair=True) as lockdown:
-                vals = lockdown.all_values or {}
-                name = str(vals.get("DeviceName") or "iPhone")
-                model = str(vals.get("ProductType") or "iPhone")
-                ios_ver = str(vals.get("ProductVersion") or "")
+            lockdown = await create_using_usbmux(serial=udid, autopair=True)
+            vals = lockdown.all_values or {}
+            name = str(vals.get("DeviceName") or "iPhone")
+            model = str(vals.get("ProductType") or "iPhone")
+            ios_ver = str(vals.get("ProductVersion") or "")
         except Exception as exc:
-            paired = f"需在手机屏幕点【信任】({exc})"
+            paired = f"需解锁并在手机屏幕点【信任】({exc})"
         results.append(
             {
                 "udid": udid,
@@ -957,15 +957,47 @@ async def sign_install_and_activate(
         udid = dev["udid"]
         title = f"{dev['name']} ({dev['model']} | {udid})"
         print(f"\n   ───▶ [{idx}/{total}] 正在处理: {title} ───")
-        # 覆盖安装前先将前台切至系统设置释放旧进程调试态文件锁，避免 iOS 17-27 installd 挂起等待
+        # 覆盖安装前先让运行中的旧版 iAutoJS 切回桌面释放 testmanagerd/installd 进程锁，避免 iOS 17-27 覆盖安装挂起等待
         try:
-            pmd3_run("developer", "core-device", "launch-application", "--udid", udid, "com.apple.Preferences", timeout=8)
+            fwd = subprocess.Popen(
+                [sys.executable, "-m", "pymobiledevice3", "usbmux", "forward", "--serial", udid, "18999", "8900"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                time.sleep(0.55)
+                req = urllib.request.Request(
+                    "http://127.0.0.1:18999/api/eval",
+                    data=json.dumps({"code": "try { home(); } catch(e) {}"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2.0):
+                    pass
+                time.sleep(0.5)
+            except Exception:
+                pass
+            finally:
+                fwd.terminate()
+                try:
+                    fwd.wait(timeout=2)
+                except Exception:
+                    fwd.kill()
+        except Exception:
+            pass
+        try:
+            pmd3_run("developer", "core-device", "launch-application", "--udid", udid, "com.apple.Preferences", timeout=6)
         except Exception:
             pass
 
-        inst = pmd3_run("apps", "install", "--udid", udid, str(signed_path), timeout=150)
-        if inst.returncode != 0:
-            err_msg = (inst.stderr or inst.stdout or "未知安装错误").strip()
+        try:
+            from pymobiledevice3.lockdown import create_using_usbmux
+            from pymobiledevice3.services.installation_proxy import InstallationProxyService
+
+            async with await create_using_usbmux(serial=udid) as ld:
+                await InstallationProxyService(lockdown=ld).install_from_local(signed_path)
+        except Exception as inst_exc:
+            err_msg = str(inst_exc).strip()
             print(f"      ❌ 安装 IPA 失败: {err_msg}")
             summary.append((title, udid, False, f"安装失败: {err_msg[:80]}"))
             continue
