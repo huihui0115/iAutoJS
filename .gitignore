@@ -8,6 +8,7 @@ certs/
 *.crt
 *.pem
 *.key
+*.p8
 *.mobileprovision
 *.provisionprofile
 *.mobiledevicepairing

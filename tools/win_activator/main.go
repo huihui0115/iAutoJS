@@ -37,9 +37,9 @@ func locatePython(root string) string {
 	return "python"
 }
 
-func runPythonActivator(root string, extraArgs ...string) int {
+func runPythonScript(root string, relScript string, extraArgs ...string) int {
 	py := locatePython(root)
-	script := filepath.Join(root, "tools", "oneclick_activator.py")
+	script := filepath.Join(root, relScript)
 	args := append([]string{script}, extraArgs...)
 
 	cmd := exec.Command(py, args...)
@@ -78,29 +78,31 @@ func main() {
 	if len(os.Args) > 1 {
 		arg := os.Args[1]
 		if arg == "--auto" {
-			os.Exit(runPythonActivator(root))
+			os.Exit(runPythonScript(root, filepath.Join("tools", "oneclick_activator.py")))
 		}
 		if arg == "--studio" {
-			os.Exit(runPythonActivator(root, "--open-studio"))
+			os.Exit(runPythonScript(root, filepath.Join("tools", "oneclick_activator.py"), "--open-studio"))
 		}
-		os.Exit(runPythonActivator(root, os.Args[1:]...))
+		os.Exit(runPythonScript(root, filepath.Join("tools", "oneclick_activator.py"), os.Args[1:]...))
 	}
 
 	reader := bufio.NewReader(os.Stdin)
 	for {
 		fmt.Println()
-		fmt.Println("╔══════════════════════════════════════════════════════════╗")
-		fmt.Println("║     iAutoJS v0.5.0 Windows 一键激活与脚本包服务器助手    ║")
-		fmt.Println("╠══════════════════════════════════════════════════════════╣")
-		fmt.Println("║  ⚡ 后台无线重开自激活反射镜 (:9101) 已自动静默就绪      ║")
-		fmt.Println("╠══════════════════════════════════════════════════════════╣")
-		fmt.Println("║  [1] ⚡ 一键激活手机脱机驱动 (自动写入杀后台重开自激活)  ║")
-		fmt.Println("║  [2] 💻 一键激活 + 打开电脑可视化 Web Studio (USB零延迟) ║")
-		fmt.Println("║  [3] 📦 启动脚本包编号下载 & 云控 & 反射服务器 (:9100)   ║")
-		fmt.Println("║  [4] 🔍 运行 Stage 0 完整真机底层协议体检报告            ║")
-		fmt.Println("║  [5] 🔐 全权限重签安装 + 激活 (启用单包4G/5G离线自回环)  ║")
-		fmt.Println("║  [0] 退出程序 (后台 :9101 无线自激活守护保持常驻)        ║")
-		fmt.Println("╚══════════════════════════════════════════════════════════╝")
+		fmt.Println("╔══════════════════════════════════════════════════════════════╗")
+		fmt.Println("║      iAutoJS v0.7.0 Windows 一键装机激活 & 云控服务器助手    ║")
+		fmt.Println("╠══════════════════════════════════════════════════════════════╣")
+		fmt.Println("║  ⚡ 后台无线重开自激活反射镜 (:9101) 已自动静默就绪          ║")
+		fmt.Println("╠══════════════════════════════════════════════════════════════╣")
+		fmt.Println("║  [1] ⚡ 一键激活手机脱机驱动 (自动写入杀后台重开自激活)      ║")
+		fmt.Println("║  [2] 💻 一键激活 + 打开电脑可视化 Web Studio (USB零延迟)     ║")
+		fmt.Println("║  [3] 📦 启动云控矩阵 & 中央号池 & 发卡服务器 (:9100/admin)   ║")
+		fmt.Println("║  [4] 🔍 运行 Stage 0 完整真机底层协议体检报告                ║")
+		fmt.Println("║  [5] 🔐 全权限重签 + 多机批量装包激活 (支持新机自动加 UDID)  ║")
+		fmt.Println("║  [6] 📱 扫描已插 USB 手机 UDID 清单 & 导出批量注册文件       ║")
+		fmt.Println("║  [7] 🍎 配置苹果后台 API 密钥 (开启插新手机免网页自动加机)   ║")
+		fmt.Println("║  [0] 退出程序 (后台 :9101 无线自激活守护保持常驻)            ║")
+		fmt.Println("╚══════════════════════════════════════════════════════════════╝")
 		fmt.Print("请输入选项编号 (直接按回车默认执行 [1]): ")
 
 		line, _ := reader.ReadString('\n')
@@ -111,35 +113,19 @@ func main() {
 
 		switch choice {
 		case "1":
-			runPythonActivator(root)
+			runPythonScript(root, filepath.Join("tools", "oneclick_activator.py"))
 		case "2":
-			runPythonActivator(root, "--open-studio")
+			runPythonScript(root, filepath.Join("tools", "oneclick_activator.py"), "--open-studio")
 		case "3":
-			py := locatePython(root)
-			srv := filepath.Join(root, "tools", "cloud_server_demo.py")
-			cmd := exec.Command(py, srv)
-			cmd.Dir = root
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			cmd.Stdin = os.Stdin
-			_ = cmd.Run()
+			runPythonScript(root, filepath.Join("tools", "cloud_server_demo.py"))
 		case "4":
-			py := locatePython(root)
-			probe := filepath.Join(root, "tools", "stage0_probe", "probe.py")
-			cmd := exec.Command(py, probe, "--mount")
-			cmd.Dir = root
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			_ = cmd.Run()
+			runPythonScript(root, filepath.Join("tools", "stage0_probe", "probe.py"), "--mount")
 		case "5":
-			py := locatePython(root)
-			signer := filepath.Join(root, "tools", "iauto_signer.py")
-			cmd := exec.Command(py, signer)
-			cmd.Dir = root
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			cmd.Stdin = os.Stdin
-			_ = cmd.Run()
+			runPythonScript(root, filepath.Join("tools", "iauto_signer.py"))
+		case "6":
+			runPythonScript(root, filepath.Join("tools", "iauto_signer.py"), "--list-devices")
+		case "7":
+			runPythonScript(root, filepath.Join("tools", "iauto_signer.py"), "--setup-apple-api")
 		case "0", "q", "Q", "exit":
 			return
 		default:
