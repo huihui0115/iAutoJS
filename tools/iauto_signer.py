@@ -957,36 +957,32 @@ async def sign_install_and_activate(
         udid = dev["udid"]
         title = f"{dev['name']} ({dev['model']} | {udid})"
         print(f"\n   ───▶ [{idx}/{total}] 正在处理: {title} ───")
-        # 覆盖安装前先让运行中的旧版 iAutoJS 切回桌面释放 testmanagerd/installd 进程锁，避免 iOS 17-27 覆盖安装挂起等待
+        # 覆盖安装前自动终止正在驻留保活的旧版 iAutoJS 主程序与 TunnelProv.appex 扩展进程，彻底消除 iOS 17-27 installd 等待锁死
         try:
-            fwd = subprocess.Popen(
-                [sys.executable, "-m", "pymobiledevice3", "usbmux", "forward", "--serial", udid, "18999", "8900"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            try:
-                time.sleep(0.55)
-                req = urllib.request.Request(
-                    "http://127.0.0.1:18999/api/eval",
-                    data=json.dumps({"code": "try { home(); } catch(e) {}"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=2.0):
-                    pass
-                time.sleep(0.5)
-            except Exception:
-                pass
-            finally:
-                fwd.terminate()
-                try:
-                    fwd.wait(timeout=2)
-                except Exception:
-                    fwd.kill()
-        except Exception:
-            pass
-        try:
-            pmd3_run("developer", "core-device", "launch-application", "--udid", udid, "com.apple.Preferences", timeout=6)
+            import oneclick_activator as _oa
+            from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
+            from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+            from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
+
+            rsd = await _oa.userspace_tunnel.establish_userspace_rsd(serial=udid)
+            async with rsd:
+                async with DvtProvider(rsd) as dvt:
+                    async with DeviceInfo(dvt) as di:
+                        procs = await di.proclist()
+                        stale_targets = [
+                            p for p in procs
+                            if "iautojs" in str(p.get("name", "")).lower()
+                            or "tunnelprov" in str(p.get("name", "")).lower()
+                            or "iautojs.app" in str(p.get("realAppName", "")).lower()
+                        ]
+                    if stale_targets:
+                        async with ProcessControl(dvt) as pc:
+                            for st in stale_targets:
+                                try:
+                                    await pc.kill(int(st["pid"]))
+                                except Exception:
+                                    pass
+                        await asyncio.sleep(0.6)
         except Exception:
             pass
 
