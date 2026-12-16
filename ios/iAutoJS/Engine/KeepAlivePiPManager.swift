@@ -49,10 +49,24 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     @Published private(set) var isLocationKeepAliveActive: Bool = false
     @Published private(set) var isPiPActive: Bool = false
     @Published private(set) var isPiPSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
-    /// 默认不自动弹出画中画，防止悬浮窗遮挡 TikTok 找图/OCR 截屏区域或误触切回后台；支持手动或脚本按需唤起
-    @Published var autoStartPiPOnBackground: Bool = false {
+    /// 默认自动开启画中画悬浮窗，并在弹出后自动移至屏幕右侧中间缩小贴边（既全局防息屏+保活，又不遮挡 TikTok 画面）
+    @Published var autoStartPiPOnBackground: Bool = (UserDefaults.standard.object(forKey: "iauto.pip.autostart") as? Bool) ?? true {
         didSet {
+            UserDefaults.standard.set(autoStartPiPOnBackground, forKey: "iauto.pip.autostart")
             pipController?.canStartPictureInPictureAutomaticallyFromInline = autoStartPiPOnBackground
+            pipController?.invalidatePlaybackState()
+            if autoStartPiPOnBackground && !isBackgroundAudioActive {
+                setBackgroundAudioEnabled(true)
+            }
+        }
+    }
+    /// 画中画开启后自动通过底层驱动将其拖到屏幕右侧正中间并向右推藏缩小为侧边小把手
+    @Published var autoStashPiPToRightMiddle: Bool = (UserDefaults.standard.object(forKey: "iauto.pip.autostash.right") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(autoStashPiPToRightMiddle, forKey: "iauto.pip.autostash.right")
+            if autoStashPiPToRightMiddle && isPiPActive {
+                scheduleAutoStashToRightMiddle()
+            }
         }
     }
     @Published private(set) var statusBanner: String = "待命"
@@ -86,6 +100,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     private let renderQueue = DispatchQueue(label: "com.iautojs.pip.render", qos: .utility)
     private var lastRenderedSignature: String = ""
     private var pixelBufferPool: CVPixelBufferPool?
+    private var stashGeneration: UInt64 = 0
 
     private static let sharedTimeFormatter: DateFormatter = {
         let fmt = DateFormatter()
@@ -552,6 +567,9 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
         _ = configureAudioSession()
+        if autoStartPiPOnBackground && !isBackgroundAudioActive {
+            setBackgroundAudioEnabled(true)
+        }
 
         let source = AVPictureInPictureController.ContentSource(
             sampleBufferDisplayLayer: layer,
@@ -562,6 +580,74 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         ctrl.canStartPictureInPictureAutomaticallyFromInline = autoStartPiPOnBackground
         ctrl.requiresLinearPlayback = true
         self.pipController = ctrl
+
+        // 延迟补送第 2 帧采样以激活 AVPictureInPictureController.isPictureInPicturePossible 就绪态
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self = self else { return }
+            self.enqueueCurrentFrame(force: true)
+            self.pipController?.invalidatePlaybackState()
+        }
+    }
+
+    /// 预热画中画流并在驱动就绪或脚本启动前确保自动悬浮窗处于随时弹出状态
+    func armAndTryAutoStartPiP(tryImmediateStart: Bool = true) {
+        guard autoStartPiPOnBackground else { return }
+        _ = configureAudioSession()
+        if !isBackgroundAudioActive {
+            setBackgroundAudioEnabled(true)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let ctrl = self.pipController else { return }
+            ctrl.canStartPictureInPictureAutomaticallyFromInline = self.autoStartPiPOnBackground
+            self.enqueueCurrentFrame(force: true)
+            ctrl.invalidatePlaybackState()
+            if tryImmediateStart && !ctrl.isPictureInPictureActive && ctrl.isPictureInPicturePossible {
+                ctrl.startPictureInPicture()
+            }
+        }
+    }
+
+    /// 调度底层驱动将已弹出的画中画悬浮窗拖动到屏幕右边正中间并自动缩小为侧边小把手
+    func scheduleAutoStashToRightMiddle() {
+        guard autoStashPiPToRightMiddle else { return }
+        stateLock.lock()
+        stashGeneration &+= 1
+        let gen = stashGeneration
+        stateLock.unlock()
+
+        let attemptStash: (Int) -> Void = { [weak self] attempt in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let stillValid = (self.stashGeneration == gen)
+            self.stateLock.unlock()
+            guard stillValid, self.isPiPActive, self.autoStashPiPToRightMiddle else { return }
+
+            let res = SelfRunnerBridge.autoStashPictureInPictureToRightMiddle()
+            let ok = (res["ok"] as? Bool) ?? false
+            if ok {
+                let already = (res["alreadyStashed"] as? Bool) ?? false
+                if !already {
+                    LogStore.shared.info("📌 已自动将悬浮窗移至屏幕右侧中间并缩小贴边隐藏")
+                }
+            } else if attempt == 1 {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    guard let self = self else { return }
+                    self.stateLock.lock()
+                    let validRetry = (self.stashGeneration == gen)
+                    self.stateLock.unlock()
+                    guard validRetry, self.isPiPActive, self.autoStashPiPToRightMiddle else { return }
+                    let retryRes = SelfRunnerBridge.autoStashPictureInPictureToRightMiddle()
+                    if (retryRes["ok"] as? Bool) == true && ((retryRes["alreadyStashed"] as? Bool) != true) {
+                        LogStore.shared.info("📌 已自动将悬浮窗移至屏幕右侧中间并缩小贴边隐藏")
+                    }
+                }
+            }
+        }
+
+        // 等待 0.65s 让 iOS 系统画中画弹出弹簧动画完全停稳后再执行推边手势
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.65) {
+            attemptStash(1)
+        }
     }
 
     func togglePiP() {
@@ -631,14 +717,14 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
 
     private func renderAndEnqueueOnQueue(force: Bool) {
         guard let layer = displayLayer else { return }
-        let width = 560
-        let height = 220
+        let width = 440
+        let height = 160
 
         let running = isScriptRunningProvider?() ?? false
         stateLock.lock()
         let banner = bannerSnapshot
         stateLock.unlock()
-        let recentLogs = LogStore.shared.snapshot(limit: 4)
+        let recentLogs = LogStore.shared.snapshot(limit: 3)
         let timeStr = Self.sharedTimeFormatter.string(from: Date())
         let lastSeq = recentLogs.last?.seq ?? 0
         let sig = "\(running)|\(banner)|\(lastSeq)|\(timeStr)"
@@ -803,7 +889,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
                 let lineCG = CGColor(colorSpace: colorSpace, components: comps)!
                 let line = "[\(entry.timestamp.prefix(8))] \(entry.message)"
                 drawCoreTextLine(line, in: ctx, x: 14, topY: yOffset, maxWidth: cw - 28, canvasHeight: ch, font: monoFont, color: lineCG)
-                yOffset += 38
+                yOffset += 33
             }
         }
         return pb
@@ -883,9 +969,15 @@ extension KeepAlivePiPManager: AVPictureInPictureControllerDelegate {
         DispatchQueue.main.async { self.isPiPActive = true }
         startRenderLoop()
         LogStore.shared.info("画中画实时日志悬浮窗已开启")
+        if autoStashPiPToRightMiddle {
+            scheduleAutoStashToRightMiddle()
+        }
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        stateLock.lock()
+        stashGeneration &+= 1
+        stateLock.unlock()
         stopRenderLoop()
         DispatchQueue.main.async { self.isPiPActive = false }
         LogStore.shared.info("画中画悬浮窗已收起（已自动停止渲染循环以节省显存）")
@@ -911,7 +1003,10 @@ extension KeepAlivePiPManager: AVPictureInPictureSampleBufferPlaybackDelegate {
     }
 
     func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
-        !(isScriptRunningProvider?() ?? false)
+        if autoStartPiPOnBackground || isPiPActive {
+            return false
+        }
+        return !(isScriptRunningProvider?() ?? false)
     }
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {

@@ -149,6 +149,11 @@ private struct PackageCenterTabView: View {
                         set: { keepAlive.setLocationKeepAliveEnabled($0) }
                     ))
 
+                    Toggle("前台与待机默认永不息屏", isOn: Binding(
+                        get: { health.isKeepScreenOnEnabled },
+                        set: { health.setKeepScreenOn($0) }
+                    ))
+
                     Toggle("挂机降亮度省电防烫模式", isOn: Binding(
                         get: { health.isPowerSaveEnabled },
                         set: { health.setPowerSaveMode($0) }
@@ -160,6 +165,14 @@ private struct PackageCenterTabView: View {
                     ))
 
                     if keepAlive.isPiPSupported {
+                        Toggle("默认开启悬浮窗并贴右中自动缩小", isOn: Binding(
+                            get: { keepAlive.autoStartPiPOnBackground && keepAlive.autoStashPiPToRightMiddle },
+                            set: { enabled in
+                                keepAlive.autoStartPiPOnBackground = enabled
+                                keepAlive.autoStashPiPToRightMiddle = enabled
+                            }
+                        ))
+
                         Button(action: { keepAlive.togglePiP() }) {
                             HStack {
                                 Image(systemName: keepAlive.isPiPActive ? "pip.exit" : "pip.enter")

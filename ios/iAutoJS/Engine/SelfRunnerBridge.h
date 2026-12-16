@@ -135,6 +135,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary<NSString *, id> *)pressHardwareButtonNamed:(NSString *)buttonName
     NS_SWIFT_NAME(pressHardwareButton(named:));
 
+/// 自动定位系统画中画 (PiP) 悬浮窗并将其拖动至屏幕右侧正中间后向右边缘推藏缩小为侧边小把手
++ (NSDictionary<NSString *, id> *)autoStashPictureInPictureToRightMiddle
+    NS_SWIFT_NAME(autoStashPictureInPictureToRightMiddle());
+
 @end
 
 NS_ASSUME_NONNULL_END

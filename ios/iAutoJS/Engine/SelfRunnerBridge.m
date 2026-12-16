@@ -2403,4 +2403,313 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     }
 }
 
++ (NSDictionary<NSString *, id> *)autoStashPictureInPictureToRightMiddle {
+    [self ensureAXCacheInitialized];
+    [sXCTestDriverLock lock];
+    @autoreleasepool {
+    @try {
+        id axClient = [self sharedAXClient];
+        if (axClient == nil) {
+            return @{ @"ok": @NO, @"message": @"XCAXClient_iOS 尚未就绪" };
+        }
+
+        SEL snapSel = NSSelectorFromString(@"requestSnapshotForElement:attributes:parameters:error:");
+        if (![axClient respondsToSelector:snapSel]) {
+            snapSel = NSSelectorFromString(@"snapshotForElement:attributes:parameters:error:");
+        }
+        if (![axClient respondsToSelector:snapSel]) {
+            return @{ @"ok": @NO, @"message": @"XCAXClient_iOS 缺少快照 selector" };
+        }
+
+        CGSize screenSz = [self currentActiveForegroundScreenSizePt];
+        CGFloat screenW = (screenSz.width >= 240.0) ? screenSz.width : 390.0;
+        CGFloat screenH = (screenSz.height >= 240.0) ? screenSz.height : 844.0;
+        CGFloat targetMidY = round(screenH * 0.50);
+
+        NSArray *attrs = [self cachedSnapshotAttributesForClient:axClient];
+        NSMutableDictionary *params = [NSMutableDictionary dictionary];
+        SEL paramsSel = NSSelectorFromString(@"defaultParameters");
+        if ([axClient respondsToSelector:paramsSel]) {
+            id defParams = ((id (*)(id, SEL))objc_msgSend)(axClient, paramsSel);
+            if ([defParams isKindOfClass:[NSDictionary class]]) {
+                [params addEntriesFromDictionary:(NSDictionary *)defParams];
+            }
+        }
+        params[@"maxDepth"] = @(12);
+        params[@"maxChildren"] = @(40);
+
+        // 收集 SpringBoard 与系统浮层宿主 (如 Pegasus / PGHostedWindow)，不写入业务 App 的 sAXElementCache
+        NSMutableArray *overlayTargets = [NSMutableArray array];
+        NSMutableSet<NSNumber *> *seenPids = [NSMutableSet set];
+        SEL pidSel = NSSelectorFromString(@"processIdentifier");
+
+        id sysApp = nil;
+        int sysAppPid = -1;
+        SEL sysSel = NSSelectorFromString(@"systemApplication");
+        if ([axClient respondsToSelector:sysSel]) {
+            sysApp = ((id (*)(id, SEL))objc_msgSend)(axClient, sysSel);
+            if (sysApp != nil) {
+                if ([sysApp respondsToSelector:pidSel]) {
+                    sysAppPid = ((int (*)(id, SEL))objc_msgSend)(sysApp, pidSel);
+                    if (sysAppPid > 0) { [seenPids addObject:@(sysAppPid)]; }
+                }
+                [overlayTargets addObject:sysApp];
+            }
+        }
+
+        int primaryFgPid = -1;
+        SEL fgSel = NSSelectorFromString(@"activeForegroundApplications");
+        if ([axClient respondsToSelector:fgSel]) {
+            id fgApps = ((id (*)(id, SEL))objc_msgSend)(axClient, fgSel);
+            if ([fgApps isKindOfClass:[NSArray class]] && [(NSArray *)fgApps count] > 0) {
+                id firstFg = [(NSArray *)fgApps firstObject];
+                if ([firstFg respondsToSelector:pidSel]) {
+                    primaryFgPid = ((int (*)(id, SEL))objc_msgSend)(firstFg, pidSel);
+                }
+            }
+        }
+
+        SEL allActiveSel = NSSelectorFromString(@"activeApplications");
+        if ([axClient respondsToSelector:allActiveSel]) {
+            id allApps = ((id (*)(id, SEL))objc_msgSend)(axClient, allActiveSel);
+            if ([allApps isKindOfClass:[NSArray class]]) {
+                for (id appElem in (NSArray *)allApps) {
+                    int pid = ([appElem respondsToSelector:pidSel]) ? ((int (*)(id, SEL))objc_msgSend)(appElem, pidSel) : 0;
+                    if (pid > 0 && pid == primaryFgPid && pid != sysAppPid) {
+                        continue;
+                    }
+                    if (pid > 0) {
+                        if ([seenPids containsObject:@(pid)]) { continue; }
+                        [seenPids addObject:@(pid)];
+                    }
+                    [overlayTargets addObject:appElem];
+                }
+            }
+        }
+
+        NSMutableDictionary<NSString *, id> *tempAXMap = [NSMutableDictionary dictionary];
+        NSMutableArray<NSMutableDictionary<NSString *, id> *> *sbNodes = [NSMutableArray array];
+        for (id targetElem in overlayTargets) {
+            NSError *snapErr = nil;
+            id snapshot = ((id (*)(id, SEL, id, id, id, NSError * __autoreleasing *))objc_msgSend)(
+                axClient, snapSel, targetElem, attrs, params, &snapErr
+            );
+            if (snapshot != nil) {
+                [self collectSnapshot:snapshot
+                            parentUid:@""
+                                depth:0
+                             maxDepth:12
+                             maxNodes:260
+                          processName:@"SystemOverlay"
+                            axMapInto:tempAXMap
+                                 into:sbNodes];
+            }
+        }
+
+        if (sbNodes.count == 0) {
+            return @{ @"ok": @NO, @"message": @"未获取到系统浮层节点快照" };
+        }
+
+        NSMutableDictionary<NSString *, NSDictionary *> *nodeByUid = [NSMutableDictionary dictionaryWithCapacity:sbNodes.count];
+        for (NSDictionary *nd in sbNodes) {
+            NSString *u = nd[@"uid"];
+            if ([u isKindOfClass:[NSString class]] && u.length > 0) {
+                nodeByUid[u] = nd;
+            }
+        }
+
+        BOOL (^isPiPRelatedNode)(NSDictionary *) = ^BOOL(NSDictionary *nd) {
+            NSString *ident = [nd[@"identifier"] isKindOfClass:[NSString class]] ? nd[@"identifier"] : @"";
+            NSString *lbl = [nd[@"label"] isKindOfClass:[NSString class]] ? nd[@"label"] : @"";
+            NSString *ttl = [nd[@"title"] isKindOfClass:[NSString class]] ? nd[@"title"] : @"";
+            NSString *idLower = [ident lowercaseString];
+            NSString *lblLower = [lbl lowercaseString];
+            NSString *ttlLower = [ttl lowercaseString];
+
+            NSArray<NSString *> *exactSubstrings = @[
+                @"picture in picture", @"pictureinpicture", @"picture-in-picture",
+                @"画中画", @"隐藏画中画", @"显示画中画", @"关闭画中画", @"恢复全屏幕",
+                @"pgcontrols", @"pgpicture", @"pghosted", @"sbpip", @"pegasus", @"stash"
+            ];
+            for (NSString *kw in exactSubstrings) {
+                if ([idLower containsString:kw] || [lblLower containsString:kw] || [ttlLower containsString:kw]) {
+                    return YES;
+                }
+            }
+            if ([ident containsString:@"PIP"] || [idLower hasPrefix:@"pip"] || [idLower hasSuffix:@"pip"]) {
+                return YES;
+            }
+            return NO;
+        };
+
+        CGRect (^rectOfNode)(NSDictionary *) = ^CGRect(NSDictionary *nd) {
+            CGFloat x = [nd[@"x"] doubleValue];
+            CGFloat y = [nd[@"y"] doubleValue];
+            CGFloat w = [nd[@"width"] doubleValue];
+            CGFloat h = [nd[@"height"] doubleValue];
+            if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || w <= 1.0 || h <= 1.0) {
+                return CGRectNull;
+            }
+            return CGRectMake(x, y, w, h);
+        };
+
+        CGRect bestPiPRect = CGRectNull;
+        CGRect unionControlsRect = CGRectNull;
+
+        for (NSDictionary *nd in sbNodes) {
+            if (!isPiPRelatedNode(nd)) { continue; }
+            CGRect r = rectOfNode(nd);
+            if (!CGRectIsNull(r) && r.size.width <= screenW - 6.0 && r.size.height <= screenH * 0.65) {
+                unionControlsRect = CGRectIsNull(unionControlsRect) ? r : CGRectUnion(unionControlsRect, r);
+            }
+
+            // 沿父节点向上寻找画中画窗口外框容器
+            NSString *curUid = nd[@"uid"];
+            for (NSInteger hop = 0; hop < 8 && [curUid isKindOfClass:[NSString class]] && curUid.length > 0; hop++) {
+                NSDictionary *anc = nodeByUid[curUid];
+                if (anc == nil) { break; }
+                CGRect ar = rectOfNode(anc);
+                if (!CGRectIsNull(ar) &&
+                    ar.size.width >= 18.0 && ar.size.width <= screenW - 6.0 &&
+                    ar.size.height >= 28.0 && ar.size.height <= screenH * 0.60) {
+                    if (CGRectIsNull(bestPiPRect) || (ar.size.width * ar.size.height > bestPiPRect.size.width * bestPiPRect.size.height)) {
+                        bestPiPRect = ar;
+                    }
+                }
+                curUid = anc[@"parentUid"];
+            }
+        }
+
+        if (CGRectIsNull(bestPiPRect) && !CGRectIsNull(unionControlsRect)) {
+            bestPiPRect = unionControlsRect;
+        }
+
+        // 二级几何结构兜底：当前台不是 SpringBoard 桌面时，匹配 SpringBoard 层中含按钮子节点的唯一非全屏悬浮窗容器
+        if (CGRectIsNull(bestPiPRect) && primaryFgPid > 0 && primaryFgPid != sysAppPid) {
+            for (NSDictionary *nd in sbNodes) {
+                CGRect r = rectOfNode(nd);
+                if (CGRectIsNull(r)) { continue; }
+                if (r.origin.y >= 26.0 && (r.origin.y + r.size.height) <= (screenH - 18.0) &&
+                    r.size.width >= 85.0 && r.size.width <= (screenW - 12.0) &&
+                    r.size.height >= 42.0 && r.size.height <= 240.0) {
+                    NSArray *childIds = [nd[@"childUids"] isKindOfClass:[NSArray class]] ? nd[@"childUids"] : @[];
+                    BOOL hasBtn = NO;
+                    for (NSString *cid in childIds) {
+                        NSDictionary *ch = nodeByUid[cid];
+                        if ([ch[@"type"] isEqualToString:@"Button"]) {
+                            hasBtn = YES;
+                            break;
+                        }
+                    }
+                    if (hasBtn) {
+                        bestPiPRect = r;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (CGRectIsNull(bestPiPRect)) {
+            return @{ @"ok": @NO, @"message": @"未在系统浮层中定位到画中画悬浮窗节点" };
+        }
+
+        // 检查是否已经处于右侧贴边缩小态（小把手宽度通常 <= 56pt 且紧贴屏幕右边缘）
+        BOOL isRightStashed = (bestPiPRect.size.width <= 58.0 && CGRectGetMaxX(bestPiPRect) >= screenW - 14.0) ||
+                              (bestPiPRect.origin.x >= screenW - 58.0);
+        if (isRightStashed) {
+            CGFloat curMidY = CGRectGetMidY(bestPiPRect);
+            if (fabs(curMidY - targetMidY) <= 68.0) {
+                return @{
+                    @"ok": @YES,
+                    @"alreadyStashed": @YES,
+                    @"x": @(bestPiPRect.origin.x),
+                    @"y": @(bestPiPRect.origin.y)
+                };
+            }
+            // 已在右侧缩小但高度不在中间：贴着右边缘平滑垂直移到正中间
+            CGFloat grabX = MIN(screenW - 6.0, MAX(screenW - 26.0, CGRectGetMidX(bestPiPRect)));
+            NSArray *adjustPts = @[
+                @[ @(grabX), @(curMidY), @(40) ],
+                @[ @(grabX), @(targetMidY), @(25) ]
+            ];
+            return [self synthesizeSwipePathWithPoints:adjustPts durationMs:200];
+        }
+
+        Class pathCls = NSClassFromString(@"XCPointerEventPath");
+        Class recCls = NSClassFromString(@"XCSynthesizedEventRecord");
+        SEL initTouchSel = NSSelectorFromString(@"initForTouchAtPoint:offset:");
+        SEL moveSel = NSSelectorFromString(@"moveToPoint:atOffset:");
+        SEL liftSel = NSSelectorFromString(@"liftUpAtOffset:");
+        SEL addPathSel = NSSelectorFromString(@"addPointerEventPath:");
+        if (pathCls == Nil || recCls == Nil ||
+            ![pathCls instancesRespondToSelector:initTouchSel] ||
+            ![pathCls instancesRespondToSelector:moveSel] ||
+            ![pathCls instancesRespondToSelector:liftSel] ||
+            ![recCls instancesRespondToSelector:addPathSel]) {
+            return @{ @"ok": @NO, @"message": @"XCPointerEventPath 手势合成器不可用" };
+        }
+
+        CGFloat startX = MIN(screenW - 14.0, MAX(14.0, CGRectGetMidX(bestPiPRect)));
+        CGFloat startY = MIN(screenH - 24.0, MAX(28.0, CGRectGetMidY(bestPiPRect)));
+        CGPoint pStart = CGPointMake(startX, startY);
+        CGPoint pStage = CGPointMake(round(screenW * 0.72), targetMidY);
+        CGPoint pStab = CGPointMake(round(screenW * 0.73), targetMidY);
+        CGPoint pEdge = CGPointMake(screenW - 1.5, targetMidY);
+
+        // 五段动力学推边轨迹：45ms 抓窗 -> 140ms 移至右中高度 -> 20ms 消纵向惯性 -> 75ms 水平高速甩向边缘 -> 3ms 瞬时抬手触发系统 Stash 缩小
+        id path = ((id (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)([pathCls alloc], initTouchSel, pStart, 0.0);
+        NSTimeInterval t = 0.045;
+        ((void (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)(path, moveSel, CGPointMake(pStart.x + 0.6, pStart.y), t);
+
+        NSInteger stageSteps = 10;
+        for (NSInteger i = 1; i <= stageSteps; i++) {
+            double r = (double)i / (double)stageSteps;
+            CGPoint pt = CGPointMake(pStart.x + (pStage.x - pStart.x) * (CGFloat)r, pStart.y + (pStage.y - pStart.y) * (CGFloat)r);
+            t = 0.045 + 0.140 * r;
+            ((void (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)(path, moveSel, pt, t);
+        }
+
+        t = 0.205;
+        ((void (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)(path, moveSel, pStab, t);
+
+        NSInteger flingSteps = 6;
+        for (NSInteger i = 1; i <= flingSteps; i++) {
+            double r = (double)i / (double)flingSteps;
+            CGPoint pt = CGPointMake(pStab.x + (pEdge.x - pStab.x) * (CGFloat)r, targetMidY);
+            t = 0.205 + 0.075 * r;
+            ((void (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)(path, moveSel, pt, t);
+        }
+
+        NSTimeInterval liftAt = 0.283;
+        ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(path, liftSel, liftAt);
+
+        id record = nil;
+        SEL initNameSel = NSSelectorFromString(@"initWithName:interfaceOrientation:");
+        if ([recCls instancesRespondToSelector:initNameSel]) {
+            record = ((id (*)(id, SEL, NSString *, NSInteger))objc_msgSend)(
+                [recCls alloc], initNameSel, @"iAutoJS-PiPStashRightMiddle", [self currentCachedOrientation]
+            );
+        } else {
+            record = [[recCls alloc] init];
+        }
+        ((void (*)(id, SEL, id))objc_msgSend)(record, addPathSel, path);
+
+        NSString *errMsg = @"";
+        BOOL ok = [self dispatchSynthesizedRecord:record expectedDuration:liftAt errorOut:&errMsg];
+        return @{
+            @"ok": @(ok),
+            @"alreadyStashed": @NO,
+            @"fromX": @(startX),
+            @"fromY": @(startY),
+            @"targetY": @(targetMidY),
+            @"error": errMsg
+        };
+    } @catch (NSException *exception) {
+        return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
+    } @finally {
+        [sXCTestDriverLock unlock];
+    }
+    } // @autoreleasepool
+}
+
 @end

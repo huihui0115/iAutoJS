@@ -228,6 +228,8 @@ final class MemoryAndDeviceMonitor: ObservableObject {
     @Published private(set) var isCharging: Bool = false
     @Published private(set) var thermalState: String = "nominal"
     @Published private(set) var isPowerSaveEnabled: Bool = false
+    /// 启动默认开启前台与待机永不息屏（防止等待云控/定时任务期间自动锁屏）
+    @Published private(set) var isKeepScreenOnEnabled: Bool = (UserDefaults.standard.object(forKey: "iauto.keep.screen.on") as? Bool) ?? true
 
     /// 供 JSRuntime 注册当前所有活跃 JSContext 提供者（含主脚本与 threads.start 子线程，用于内存紧迫时同步触发 JSC GC）
     var activeJSContextsProvider: (() -> [JSContext])?
@@ -393,7 +395,7 @@ final class MemoryAndDeviceMonitor: ObservableObject {
 
         DispatchQueue.main.async {
             self.isPowerSaveEnabled = enabled
-            UIApplication.shared.isIdleTimerDisabled = enabled
+            UIApplication.shared.isIdleTimerDisabled = enabled || self.isKeepScreenOnEnabled
             if enabled {
                 if self.savedBrightness == nil {
                     let cur = UIScreen.main.brightness
@@ -436,8 +438,10 @@ final class MemoryAndDeviceMonitor: ObservableObject {
     }
 
     func setKeepScreenOn(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "iauto.keep.screen.on")
         DispatchQueue.main.async {
-            UIApplication.shared.isIdleTimerDisabled = enabled
+            self.isKeepScreenOnEnabled = enabled
+            UIApplication.shared.isIdleTimerDisabled = enabled || self.isPowerSaveEnabled
         }
     }
 
@@ -446,6 +450,9 @@ final class MemoryAndDeviceMonitor: ObservableObject {
     private func setupBatteryAndThermalObservers() {
         let initMain = { [weak self] in
             UIDevice.current.isBatteryMonitoringEnabled = true
+            if let strongSelf = self {
+                UIApplication.shared.isIdleTimerDisabled = strongSelf.isKeepScreenOnEnabled || strongSelf.isPowerSaveEnabled
+            }
             self?.refreshBatteryAndThermalOnMain()
         }
         if Thread.isMainThread {
@@ -459,6 +466,14 @@ final class MemoryAndDeviceMonitor: ObservableObject {
         nc.addObserver(self, selector: #selector(handleBatteryOrThermalChanged), name: UIDevice.batteryStateDidChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleBatteryOrThermalChanged), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleSystemMemoryWarning), name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleAppDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    @objc private func handleAppDidBecomeActive() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            UIApplication.shared.isIdleTimerDisabled = self.isKeepScreenOnEnabled || self.isPowerSaveEnabled
+        }
     }
 
     @objc private func handleBatteryOrThermalChanged() {

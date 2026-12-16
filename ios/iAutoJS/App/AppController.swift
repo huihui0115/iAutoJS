@@ -97,6 +97,16 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
+        keepAliveManager.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        healthMonitor.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
         refreshDeviceState()
         localServer.start()
 
@@ -277,6 +287,9 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
     ) -> Bool {
         if autoKeepAliveWhenRunning && !keepAliveManager.isBackgroundAudioActive {
             keepAliveManager.setBackgroundAudioEnabled(true)
+        }
+        if keepAliveManager.autoStartPiPOnBackground {
+            keepAliveManager.armAndTryAutoStartPiP(tryImmediateStart: false)
         }
         return jsRuntime.run(code: code, name: name, packageContext: packageContext, completion: completion)
     }
@@ -640,6 +653,11 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         if ok {
             LogStore.shared.info("DaemonSession 握手就绪: \(msg)")
             _ = SelfRunnerBridge.enableAutomationMode()
+            if keepAliveManager.autoStartPiPOnBackground {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+                    self?.keepAliveManager.armAndTryAutoStartPiP(tryImmediateStart: true)
+                }
+            }
         } else {
             LogStore.shared.warn("DaemonSession 探测未通过: \(msg)")
         }
