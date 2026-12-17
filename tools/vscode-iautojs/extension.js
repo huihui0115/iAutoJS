@@ -19,21 +19,49 @@ let buildTreeProvider;
 let toolsTreeProvider;
 let fsWatcher = null;
 
+function isValidFrameworkRoot(dirPath) {
+  return Boolean(dirPath && fs.existsSync(path.join(dirPath, "tools", "iauto_cli.py")));
+}
+
+function buildUtf8PyEnv() {
+  return Object.assign({}, process.env, {
+    PYTHONUTF8: "1",
+    PYTHONIOENCODING: "utf-8",
+    NO_COLOR: "1"
+  });
+}
+
 function resolveFrameworkRoot() {
   const configured = vscode.workspace.getConfiguration("iautojs").get("frameworkRoot");
-  if (configured && fs.existsSync(path.join(configured, "tools", "iauto_cli.py"))) {
+  if (isValidFrameworkRoot(configured)) {
     return configured;
   }
   const folders = vscode.workspace.workspaceFolders || [];
   for (const f of folders) {
     const p = f.uri.fsPath;
-    if (fs.existsSync(path.join(p, "tools", "iauto_cli.py"))) {
+    if (isValidFrameworkRoot(p)) {
       return p;
     }
   }
+  // 读取打包 VSIX 时嵌入的真实框架安装路径（兼容空白窗口或打开任意外部脚本目录）
+  const locJsonPath = path.join(__dirname, "framework_location.json");
+  if (fs.existsSync(locJsonPath)) {
+    try {
+      const loc = JSON.parse(fs.readFileSync(locJsonPath, "utf8").replace(/^\uFEFF/, ""));
+      if (isValidFrameworkRoot(loc.frameworkRoot)) {
+        return loc.frameworkRoot;
+      }
+    } catch (_) {}
+  }
   const bundledRoot = path.resolve(__dirname, "..", "..");
-  if (fs.existsSync(path.join(bundledRoot, "tools", "iauto_cli.py"))) {
+  if (isValidFrameworkRoot(bundledRoot)) {
     return bundledRoot;
+  }
+  // 常见磁盘兜底探测
+  for (const cand of ["F:\\ios自动化", "D:\\ios自动化", "E:\\ios自动化", "C:\\ios自动化"]) {
+    if (isValidFrameworkRoot(cand)) {
+      return cand;
+    }
   }
   return folders.length > 0 ? folders[0].uri.fsPath : bundledRoot;
 }
@@ -87,8 +115,15 @@ function getPythonAndCli(root) {
   const py = fs.existsSync(winVenvPy)
     ? winVenvPy
     : (fs.existsSync(unixVenvPy) ? unixVenvPy : "python");
-  const cli = path.join(root, "tools", "iauto_cli.py");
-  return { py, cli };
+  // 使用纯 ASCII 英文相对路径配合 cwd=root，彻底杜绝 Windows 中文目录名在启动器转发命令行时编码损坏
+  const cliAbs = path.join(root, "tools", "iauto_cli.py");
+  const cliRel = "tools/iauto_cli.py";
+  return { py, cli: cliRel, cliAbs };
+}
+
+function encodeAsciiCliArgs(args) {
+  const b64 = Buffer.from(JSON.stringify(args), "utf8").toString("base64");
+  return ["tools/iauto_cli.py", "--b64-args", b64];
 }
 
 function readConnectionConfig(root) {
@@ -167,7 +202,7 @@ function detectUsbUdid(root, py, preferredUdid = "") {
     cp.execFile(
       py,
       ["-m", "pymobiledevice3", "usbmux", "list"],
-      { cwd: root, env: Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8", NO_COLOR: "1" }), timeout: 5000 },
+      { cwd: root, env: buildUtf8PyEnv(), timeout: 5000 },
       (err, stdout) => {
         if (err || !stdout) return resolve("");
         try {
@@ -223,7 +258,7 @@ function countImageFiles(imagesDir) {
 
 function spawnCliStreaming(args, onExit) {
   const root = resolveFrameworkRoot();
-  const { py, cli } = getPythonAndCli(root);
+  const { py, cliAbs } = getPythonAndCli(root);
 
   if (runningProcess) {
     killProcessTree(runningProcess);
@@ -231,9 +266,13 @@ function spawnCliStreaming(args, onExit) {
   }
 
   outputChannel.show(true);
-  const proc = cp.spawn(py, [cli, ...args], {
+  if (!fs.existsSync(cliAbs)) {
+    outputChannel.appendLine(`[错误] 未找到框架 CLI: ${cliAbs}，请在 VS Code 设置 iautojs.frameworkRoot 指定框架目录。`);
+    return null;
+  }
+  const proc = cp.spawn(py, ["-X", "utf8", ...encodeAsciiCliArgs(args)], {
     cwd: root,
-    env: Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8" })
+    env: buildUtf8PyEnv()
   });
   runningProcess = proc;
 
@@ -255,11 +294,18 @@ function spawnCliStreaming(args, onExit) {
 function execCliCapture(args) {
   return new Promise((resolve) => {
     const root = resolveFrameworkRoot();
-    const { py, cli } = getPythonAndCli(root);
+    const { py, cliAbs } = getPythonAndCli(root);
+    if (!fs.existsSync(cliAbs)) {
+      return resolve({
+        code: 1,
+        stdout: "",
+        stderr: `未找到 iAutoJS 框架目录 (${cliAbs})，请在 VS Code 设置中检查 iautojs.frameworkRoot`
+      });
+    }
     cp.execFile(
       py,
-      [cli, ...args],
-      { cwd: root, env: Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8" }), maxBuffer: 12 * 1024 * 1024 },
+      ["-X", "utf8", ...encodeAsciiCliArgs(args)],
+      { cwd: root, env: buildUtf8PyEnv(), maxBuffer: 12 * 1024 * 1024 },
       (err, stdout, stderr) => {
         resolve({ code: err ? (err.code || 1) : 0, stdout: stdout || "", stderr: stderr || "" });
       }
@@ -983,8 +1029,10 @@ function activate(context) {
   const cmdStartServer = vscode.commands.registerCommand("iautojs.startLocalServer", async () => {
     const root = resolveFrameworkRoot();
     const { py } = getPythonAndCli(root);
-    const srvScript = path.join(root, "tools", "cloud_server_demo.py");
-    const exec = new vscode.ProcessExecution(py, [srvScript, "--port", "9100"], { cwd: root });
+    const exec = new vscode.ProcessExecution(py, ["-X", "utf8", "tools/cloud_server_demo.py", "--port", "9100"], {
+      cwd: root,
+      env: { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" }
+    });
     const task = new vscode.Task(
       { type: "iautojs", action: "cloud-server" },
       vscode.TaskScope.Workspace,
@@ -1076,10 +1124,10 @@ function activate(context) {
           killProcessTree(usbStudioForwardProc);
           usbStudioForwardProc = null;
         }
-        const fwdArgs = ["-m", "pymobiledevice3", "usbmux", "forward"];
+        const fwdArgs = ["-X", "utf8", "-m", "pymobiledevice3", "usbmux", "forward"];
         if (udid) fwdArgs.push("--udid", udid);
         fwdArgs.push(String(usbLocalPort), String(httpPort));
-        usbStudioForwardProc = cp.spawn(py, fwdArgs, { cwd: root, stdio: "ignore" });
+        usbStudioForwardProc = cp.spawn(py, fwdArgs, { cwd: root, env: buildUtf8PyEnv(), stdio: "ignore" });
         usbStudioForwardProc.on("exit", () => { usbStudioForwardProc = null; });
         for (let i = 0; i < 10; i++) {
           await new Promise((res) => setTimeout(res, 250));

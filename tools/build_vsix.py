@@ -66,8 +66,13 @@ def main() -> int:
     with zipfile.ZipFile(out_vsix, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", CONTENT_TYPES_XML.strip())
         zf.writestr("extension.vsixmanifest", manifest.strip())
+        # 内置写入当前框架真实绝对路径，确保用户在空白 VS Code 窗口或任意外部脚本文件夹下都能精准调用框架与 .venv Python
+        zf.writestr(
+            "extension/framework_location.json",
+            json.dumps({"frameworkRoot": str(ROOT.resolve())}, ensure_ascii=False, indent=2),
+        )
         for file_path in sorted(EXT_DIR.rglob("*")):
-            if file_path.is_file():
+            if file_path.is_file() and file_path.name != "framework_location.json":
                 rel = file_path.relative_to(EXT_DIR).as_posix()
                 zf.write(file_path, f"extension/{rel}")
 

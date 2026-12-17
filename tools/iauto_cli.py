@@ -6,6 +6,7 @@ iAutoJS v0.5.0 通用命令行工具 (CLI)
 """
 
 import argparse
+import base64
 import json
 import subprocess
 import sys
@@ -491,8 +492,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    raw_argv = sys.argv[1:]
+    if len(raw_argv) == 2 and raw_argv[0] == "--b64-args":
+        raw_argv = json.loads(base64.b64decode(raw_argv[1]).decode("utf-8"))
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(raw_argv)
     if args.cmd == "data" and args.sub == "push":
         local_arg = args.remote
         remote_arg = args.local
