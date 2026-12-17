@@ -91,6 +91,30 @@ function getPythonAndCli(root) {
   return { py, cli };
 }
 
+function readConnectionConfig(root) {
+  const cfgPath = path.join(root, ".iauto", "connection.json");
+  if (fs.existsSync(cfgPath)) {
+    try {
+      return JSON.parse(fs.readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, ""));
+    } catch (_) {}
+  }
+  return { mode: "auto", wifiHost: "", port: 8900, usbLocalPort: 18900, usbUdid: "", deviceLabel: "" };
+}
+
+function readDiscoveredCache(root) {
+  const discPath = path.join(root, ".iauto", "discovered_devices.json");
+  if (fs.existsSync(discPath)) {
+    try {
+      const obj = JSON.parse(fs.readFileSync(discPath, "utf8").replace(/^\uFEFF/, ""));
+      return {
+        usb: Array.isArray(obj.usb) ? obj.usb : [],
+        wifi: Array.isArray(obj.wifi) ? obj.wifi : []
+      };
+    } catch (_) {}
+  }
+  return { usb: [], wifi: [] };
+}
+
 function findNearestProjectDir(startPath) {
   if (!startPath) return "";
   let cur = fs.existsSync(startPath) && fs.statSync(startPath).isDirectory()
@@ -108,18 +132,15 @@ function findNearestProjectDir(startPath) {
 }
 
 function getActiveProjectFolder(context) {
-  // 1. 当前编辑器打开的文件若位于某个含 project.json 的工程内，优先识别它
   const activeEditor = vscode.window.activeTextEditor;
   if (activeEditor && activeEditor.document && !activeEditor.document.isUntitled) {
     const detected = findNearestProjectDir(activeEditor.document.fileName);
     if (detected) return detected;
   }
-  // 2. 读取用户通过『选择文件夹载入工程』保存的路径
   const saved = context.globalState.get("iautojs.activeProjectFolder", "");
   if (saved && fs.existsSync(path.join(saved, "project.json"))) {
     return saved;
   }
-  // 3. 扫描当前 VS Code 打开的工作区根目录
   const folders = vscode.workspace.workspaceFolders || [];
   for (const f of folders) {
     if (fs.existsSync(path.join(f.uri.fsPath, "project.json"))) {
@@ -141,7 +162,7 @@ function readProjectMeta(projectDir) {
   }
 }
 
-function detectUsbUdid(root, py) {
+function detectUsbUdid(root, py, preferredUdid = "") {
   return new Promise((resolve) => {
     cp.execFile(
       py,
@@ -152,6 +173,10 @@ function detectUsbUdid(root, py) {
         try {
           const list = JSON.parse(stdout);
           if (!Array.isArray(list) || list.length === 0) return resolve("");
+          if (preferredUdid) {
+            const matched = list.find((d) => String(d.UniqueDeviceID || "").toLowerCase() === preferredUdid.toLowerCase());
+            if (matched) return resolve(String(matched.UniqueDeviceID));
+          }
           const usbDev = list.find((d) => String(d.ConnectionType || "").toUpperCase() === "USB") || list[0];
           resolve(String(usbDev.UniqueDeviceID || ""));
         } catch (_) {
@@ -247,12 +272,14 @@ function execCliCapture(args) {
 // ============================================================================
 
 class SimpleActionItem extends vscode.TreeItem {
-  constructor(label, description, iconName, commandId, args = [], collapsible = vscode.TreeItemCollapsibleState.None, children = null) {
+  constructor(label, description, iconName, commandId, args = [], collapsible = vscode.TreeItemCollapsibleState.None, children = null, iconColorId = "") {
     super(label, collapsible);
     this.description = description;
     this.tooltip = description ? `${label} — ${description}` : label;
     if (iconName) {
-      this.iconPath = new vscode.ThemeIcon(iconName);
+      this.iconPath = iconColorId
+        ? new vscode.ThemeIcon(iconName, new vscode.ThemeColor(iconColorId))
+        : new vscode.ThemeIcon(iconName);
     }
     if (commandId) {
       this.command = { command: commandId, title: label, arguments: args };
@@ -326,7 +353,7 @@ class ProjectTreeProvider {
     items.push(
       new SimpleActionItem(
         "手机 UI 参数界面 (ui.json)",
-        "配置手机端开关/输入框/下拉选单",
+        "配置手机端多标签/开关/滑杆/多选",
         "symbol-interface",
         "iautojs.openFileInEditor",
         [uiJsonPath]
@@ -387,7 +414,155 @@ class StaticActionTreeProvider {
   }
   refresh() { this._onDidChangeTreeData.fire(); }
   getTreeItem(el) { return el; }
-  getChildren() { return this.builderFn(); }
+  getChildren(el) {
+    if (el && el.children) return el.children;
+    return this.builderFn();
+  }
+}
+
+function formatCurrentTargetSummary(cfg) {
+  const label = String(cfg.deviceLabel || "").trim();
+  const mode = String(cfg.mode || "auto").toLowerCase();
+  if (mode === "wifi" && cfg.wifiHost) {
+    return {
+      title: `当前手机: ${label || cfg.wifiHost}`,
+      desc: `局域网 Wi-Fi (${cfg.wifiHost}:${cfg.port || 8900})`,
+      statusBar: `Wi-Fi: ${label ? label.split(" ")[0] : cfg.wifiHost} (${cfg.wifiHost})`
+    };
+  }
+  if (mode === "usb") {
+    const shortUdid = cfg.usbUdid ? `${cfg.usbUdid.slice(0, 8)}…` : "自动首台";
+    return {
+      title: `当前手机: ${label || "USB 直连手机"}`,
+      desc: `USB 有线直连 (${shortUdid})`,
+      statusBar: `USB: ${label || shortUdid}`
+    };
+  }
+  return {
+    title: `当前手机: ${label || "自动切换 (USB优先)"}`,
+    desc: cfg.wifiHost ? `插线走 USB · 拔线回退 ${cfg.wifiHost}` : "点击下方搜索局域网或 USB 手机",
+    statusBar: label ? `自动: ${label}` : "自动(USB/Wi-Fi)"
+  };
+}
+
+function isDiscoveredDeviceSelected(dev, cfg) {
+  const mode = String(cfg.mode || "auto").toLowerCase();
+  if (dev.type === "wifi" && mode === "wifi") {
+    const cleanSaved = String(cfg.wifiHost || "").replace(/^\[|\]$/g, "");
+    return Boolean(cleanSaved && cleanSaved === dev.ip);
+  }
+  if (dev.type === "usb" && mode === "usb") {
+    if (cfg.usbUdid) {
+      return cfg.usbUdid.toLowerCase() === String(dev.udid || "").toLowerCase();
+    }
+  }
+  return false;
+}
+
+function buildDeviceAndToolsItems() {
+  const root = resolveFrameworkRoot();
+  const cfg = readConnectionConfig(root);
+  const disc = readDiscoveredCache(root);
+  const summary = formatCurrentTargetSummary(cfg);
+
+  const items = [
+    new SimpleActionItem(
+      summary.title,
+      summary.desc,
+      "vm-running",
+      "iautojs.deviceMenu",
+      [],
+      vscode.TreeItemCollapsibleState.None,
+      null,
+      "testing.iconPassed"
+    ),
+    new SimpleActionItem(
+      "🔍 搜索局域网手机",
+      "自动扫描同 Wi-Fi 下所有 iAutoJS 手机",
+      "broadcast",
+      "iautojs.searchLanPhones"
+    ),
+    new SimpleActionItem(
+      "🔌 搜索 USB 手机",
+      "自动扫描电脑 USB 插线的所有 iPhone",
+      "plug",
+      "iautojs.searchUsbPhones"
+    )
+  ];
+
+  const allDevs = [...(disc.usb || []), ...(disc.wifi || [])];
+  if (allDevs.length > 0) {
+    const devChildren = allDevs.map((d) => {
+      const selected = isDiscoveredDeviceSelected(d, cfg);
+      const isUsb = d.type === "usb";
+      const channelTag = isUsb ? "[USB]" : "[局域网]";
+      const addrInfo = isUsb
+        ? (d.udid ? `${d.udid.slice(0, 10)}…` : "USB")
+        : `${d.ip}:${d.port || 8900}`;
+      const stateInfo = d.driverActive
+        ? "已激活"
+        : (d.appRunning ? "App已开(待激活)" : "请打开App");
+      const verInfo = d.iosVersion ? `iOS ${d.iosVersion} · ` : "";
+      const desc = `${verInfo}${addrInfo} · ${stateInfo}${selected ? " (当前)" : ""}`;
+      return new SimpleActionItem(
+        `${channelTag} ${d.name || "iPhone"}`,
+        desc,
+        selected ? "pass-filled" : (isUsb ? "device-mobile" : "rss"),
+        "iautojs.connectDiscoveredPhone",
+        [d],
+        vscode.TreeItemCollapsibleState.None,
+        null,
+        selected ? "testing.iconPassed" : ""
+      );
+    });
+
+    items.push(
+      new SimpleActionItem(
+        `📱 已发现手机 (${allDevs.length} 台 · 点击切换)`,
+        `USB ${disc.usb.length} 台 / 局域网 ${disc.wifi.length} 台`,
+        "device-mobile",
+        null,
+        [],
+        vscode.TreeItemCollapsibleState.Expanded,
+        devChildren
+      )
+    );
+  }
+
+  items.push(
+    new SimpleActionItem(
+      "⌨️ 手动输入手机 IP 地址",
+      "跨网段或异地组网 Wi-Fi IP 绑定",
+      "rss",
+      "iautojs.manualWifiInput"
+    ),
+    new SimpleActionItem(
+      "⚡ USB 一键激活手机脱机驱动",
+      "首次激活自动写入杀后台自激活凭证",
+      "zap",
+      "iautojs.usbActivateDriver"
+    ),
+    new SimpleActionItem(
+      "🌐 打开 Web 投屏拾取台",
+      "浏览器实时投屏、点选节点、框选截小图",
+      "globe",
+      "iautojs.openWebStudio"
+    ),
+    new SimpleActionItem(
+      "📸 抓取真机截图与原生节点",
+      "在 VS Code 右侧分屏查看节点树 (Alt+I)",
+      "device-camera",
+      "iautojs.inspectUI"
+    ),
+    new SimpleActionItem(
+      "📖 打开 API 函数开发文档",
+      "左树分类 + 单个函数实例速查",
+      "book",
+      "iautojs.openApiManual"
+    )
+  );
+
+  return items;
 }
 
 // ============================================================================
@@ -396,19 +571,9 @@ class StaticActionTreeProvider {
 
 function refreshAllUI(context) {
   const root = resolveFrameworkRoot();
-  const cfgPath = path.join(root, ".iauto", "connection.json");
-  let modeLabel = "自动(USB/Wi-Fi)";
-  if (fs.existsSync(cfgPath)) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-      if (cfg.mode === "wifi" && cfg.wifiHost) {
-        modeLabel = `Wi-Fi(${cfg.wifiHost})`;
-      } else if (cfg.mode === "usb") {
-        modeLabel = "USB直连";
-      }
-    } catch (_) {}
-  }
-  statusItemDevice.text = `$(zap) iAutoJS: ${modeLabel}`;
+  const cfg = readConnectionConfig(root);
+  const summary = formatCurrentTargetSummary(cfg);
+  statusItemDevice.text = `$(zap) iAutoJS: ${summary.statusBar}`;
 
   const projDir = getActiveProjectFolder(context);
   const meta = readProjectMeta(projDir);
@@ -421,6 +586,120 @@ function refreshAllUI(context) {
   if (projectTreeProvider) projectTreeProvider.refresh();
   if (buildTreeProvider) buildTreeProvider.refresh();
   if (toolsTreeProvider) toolsTreeProvider.refresh();
+}
+
+async function connectToDiscoveredDevice(context, dev) {
+  if (!dev || !dev.target) return;
+  const label = `${dev.name || "iPhone"}${dev.iosVersion ? ` (iOS ${dev.iosVersion})` : ""}`;
+
+  if (dev.type === "usb" && !dev.appRunning) {
+    const act = await vscode.window.showWarningMessage(
+      `检测到 USB 手机 [${label}]，但手机上尚未打开 iAutoJS（或尚未激活）。`,
+      "⚡ 立即执行 USB 一键唤醒并激活",
+      "仍然绑定此 USB 手机"
+    );
+    if (act === "⚡ 立即执行 USB 一键唤醒并激活") {
+      outputChannel.show(true);
+      outputChannel.appendLine(`\n[USB Activator] 正在唤醒并激活 ${label} (${dev.udid})...`);
+      await execCliCapture(["connect", dev.target, "--label", label]).catch(() => {});
+      refreshAllUI(context);
+      spawnCliStreaming(["activate"], () => refreshAllUI(context));
+      return;
+    }
+    if (!act) return;
+  }
+
+  outputChannel.show(true);
+  outputChannel.appendLine(`\n[切换目标手机] 正在连接 ${dev.type === "usb" ? "USB" : "局域网"} 手机: ${label} -> ${dev.target} ...`);
+  const res = await execCliCapture(["connect", dev.target, "--label", label]);
+  outputChannel.appendLine(res.stdout || res.stderr);
+  refreshAllUI(context);
+
+  if (res.code === 0) {
+    vscode.window.showInformationMessage(`✅ 已连接手机: ${label} [${dev.type === "usb" ? "USB直连" : dev.ip}]`);
+  } else {
+    vscode.window.showErrorMessage(`连接手机失败: ${res.stderr || res.stdout}`);
+  }
+}
+
+async function runDeviceSearchInteractive(context, mode) {
+  const isLan = mode === "lan";
+  const flag = isLan ? "--lan" : "--usb";
+  const title = isLan
+    ? "🔍 正在自动扫描局域网内的 iAutoJS 手机..."
+    : "🔌 正在扫描电脑 USB 连接的 iPhone...";
+
+  const res = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title, cancellable: false },
+    async () => execCliCapture(["discover", flag, "--json"])
+  );
+
+  refreshAllUI(context);
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch (_) {}
+
+  if (!parsed || !parsed.ok) {
+    outputChannel.show(true);
+    outputChannel.appendLine(res.stderr || res.stdout || "扫描设备失败");
+    vscode.window.showErrorMessage(`搜索手机失败: ${res.stderr || res.stdout}`);
+    return;
+  }
+
+  const list = isLan ? (parsed.wifi || []) : (parsed.usb || []);
+  outputChannel.appendLine(
+    `\n[${isLan ? "搜索局域网手机" : "搜索 USB 手机"}] 共发现 ${list.length} 台手机。`
+  );
+
+  if (list.length === 0) {
+    if (isLan) {
+      const choice = await vscode.window.showWarningMessage(
+        "未在当前局域网扫到运行中的手机（请确认手机与电脑在同一 Wi-Fi，且手机上已打开 iAutoJS）。",
+        "手动输入手机 IP",
+        "改搜 USB 手机"
+      );
+      if (choice === "手动输入手机 IP") {
+        vscode.commands.executeCommand("iautojs.manualWifiInput");
+      } else if (choice === "改搜 USB 手机") {
+        vscode.commands.executeCommand("iautojs.searchUsbPhones");
+      }
+    } else {
+      const choice = await vscode.window.showWarningMessage(
+        "未检测到电脑 USB 插线的 iPhone（请检查数据线并在手机屏幕上点击『信任此电脑』）。",
+        "改搜局域网手机"
+      );
+      if (choice === "改搜局域网手机") {
+        vscode.commands.executeCommand("iautojs.searchLanPhones");
+      }
+    }
+    return;
+  }
+
+  const quickItems = list.map((d) => {
+    const isUsb = d.type === "usb";
+    const stateTag = d.driverActive
+      ? "🟢 驱动已激活"
+      : (d.appRunning ? "🟡 App已开(未激活)" : "⚪ 请在手机打开 iAutoJS");
+    return {
+      label: `${isUsb ? "$(plug) [USB]" : "$(rss) [局域网]"} ${d.name || "iPhone"}${d.iosVersion ? ` (iOS ${d.iosVersion})` : ""}`,
+      description: isUsb ? `UDID: ${d.udid}` : `IP: ${d.ip}:${d.port || 8900}`,
+      detail: `${stateTag}${d.appVersion ? ` · iAutoJS v${d.appVersion} (Build ${d.buildNumber || ""})` : ""} — 点击立即绑定连接`,
+      device: d
+    };
+  });
+
+  const picked = await vscode.window.showQuickPick(quickItems, {
+    title: isLan
+      ? `🔍 局域网共搜到 ${list.length} 台手机（选择一台立即无线连接）`
+      : `🔌 USB 共搜到 ${list.length} 台手机（选择一台立即有线直连）`,
+    placeHolder: "点击选择目标手机（已同步保存在左侧『3. 真机连接』列表中，可随时点击秒切）"
+  });
+
+  if (picked && picked.device) {
+    await connectToDiscoveredDevice(context, picked.device);
+  }
 }
 
 function activate(context) {
@@ -466,38 +745,7 @@ function activate(context) {
     )
   ]);
 
-  toolsTreeProvider = new StaticActionTreeProvider(() => [
-    new SimpleActionItem(
-      "📖 打开 API 函数开发文档",
-      "左树分类 + 单个函数实例速查",
-      "book",
-      "iautojs.openApiManual"
-    ),
-    new SimpleActionItem(
-      "📸 抓取真机截图与原生节点",
-      "在 VS Code 右侧分屏查看节点树 (Alt+I)",
-      "device-camera",
-      "iautojs.inspectUI"
-    ),
-    new SimpleActionItem(
-      "🌐 打开 Web 投屏拾取台",
-      "浏览器实时投屏、点选节点、框选截小图",
-      "globe",
-      "iautojs.openWebStudio"
-    ),
-    new SimpleActionItem(
-      "📶 绑定手机局域网 Wi-Fi IP",
-      "纯无线发送工程与远程调试",
-      "rss",
-      "iautojs.deviceMenu"
-    ),
-    new SimpleActionItem(
-      "⚡ USB 一键激活手机脱机驱动",
-      "首次激活自动写入杀后台自激活凭证",
-      "zap",
-      "iautojs.deviceMenu"
-    )
-  ]);
+  toolsTreeProvider = new StaticActionTreeProvider(() => buildDeviceAndToolsItems());
 
   vscode.window.registerTreeDataProvider("iautojs.projectView", projectTreeProvider);
   vscode.window.registerTreeDataProvider("iautojs.buildView", buildTreeProvider);
@@ -506,7 +754,7 @@ function activate(context) {
   // 底部状态栏快捷按钮
   statusItemDevice = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 102);
   statusItemDevice.command = "iautojs.deviceMenu";
-  statusItemDevice.tooltip = "切换 Wi-Fi / USB 连接或一键激活手机驱动";
+  statusItemDevice.tooltip = "搜索局域网手机 / 搜索 USB 手机 / 切换连接目标";
   statusItemDevice.show();
 
   statusItemProject = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 101);
@@ -534,7 +782,6 @@ function activate(context) {
 
   refreshAllUI(context);
 
-  // 当切换打开的编辑器文件或工程内新增/删除 JS 模块与小图时带防抖自动刷新侧边栏
   const triggerDebouncedRefresh = () => {
     if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
     refreshDebounceTimer = setTimeout(() => {
@@ -547,13 +794,50 @@ function activate(context) {
   fsWatcher.onDidCreate(triggerDebouncedRefresh);
   fsWatcher.onDidDelete(triggerDebouncedRefresh);
   fsWatcher.onDidChange((uri) => {
-    if (uri && (uri.fsPath.endsWith("project.json") || uri.fsPath.endsWith("connection.json"))) {
+    if (uri && (uri.fsPath.endsWith("project.json") || uri.fsPath.endsWith("connection.json") || uri.fsPath.endsWith("discovered_devices.json"))) {
       triggerDebouncedRefresh();
     }
   });
   context.subscriptions.push(fsWatcher);
 
-  // 1. 选择文件夹载入工程（空文件夹自动初始化 src/ + images/ + ui/ + project.json）
+  // 搜索局域网手机 / 搜索 USB 手机 / 点击已发现手机秒切 / 手动输入 IP / USB 一键激活
+  const cmdSearchLan = vscode.commands.registerCommand("iautojs.searchLanPhones", async () => {
+    await runDeviceSearchInteractive(context, "lan");
+  });
+
+  const cmdSearchUsb = vscode.commands.registerCommand("iautojs.searchUsbPhones", async () => {
+    await runDeviceSearchInteractive(context, "usb");
+  });
+
+  const cmdConnectDisc = vscode.commands.registerCommand("iautojs.connectDiscoveredPhone", async (dev) => {
+    await connectToDiscoveredDevice(context, dev);
+  });
+
+  const cmdManualWifi = vscode.commands.registerCommand("iautojs.manualWifiInput", async () => {
+    const ip = await vscode.window.showInputBox({
+      prompt: "请输入手机端『云控与日志』页显示的局域网 Wi-Fi 地址",
+      placeHolder: "例如 192.168.9.102 或 http://192.168.9.102:8900"
+    });
+    if (ip) {
+      const r = await execCliCapture(["connect", ip.trim()]);
+      outputChannel.show(true);
+      outputChannel.appendLine(r.stdout || r.stderr);
+      refreshAllUI(context);
+      if (r.code === 0) {
+        vscode.window.showInformationMessage(`✅ 已绑定无线手机: ${ip.trim()}`);
+      } else {
+        vscode.window.showErrorMessage(`连接失败: ${r.stderr || r.stdout}`);
+      }
+    }
+  });
+
+  const cmdUsbActivate = vscode.commands.registerCommand("iautojs.usbActivateDriver", async () => {
+    outputChannel.show(true);
+    outputChannel.appendLine("\n[USB Activator] 开始执行一键激活并同步永久自激活凭证...");
+    spawnCliStreaming(["activate"], () => refreshAllUI(context));
+  });
+
+  // 1. 选择文件夹载入工程
   const cmdLoadFolder = vscode.commands.registerCommand("iautojs.loadProjectFolder", async () => {
     const picked = await vscode.window.showOpenDialog({
       canSelectFiles: false,
@@ -590,7 +874,6 @@ function activate(context) {
     await vscode.workspace.getConfiguration("iautojs").update("currentProjectFolder", folderPath, vscode.ConfigurationTarget.Global);
     refreshAllUI(context);
 
-    // 自动打开主代码文件与 ui.json 方便立即编写
     const meta = readProjectMeta(folderPath) || { main: "src/main.js" };
     const mainFile = path.join(folderPath, meta.main || "src/main.js");
     if (fs.existsSync(mainFile)) {
@@ -619,7 +902,7 @@ function activate(context) {
     spawnCliStreaming(["project", "run", projDir, "--wait", "600"]);
   });
 
-  // 3. Alt+R 智能运行：当前位于工程内则发送整个工程；若打开的是外部独立单文件 .js 则兼容单文件运行
+  // 3. Alt+R 智能运行
   const cmdRunSmart = vscode.commands.registerCommand("iautojs.runCurrentFile", async () => {
     await vscode.workspace.saveAll(false);
     const projDir = getActiveProjectFolder(context);
@@ -696,7 +979,7 @@ function activate(context) {
     }
   });
 
-  // 7. 一键启动本机脚本包编号下载 & 云控测试服务器 (:9100)（采用免 Shell 解析的 ProcessExecution 兼容任意终端）
+  // 7. 一键启动本机脚本包编号下载 & 云控测试服务器 (:9100)
   const cmdStartServer = vscode.commands.registerCommand("iautojs.startLocalServer", async () => {
     const root = resolveFrameworkRoot();
     const { py } = getPythonAndCli(root);
@@ -763,19 +1046,13 @@ function activate(context) {
     await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside, preview: true });
   });
 
-  // 10. 打开浏览器 Web 拾取台（自动携带局域网 Token；若跨网段仅插 USB 则自动建立持久本地 18900 转发）
+  // 10. 打开浏览器 Web 拾取台
   const cmdWebStudio = vscode.commands.registerCommand("iautojs.openWebStudio", async () => {
     const root = resolveFrameworkRoot();
-    const cfgPath = path.join(root, ".iauto", "connection.json");
-    let savedToken = "";
-    let usbLocalPort = 18900;
-    if (fs.existsSync(cfgPath)) {
-      try {
-        const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-        savedToken = String(cfg.apiToken || "").trim();
-        usbLocalPort = Number(cfg.usbLocalPort || 18900);
-      } catch (_) {}
-    }
+    const cfg = readConnectionConfig(root);
+    const savedToken = String(cfg.apiToken || "").trim();
+    const usbLocalPort = Number(cfg.usbLocalPort || 18900);
+    const preferredUdid = String(cfg.usbUdid || "").trim();
 
     const r = await execCliCapture(["status"]);
     try {
@@ -783,8 +1060,7 @@ function activate(context) {
       const tok = String(st.apiToken || savedToken || "").trim();
       const httpPort = Number(st.httpPort || 8900);
 
-      // 优先实测局域网 Wi-Fi 地址是否对本机浏览器可达
-      if (st.wifiIP && st.wifiIP !== "127.0.0.1") {
+      if (cfg.mode !== "usb" && st.wifiIP && st.wifiIP !== "127.0.0.1") {
         const wifiOk = await probeHttpStatus(st.wifiIP, httpPort, tok, 1200);
         if (wifiOk) {
           vscode.env.openExternal(vscode.Uri.parse(`http://${st.wifiIP}:${httpPort}`));
@@ -792,11 +1068,10 @@ function activate(context) {
         }
       }
 
-      // 若局域网跨网段或纯 USB 模式：确保本地持久 usbmux forward 已监听（自动识别并传入 --udid 兼容多连接场景）
       let usbOk = await probeHttpStatus("127.0.0.1", usbLocalPort, tok, 600);
       if (!usbOk) {
         const { py } = getPythonAndCli(root);
-        const udid = await detectUsbUdid(root, py);
+        const udid = await detectUsbUdid(root, py, preferredUdid);
         if (usbStudioForwardProc) {
           killProcessTree(usbStudioForwardProc);
           usbStudioForwardProc = null;
@@ -814,11 +1089,11 @@ function activate(context) {
       }
       vscode.env.openExternal(vscode.Uri.parse(`http://127.0.0.1:${usbLocalPort}`));
     } catch (_) {
-      vscode.window.showWarningMessage("尚未连通手机，请先插上 USB 数据线或绑定手机 Wi-Fi 地址！");
+      vscode.window.showWarningMessage("尚未连通手机，请先点击『搜索局域网手机』或『搜索 USB 手机』连接一台设备！");
     }
   });
 
-  // 10b. 一键将手机端 Web Studio 框选保存的 templates/*.png 拉回当前工程 images/ 目录
+  // 10b. 同步找图小图
   const cmdPullTemplates = vscode.commands.registerCommand("iautojs.pullTemplatesToProject", async () => {
     const projDir = getActiveProjectFolder(context);
     if (!projDir) {
@@ -837,38 +1112,33 @@ function activate(context) {
     }
   });
 
-  // 11. 设备管理快捷菜单
+  // 11. 设备管理总菜单（状态栏点击或当前手机项点击触发）
   const cmdMenu = vscode.commands.registerCommand("iautojs.deviceMenu", async () => {
     const pick = await vscode.window.showQuickPick([
-      { label: "$(rss) 绑定手机局域网 Wi-Fi IP...", id: "wifi", detail: "输入手机端显示的 Wi-Fi 地址（如 192.168.1.105），局域网无线直发工程到手机运行" },
-      { label: "$(plug) Auto / USB 自动切换模式", id: "auto", detail: "插线优先走 USB 零延迟转发，拔线自动回退上次记录的 Wi-Fi IP" },
-      { label: "$(zap) USB 一键激活手机脱机驱动", id: "activate", detail: "插线一键挂载 DDI 并自动将永久自激活凭证写入手机（杀后台重开自动激活）" },
-      { label: "$(globe) 打开可视化 Web 投屏拾取台", id: "studio", detail: "在浏览器打开实时投屏、点选原生节点、框选截找图小图" },
-      { label: "$(info) 查看当前真机详细状态 JSON", id: "status", detail: "查看手机型号、VPN 状态、内存占用、前台包名与驱动状态" }
-    ], { placeHolder: "选择 iAutoJS 真机连接与激活操作" });
+      { label: "$(broadcast) 🔍 搜索局域网手机 (Wi-Fi 自动扫描)", id: "scan_lan", detail: "自动扫描同 Wi-Fi 下所有打开 iAutoJS 的手机，点击直接无线连接" },
+      { label: "$(plug) 🔌 搜索 USB 手机 (有线多机扫描)", id: "scan_usb", detail: "自动扫描电脑 USB 插线的所有 iPhone，支持多台 USB 手机点击秒切" },
+      { label: "$(rss) ⌨️ 手动输入手机局域网 IP...", id: "wifi", detail: "手动输入跨网段或异地组网 IP 地址（如 192.168.9.102）" },
+      { label: "$(sync) 🔄 自动切换模式 (插线优先 USB / 拔线回退 Wi-Fi)", id: "auto", detail: "恢复默认自动双通道无感回退模式" },
+      { label: "$(zap) ⚡ USB 一键激活手机脱机驱动", id: "activate", detail: "插线一键挂载 DDI 并自动将永久自激活凭证写入手机（杀后台重开自动激活）" },
+      { label: "$(globe) 🌐 打开可视化 Web 投屏拾取台", id: "studio", detail: "在浏览器打开实时投屏、点选原生节点、框选截找图小图" },
+      { label: "$(info) ℹ️ 查看当前真机详细状态 JSON", id: "status", detail: "查看手机型号、VPN 状态、内存占用、前台包名与驱动状态" }
+    ], { placeHolder: "选择 iAutoJS 真机搜索、连接切换或激活操作" });
 
     if (!pick) return;
 
-    if (pick.id === "auto") {
+    if (pick.id === "scan_lan") {
+      await runDeviceSearchInteractive(context, "lan");
+    } else if (pick.id === "scan_usb") {
+      await runDeviceSearchInteractive(context, "usb");
+    } else if (pick.id === "auto") {
       const r = await execCliCapture(["connect", "auto"]);
       outputChannel.show(true);
       outputChannel.appendLine(r.stdout || r.stderr);
       refreshAllUI(context);
     } else if (pick.id === "wifi") {
-      const ip = await vscode.window.showInputBox({
-        prompt: "请输入手机端『云控与日志』页显示的局域网 Wi-Fi 地址",
-        placeHolder: "例如 192.168.1.105 或 http://192.168.1.105:8900"
-      });
-      if (ip) {
-        const r = await execCliCapture(["connect", ip.trim()]);
-        outputChannel.show(true);
-        outputChannel.appendLine(r.stdout || r.stderr);
-        refreshAllUI(context);
-      }
+      vscode.commands.executeCommand("iautojs.manualWifiInput");
     } else if (pick.id === "activate") {
-      outputChannel.show(true);
-      outputChannel.appendLine("\n[USB Activator] 开始执行一键激活并同步永久自激活凭证...");
-      spawnCliStreaming(["activate"], () => refreshAllUI(context));
+      vscode.commands.executeCommand("iautojs.usbActivateDriver");
     } else if (pick.id === "studio") {
       vscode.commands.executeCommand("iautojs.openWebStudio");
     } else if (pick.id === "status") {
@@ -878,7 +1148,6 @@ function activate(context) {
     }
   });
 
-  // 辅助命令：打开指定文件 / 打开文件夹 / 刷新侧边栏
   const cmdOpenFile = vscode.commands.registerCommand("iautojs.openFileInEditor", async (targetPath) => {
     if (!targetPath || !fs.existsSync(targetPath)) {
       vscode.window.showWarningMessage(`文件不存在: ${targetPath}`);
@@ -901,6 +1170,7 @@ function activate(context) {
   context.subscriptions.push(
     outputChannel,
     statusItemDevice, statusItemProject, statusItemRun, statusItemPack, statusItemStop,
+    cmdSearchLan, cmdSearchUsb, cmdConnectDisc, cmdManualWifi, cmdUsbActivate,
     cmdLoadFolder, cmdRunProject, cmdRunSmart, cmdStop, cmdPack, cmdInstallPkg,
     cmdStartServer, cmdCloudAdmin, cmdManual, cmdInspect, cmdWebStudio, cmdPullTemplates, cmdMenu,
     cmdOpenFile, cmdRevealDir, cmdRefresh

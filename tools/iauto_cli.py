@@ -17,6 +17,9 @@ from iauto_client import (
     BINARY_EXTENSIONS,
     IAutoClient,
     PROJECT_ROOT,
+    dedicated_usb_port_for_udid,
+    discover_lan_devices,
+    discover_usb_devices,
     load_connection_config,
     save_connection_config,
 )
@@ -32,13 +35,26 @@ def cmd_connect(args: argparse.Namespace) -> int:
     cfg = load_connection_config()
     target = args.target.strip()
     explicit_tok = getattr(args, "token", "").strip()
+    explicit_label = getattr(args, "label", "").strip()
     if explicit_tok:
         cfg["apiToken"] = explicit_tok
 
-    if target.lower() in ("usb", "auto"):
-        cfg["mode"] = target.lower()
+    low = target.lower()
+    if low == "auto":
+        cfg["mode"] = "auto"
+        cfg["usbUdid"] = ""
+        cfg["deviceLabel"] = ""
         save_connection_config(cfg)
-        print(f"已切换连接模式为: {cfg['mode']}")
+        print("已切换连接模式为: auto (优先 USB，拔线自动回退局域网 Wi-Fi)")
+    elif low == "usb" or low.startswith("usb:"):
+        picked_udid = target.split(":", 1)[1].strip() if ":" in target else ""
+        cfg["mode"] = "usb"
+        cfg["usbUdid"] = picked_udid
+        cfg["usbLocalPort"] = dedicated_usb_port_for_udid(picked_udid) if picked_udid else 18900
+        if explicit_label:
+            cfg["deviceLabel"] = explicit_label
+        save_connection_config(cfg)
+        print(f"已绑定 USB 调试手机: {picked_udid or '自动首台 USB 设备'} (本地映射端口 {cfg['usbLocalPort']})")
     else:
         normalized_url = target if (target.startswith("http://") or target.startswith("https://")) else f"http://{target}"
         parsed = urllib.parse.urlparse(normalized_url)
@@ -50,15 +66,52 @@ def cmd_connect(args: argparse.Namespace) -> int:
         if qs.get("token"):
             cfg["apiToken"] = str(qs["token"][0]).strip()
         cfg["mode"] = "wifi"
+        cfg["usbUdid"] = ""
+        if explicit_label:
+            cfg["deviceLabel"] = explicit_label
         save_connection_config(cfg)
-        print(f"已绑定无线调试目标: http://{cfg['wifiHost']}:{cfg['port']}")
+        print(f"已绑定局域网无线手机: http://{cfg['wifiHost']}:{cfg['port']}")
 
     with IAutoClient() as client:
         st = client.get_status()
+        real_label = f"{st.get('modelName') or st.get('machine')} (iOS {st.get('systemVersion')})"
+        latest_cfg = load_connection_config()
+        latest_cfg["deviceLabel"] = real_label
+        save_connection_config(latest_cfg)
         print(
-            f"✓ 连通成功 [{st['_channel']}] -> iAutoJS v{st.get('appVersion', '0.5.0')} | "
-            f"{st.get('modelName') or st.get('machine')} iOS {st.get('systemVersion')} | 驱动激活={st.get('driverActive')}"
+            f"✓ 连通成功 [{st['_channel']}] -> iAutoJS v{st.get('appVersion', '0.7.0')} | "
+            f"{real_label} | 驱动激活={st.get('driverActive')}"
         )
+    return 0
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    scan_usb = args.usb or args.all or (not args.usb and not args.lan)
+    scan_lan = args.lan or args.all or (not args.usb and not args.lan)
+
+    usb_list = discover_usb_devices(remote_port=args.port) if scan_usb else []
+    lan_list = discover_lan_devices(port=args.port) if scan_lan else []
+
+    if args.json:
+        print(json.dumps({"ok": True, "usb": usb_list, "wifi": lan_list}, ensure_ascii=False))
+        return 0
+
+    if scan_usb:
+        print(f"=== 🔌 USB 连接的手机 ({len(usb_list)} 台) ===")
+        if not usb_list:
+            print("  (未检测到插在电脑 USB 上的 iPhone)")
+        for i, d in enumerate(usb_list, 1):
+            st_txt = "🟢 驱动已激活" if d["driverActive"] else ("🟡 App已开(未激活)" if d["appRunning"] else "⚪ 请在手机打开 iAutoJS")
+            print(f"  [{i}] {d['name']} | iOS {d['iosVersion']} | UDID={d['udid']} | {st_txt}")
+            print(f"      一键连接命令: .\\iauto.cmd connect {d['target']}")
+    if scan_lan:
+        print(f"\n=== 🔍 局域网 Wi-Fi 发现的手机 ({len(lan_list)} 台) ===")
+        if not lan_list:
+            print("  (同局域网网段内暂未扫到打开 iAutoJS 的手机)")
+        for i, d in enumerate(lan_list, 1):
+            st_txt = "🟢 驱动已激活" if d["driverActive"] else "🟡 待激活"
+            print(f"  [{i}] {d['name']} | iOS {d['iosVersion']} | IP={d['ip']}:{d['port']} | {st_txt}")
+            print(f"      一键连接命令: .\\iauto.cmd connect {d['target']}")
     return 0
 
 
@@ -342,10 +395,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="", help="可选：临时指定手机 Wi-Fi IP 或 'usb'")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp_conn = sub.add_parser("connect", help="绑定无线 Wi-Fi IP / 免密地址 或切回 usb/auto 模式")
-    sp_conn.add_argument("target", help="手机 IP[:端口] / http://IP:8900/?token=xxx / usb / auto")
-    sp_conn.add_argument("--token", default="", help="可选：手机端『云控与日志』显示的局域网访问口令")
+    sp_conn = sub.add_parser("connect", help="绑定局域网 Wi-Fi 手机 IP 或指定 USB 手机 UDID / auto 模式")
+    sp_conn.add_argument("target", help="手机 IP[:端口] / usb:<UDID> / usb / auto")
+    sp_conn.add_argument("--token", default="", help="可选：局域网访问口令")
+    sp_conn.add_argument("--label", default="", help="可选：设备显示名称")
     sp_conn.set_defaults(func=cmd_connect)
+
+    sp_disc = sub.add_parser("discover", help="自动搜索局域网 Wi-Fi 手机与电脑 USB 手机")
+    sp_disc.add_argument("--lan", action="store_true", help="仅搜索局域网 Wi-Fi 手机")
+    sp_disc.add_argument("--usb", action="store_true", help="仅搜索电脑 USB 手机")
+    sp_disc.add_argument("--all", action="store_true", help="同时搜索 USB 与局域网手机")
+    sp_disc.add_argument("--port", type=int, default=8900, help="手机端 HTTP 端口 (默认 8900)")
+    sp_disc.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    sp_disc.set_defaults(func=cmd_discover)
 
     sp_st = sub.add_parser("status", help="查看真机状态、内存健康、云控连接与驱动激活信息")
     sp_st.set_defaults(func=cmd_status)

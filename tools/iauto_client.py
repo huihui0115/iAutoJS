@@ -10,6 +10,7 @@ iAutoJS v0.5.0 电脑端核心通信与编排客户端 (供 CLI / MCP Server / V
 """
 
 import base64
+import concurrent.futures
 import json
 import os
 import re
@@ -20,12 +21,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SNAP_DIR = PROJECT_ROOT / ".iauto"
 CONFIG_FILE = SNAP_DIR / "connection.json"
+DISCOVERED_FILE = SNAP_DIR / "discovered_devices.json"
 DEBUG_IMG_CACHE_FILE = SNAP_DIR / "debug_img_cache.json"
 
 BINARY_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".m4v", ".plist", ".bin"}
@@ -82,7 +85,8 @@ def _http_status_reachable(host: str, port: int, timeout: float = 1.0, api_token
         return False
 
 
-def _detect_usb_udid() -> Optional[str]:
+def _detect_usb_udid(preferred_udid: str = "") -> Optional[str]:
+    pref = preferred_udid.strip().lower()
     try:
         import asyncio
         try:
@@ -94,6 +98,11 @@ def _detect_usb_udid() -> Optional[str]:
             from pymobiledevice3.usbmux import list_devices
             devs = asyncio.run(list_devices())
             if not devs:
+                return None
+            if pref:
+                for d in devs:
+                    if str(d.serial).lower() == pref:
+                        return str(d.serial)
                 return None
             usb = [d for d in devs if d.is_usb]
             return (usb[0] if usb else devs[0]).serial
@@ -117,10 +126,24 @@ def _detect_usb_udid() -> Optional[str]:
         devs_json = json.loads(res.stdout or "[]")
         if not devs_json:
             return None
+        if pref:
+            for d in devs_json:
+                u = str(d.get("UniqueDeviceID") or d.get("Identifier") or "")
+                if u.lower() == pref:
+                    return u
+            return None
         usb_j = [d for d in devs_json if str(d.get("ConnectionType", "")).upper() == "USB"]
         return (usb_j[0] if usb_j else devs_json[0]).get("UniqueDeviceID")
     except Exception:
         return None
+
+
+def dedicated_usb_port_for_udid(udid: str) -> int:
+    """为指定 UDID 分配确定性独立本地转发端口 (18901~18989)，防止多台 USB 手机同时连接时串端口"""
+    clean = udid.strip().lower()
+    if not clean:
+        return 18900
+    return 18901 + (zlib.crc32(clean.encode("utf-8")) % 89)
 
 
 def _strip_js_comments(code: str) -> str:
@@ -179,8 +202,16 @@ class IAutoClient:
 
         mode = str(self.cfg.get("mode", "auto")).lower()
         saved_wifi = str(self.cfg.get("wifiHost", "")).strip()
+        saved_udid = str(self.cfg.get("usbUdid", "")).strip()
         remote_port = int(self.cfg.get("port", 8900))
-        usb_port = int(self.cfg.get("usbLocalPort", 18900))
+        usb_port = dedicated_usb_port_for_udid(saved_udid) if (mode == "usb" and saved_udid) else int(self.cfg.get("usbLocalPort", 18900))
+
+        # 1b. 显式临时指定 --host usb 或 usb:<udid>
+        if self.host_override and self.host_override.lower().startswith("usb"):
+            parts = self.host_override.split(":", 1)
+            saved_udid = parts[1].strip() if len(parts) > 1 else saved_udid
+            mode = "usb"
+            usb_port = dedicated_usb_port_for_udid(saved_udid) if saved_udid else usb_port
 
         # 2. 若 mode == wifi 且已配 wifiHost
         if mode == "wifi" and saved_wifi and _http_status_reachable(saved_wifi, remote_port, timeout=1.5, api_token=self.api_token):
@@ -195,8 +226,8 @@ class IAutoClient:
             self._remember_wifi_ip_quietly()
             return self.base_url
 
-        # 4. 检测 USB 设备并临时拉起 usbmux forward（若默认 18900 被僵尸进程占死，自动切换空闲临时端口）
-        udid = _detect_usb_udid()
+        # 4. 检测 USB 设备并临时拉起 usbmux forward（支持锁定指定 usbUdid 多机不串台）
+        udid = _detect_usb_udid(saved_udid if mode == "usb" else "")
         if udid:
             target_local_port = _pick_ephemeral_local_port() if _is_local_port_occupied(usb_port) else usb_port
             self._fwd_proc = subprocess.Popen(
@@ -212,6 +243,13 @@ class IAutoClient:
                     return self.base_url
                 time.sleep(0.25)
             self.close()
+
+        # 若明确锁定了某台 USB 手机但未连上，直接报明确提示而不是静默滑去另一台 Wi-Fi 手机
+        if mode == "usb" and saved_udid:
+            raise RuntimeError(
+                f"无法通过 USB 连接指定手机 (UDID: {saved_udid})！\n"
+                "请确认该手机已插好 USB 数据线，且已在手机屏幕上打开 iAutoJS 主界面。"
+            )
 
         # 5. USB 未插线时，自动回退尝试上次记录的手机局域网 Wi-Fi IP
         if saved_wifi and _http_status_reachable(saved_wifi, remote_port, timeout=1.8, api_token=self.api_token):
@@ -663,3 +701,334 @@ def format_compact_ui_tree(raw_nodes: List[Dict[str, Any]], max_items: int = 140
         if len(lines) >= max_items:
             break
     return lines
+
+
+# ==============================================================================
+# 局域网手机 & USB 手机高速自动搜索引擎 (供 VS Code 插件 / CLI / MCP 调用)
+# ==============================================================================
+
+_APPLE_PRODUCT_MAP: Dict[str, str] = {
+    "iPhone8,1": "iPhone 6s",
+    "iPhone8,2": "iPhone 6s Plus",
+    "iPhone8,4": "iPhone SE",
+    "iPhone9,1": "iPhone 7",
+    "iPhone9,3": "iPhone 7",
+    "iPhone9,2": "iPhone 7 Plus",
+    "iPhone9,4": "iPhone 7 Plus",
+    "iPhone10,1": "iPhone 8",
+    "iPhone10,4": "iPhone 8",
+    "iPhone10,2": "iPhone 8 Plus",
+    "iPhone10,5": "iPhone 8 Plus",
+    "iPhone10,3": "iPhone X",
+    "iPhone10,6": "iPhone X",
+    "iPhone11,2": "iPhone XS",
+    "iPhone11,4": "iPhone XS Max",
+    "iPhone11,6": "iPhone XS Max",
+    "iPhone11,8": "iPhone XR",
+    "iPhone12,1": "iPhone 11",
+    "iPhone12,3": "iPhone 11 Pro",
+    "iPhone12,5": "iPhone 11 Pro Max",
+    "iPhone12,8": "iPhone SE 2",
+    "iPhone13,1": "iPhone 12 mini",
+    "iPhone13,2": "iPhone 12",
+    "iPhone13,3": "iPhone 12 Pro",
+    "iPhone13,4": "iPhone 12 Pro Max",
+    "iPhone14,4": "iPhone 13 mini",
+    "iPhone14,5": "iPhone 13",
+    "iPhone14,2": "iPhone 13 Pro",
+    "iPhone14,3": "iPhone 13 Pro Max",
+    "iPhone14,6": "iPhone SE 3",
+    "iPhone14,7": "iPhone 14",
+    "iPhone14,8": "iPhone 14 Plus",
+    "iPhone15,2": "iPhone 14 Pro",
+    "iPhone15,3": "iPhone 14 Pro Max",
+    "iPhone15,4": "iPhone 15",
+    "iPhone15,5": "iPhone 15 Plus",
+    "iPhone16,1": "iPhone 15 Pro",
+    "iPhone16,2": "iPhone 15 Pro Max",
+    "iPhone17,3": "iPhone 16",
+    "iPhone17,4": "iPhone 16 Plus",
+    "iPhone17,1": "iPhone 16 Pro",
+    "iPhone17,2": "iPhone 16 Pro Max",
+}
+
+
+def _fetch_iauto_status_http(host: str, port: int = 8900, timeout: float = 0.75) -> Optional[Dict[str, Any]]:
+    try:
+        with socket.create_connection((host, port), timeout=min(0.32, timeout)):
+            pass
+    except OSError:
+        return None
+    try:
+        req = urllib.request.Request(f"http://{host}:{port}/api/status", method="GET")
+        with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and "pid" in data and ("appVersion" in data or "bundleId" in data):
+                return data
+    except Exception:
+        return None
+    return None
+
+
+def _collect_local_lan_ipv4_prefixes() -> Tuple[List[str], List[str]]:
+    """收集本机真实局域网 /24 前缀与 ARP 缓存活跃邻居 IP（自动跳过虚拟 TUN / VMware .1 宿主网关）"""
+    local_ips: List[str] = []
+    for probe_target in (("223.5.5.5", 53), ("114.114.114.114", 80)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(probe_target)
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith(("127.", "169.254.", "198.18.", "198.19.")) and ip not in local_ips:
+                    local_ips.append(ip)
+        except Exception:
+            pass
+
+    try:
+        _, _, host_ips = socket.gethostbyname_ex(socket.gethostname())
+        for ip in host_ips:
+            if ip and not ip.startswith(("127.", "169.254.", "198.18.", "198.19.")) and ip not in local_ips:
+                local_ips.append(ip)
+    except Exception:
+        pass
+
+    prefixes: List[str] = []
+    for ip in local_ips:
+        parts = ip.split(".")
+        if len(parts) != 4:
+            continue
+        is_private = (
+            parts[0] == "10"
+            or (parts[0] == "192" and parts[1] == "168")
+            or (parts[0] == "172" and 16 <= int(parts[1]) <= 31)
+        )
+        if not is_private:
+            continue
+        # VMware / VirtualBox 宿主机虚拟网卡尾号通常固定为 .1，排到后面优先扫真实物理路由器子网
+        pfx = f"{parts[0]}.{parts[1]}.{parts[2]}"
+        if pfx not in prefixes:
+            if parts[3] == "1" and len(prefixes) > 0:
+                prefixes.append(pfx)
+            else:
+                prefixes.insert(0, pfx)
+
+    priority_ips: List[str] = []
+    cfg = load_connection_config()
+    saved_wifi = str(cfg.get("wifiHost") or "").strip("[] ")
+    if re.match(r"^\d+\.\d+\.\d+\.\d+$", saved_wifi):
+        priority_ips.append(saved_wifi)
+
+    # 读取系统 ARP 表中已通信过的活跃局域网设备 IP（含跨子网路由可达设备）
+    try:
+        arp_res = subprocess.run(
+            ["arp", "-a"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=2.5,
+        )
+        for m in re.finditer(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", arp_res.stdout or ""):
+            aip = m.group(1)
+            if aip.endswith((".255", ".0")) or aip.startswith(("127.", "224.", "239.", "255.", "169.254.")):
+                continue
+            if aip not in priority_ips and aip not in local_ips:
+                priority_ips.append(aip)
+    except Exception:
+        pass
+
+    return prefixes[:3], priority_ips
+
+
+def discover_lan_devices(port: int = 8900) -> List[Dict[str, Any]]:
+    """高速并发扫描局域网内所有正在运行 iAutoJS (:8900) 的手机 (约 0.7~1.2s)"""
+    prefixes, priority_ips = _collect_local_lan_ipv4_prefixes()
+    candidate_ips: List[str] = []
+    seen = set()
+
+    for ip in priority_ips:
+        if ip not in seen:
+            seen.add(ip)
+            candidate_ips.append(ip)
+
+    for pfx in prefixes:
+        for host_num in range(1, 255):
+            ip = f"{pfx}.{host_num}"
+            if ip not in seen:
+                seen.add(ip)
+                candidate_ips.append(ip)
+
+    if not candidate_ips:
+        return []
+
+    found: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=96) as pool:
+        future_map = {pool.submit(_fetch_iauto_status_http, ip, port, 0.75): ip for ip in candidate_ips}
+        for fut in concurrent.futures.as_completed(future_map):
+            ip = future_map[fut]
+            st = fut.result()
+            if not st:
+                continue
+            machine = str(st.get("machine") or "")
+            model_name = str(st.get("modelName") or _APPLE_PRODUCT_MAP.get(machine) or machine or "iPhone")
+            found.append(
+                {
+                    "type": "wifi",
+                    "target": f"{ip}:{port}",
+                    "ip": ip,
+                    "port": port,
+                    "udid": "",
+                    "name": model_name,
+                    "model": machine,
+                    "iosVersion": str(st.get("systemVersion") or ""),
+                    "appRunning": True,
+                    "driverActive": bool(st.get("driverActive")),
+                    "appVersion": str(st.get("appVersion") or ""),
+                    "buildNumber": str(st.get("buildNumber") or ""),
+                    "deviceId": str(((st.get("cloud") or {}).get("deviceId")) or ""),
+                }
+            )
+
+    found.sort(key=lambda d: (not d["driverActive"], d["ip"]))
+    _merge_and_save_discovered_cache(wifi_items=found, usb_items=None)
+    return found
+
+
+def _probe_single_usb_device(dev_entry: Dict[str, Any], remote_port: int = 8900) -> Dict[str, Any]:
+    udid = str(dev_entry.get("UniqueDeviceID") or dev_entry.get("Identifier") or "").strip()
+    prod_type = str(dev_entry.get("ProductType") or "")
+    ios_ver = str(dev_entry.get("ProductVersion") or "")
+    dev_name = str(dev_entry.get("DeviceName") or "")
+    human_model = _APPLE_PRODUCT_MAP.get(prod_type) or prod_type or "iPhone"
+    display_title = f"{human_model} ({dev_name})" if (dev_name and dev_name.lower() != "iphone" and dev_name != human_model) else human_model
+
+    app_running = False
+    driver_active = False
+    wifi_ip = ""
+    app_ver = ""
+    build_no = ""
+
+    temp_port = _pick_ephemeral_local_port()
+    fwd = subprocess.Popen(
+        [sys.executable, "-m", "pymobiledevice3", "usbmux", "forward", "--udid", udid, str(temp_port), str(remote_port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(5):
+            time.sleep(0.16)
+            st = _fetch_iauto_status_http("127.0.0.1", temp_port, timeout=0.45)
+            if st:
+                app_running = True
+                driver_active = bool(st.get("driverActive"))
+                wifi_ip = str(st.get("wifiIP") or "")
+                app_ver = str(st.get("appVersion") or "")
+                build_no = str(st.get("buildNumber") or "")
+                if st.get("modelName"):
+                    human_model = str(st["modelName"])
+                    display_title = f"{human_model} ({dev_name})" if (dev_name and dev_name.lower() != "iphone" and dev_name != human_model) else human_model
+                if st.get("systemVersion"):
+                    ios_ver = str(st["systemVersion"])
+                break
+    finally:
+        fwd.terminate()
+        try:
+            fwd.wait(timeout=1.5)
+        except Exception:
+            fwd.kill()
+
+    return {
+        "type": "usb",
+        "target": f"usb:{udid}",
+        "ip": wifi_ip if (wifi_ip and wifi_ip != "127.0.0.1") else "",
+        "port": remote_port,
+        "usbLocalPort": dedicated_usb_port_for_udid(udid),
+        "udid": udid,
+        "name": display_title,
+        "model": prod_type,
+        "iosVersion": ios_ver,
+        "appRunning": app_running,
+        "driverActive": driver_active,
+        "appVersion": app_ver,
+        "buildNumber": build_no,
+    }
+
+
+def discover_usb_devices(remote_port: int = 8900) -> List[Dict[str, Any]]:
+    """扫描当前电脑 USB 连接的所有 iPhone，并并发探测手机端 iAutoJS 在线与激活状态"""
+    raw_list: List[Dict[str, Any]] = []
+    try:
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["NO_COLOR"] = "1"
+        res = subprocess.run(
+            [sys.executable, "-m", "pymobiledevice3", "usbmux", "list"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+            env=env,
+        )
+        if res.returncode == 0 and res.stdout:
+            parsed = json.loads(res.stdout)
+            if isinstance(parsed, list):
+                raw_list = parsed
+    except Exception:
+        raw_list = []
+
+    # 优先保留物理 USB 连接条目，同一 UDID 去重
+    by_udid: Dict[str, Dict[str, Any]] = {}
+    for item in raw_list:
+        u = str(item.get("UniqueDeviceID") or item.get("Identifier") or "").strip()
+        if not u:
+            continue
+        conn_type = str(item.get("ConnectionType") or "").upper()
+        if u not in by_udid or conn_type == "USB":
+            by_udid[u] = item
+
+    usb_entries = [v for v in by_udid.values() if str(v.get("ConnectionType") or "USB").upper() == "USB"]
+    if not usb_entries:
+        _merge_and_save_discovered_cache(wifi_items=None, usb_items=[])
+        return []
+
+    results: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(usb_entries)))) as pool:
+        futs = [pool.submit(_probe_single_usb_device, ent, remote_port) for ent in usb_entries]
+        for f in concurrent.futures.as_completed(futs):
+            try:
+                results.append(f.result())
+            except Exception:
+                pass
+
+    results.sort(key=lambda d: (not d["appRunning"], not d["driverActive"], d["udid"]))
+    _merge_and_save_discovered_cache(wifi_items=None, usb_items=results)
+    return results
+
+
+def load_discovered_cache() -> Dict[str, List[Dict[str, Any]]]:
+    if DISCOVERED_FILE.is_file():
+        try:
+            obj = json.loads(DISCOVERED_FILE.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                return {
+                    "usb": list(obj.get("usb") or []),
+                    "wifi": list(obj.get("wifi") or []),
+                }
+        except Exception:
+            pass
+    return {"usb": [], "wifi": []}
+
+
+def _merge_and_save_discovered_cache(
+    wifi_items: Optional[List[Dict[str, Any]]],
+    usb_items: Optional[List[Dict[str, Any]]],
+) -> None:
+    cur = load_discovered_cache()
+    if wifi_items is not None:
+        cur["wifi"] = wifi_items
+    if usb_items is not None:
+        cur["usb"] = usb_items
+    SNAP_DIR.mkdir(parents=True, exist_ok=True)
+    DISCOVERED_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
