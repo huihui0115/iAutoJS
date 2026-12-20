@@ -2438,11 +2438,50 @@ enum PreludeJS {
     }
   };
 
+  function setDriverSettings(opts) {
+    return (typeof __setDriverSettings === "function") ? __setDriverSettings(opts || {}) : {};
+  }
+  function cropImage(srcPath, x, y, w, h, savePath) {
+    if (typeof srcPath === "number") {
+      return images.cropImage(null, srcPath, x, y, w, h || "");
+    }
+    return images.cropImage(srcPath || null, x, y, w, h, savePath || "");
+  }
+  function multiTouch(paths, durationMs) {
+    return gesture.multiTouch(paths || [], durationMs || 420);
+  }
+  function pinchIn(scale, opts) {
+    const cfg = opts || {};
+    const cx = (cfg.x !== undefined) ? Number(cfg.x) : (device.width * 0.5);
+    const cy = (cfg.y !== undefined) ? Number(cfg.y) : (device.height * 0.5);
+    const span = Math.max(40, Number(cfg.span || Math.min(device.width, device.height) * 0.34));
+    const ratio = Math.max(0.15, Math.min(0.9, Number(scale || 0.45)));
+    const halfEnd = span * ratio;
+    const ms = Math.max(160, Number(cfg.durationMs || 420));
+    return multiTouch([
+      [[cx - span, cy - span * 0.2], [cx - halfEnd, cy - halfEnd * 0.2]],
+      [[cx + span, cy + span * 0.2], [cx + halfEnd, cy + halfEnd * 0.2]]
+    ], ms);
+  }
+  function pinchOut(scale, opts) {
+    const cfg = opts || {};
+    const cx = (cfg.x !== undefined) ? Number(cfg.x) : (device.width * 0.5);
+    const cy = (cfg.y !== undefined) ? Number(cfg.y) : (device.height * 0.5);
+    const base = Math.max(24, Number(cfg.baseSpan || Math.min(device.width, device.height) * 0.12));
+    const ratio = Math.max(1.2, Math.min(3.5, Number(scale || 2.4)));
+    const halfEnd = Math.min(Math.min(device.width, device.height) * 0.44, base * ratio);
+    const ms = Math.max(160, Number(cfg.durationMs || 420));
+    return multiTouch([
+      [[cx - base, cy - base * 0.2], [cx - halfEnd, cy - halfEnd * 0.2]],
+      [[cx + base, cy + base * 0.2], [cx + halfEnd, cy + halfEnd * 0.2]]
+    ], ms);
+  }
+
   const exportsMap = {
     APP_MAP, randInt, randFloat, chance, delay, sleepSec, sleepRandom, waitRandom: sleepRandom,
     timer, waitUntil, randomChoice, randomString, spintax,
     status, toast, alert, confirm, prompt, abort,
-    withSnapshot, setTreeOptions, deviceHealth, freeDiskMB, getDeviceModel,
+    withSnapshot, setTreeOptions, setDriverSettings, deviceHealth, freeDiskMB, getDeviceModel,
     setPowerSave, setBrightness, getBrightness, keepScreenOn, muteDevice, gc, keepAlive,
     wait, waitExact, waitId, waitAny, waitAll, waitGone, exists, existsId, countNodes, findAllTexts, readText,
     click, clickRandom, humanTap, clickExact, clickId, clickAt, clickIf, clickAny, smartClick, longClick, doubleTap,
@@ -2450,6 +2489,7 @@ enum PreludeJS {
     findRightOf, findLeftOf, findBelow, findAbove, findNear,
     clickRightOf, clickLeftOf, clickBelow, clickAbove, clickNear, readBelow, readRightOf,
     swipe, humanSwipe, swipePath, dragSlider, swipeUp, swipeDown, swipeLeft, swipeRight, back,
+    multiTouch, pinchIn, pinchOut,
     nextVideo, prevVideo, scrollWait, scrollClick,
     input, humanType, getClipboard, setClipboard, paste, clearInput,
     openApp, startApp, killApp, stopApp, restartApp, currentApp, currentAppInfo, clearRecentApps,
@@ -2459,7 +2499,7 @@ enum PreludeJS {
     totp, totpFresh, checkIP, ensureCountry,
     setOcrLang, setOcrMode, ocrAll, ocrFind, ocrClick,
     findImage, findAllImages, existsImage, waitImage, clickImage, clickImageRandom,
-    scanQRCode, generateQRCode, findSliderGap, solveSlider, screenshot,
+    scanQRCode, generateQRCode, findSliderGap, solveSlider, screenshot, cropImage,
     getColor, matchColor, findColor, findColors, clickColor, clickColors,
     fs, require, ui, threads, retry, defineConfig, saveConfig,
     cloud, requestHuman, reportCloud, popCloudTask, pushCloudResult, notify,

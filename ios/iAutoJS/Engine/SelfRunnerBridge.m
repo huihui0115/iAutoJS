@@ -1813,6 +1813,87 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     } // @autoreleasepool
 }
 
++ (NSDictionary<NSString *, id> *)synthesizeMultiTouchPaths:(NSArray<NSArray<NSArray<NSNumber *> *> *> *)paths
+                                                 durationMs:(NSInteger)durationMs {
+    @autoreleasepool {
+    @try {
+        if (paths.count == 0) {
+            return @{ @"ok": @NO, @"message": @"多指手势路径不能为空" };
+        }
+        Class pathCls = NSClassFromString(@"XCPointerEventPath");
+        Class recCls = NSClassFromString(@"XCSynthesizedEventRecord");
+        if (pathCls == Nil || recCls == Nil) {
+            return @{ @"ok": @NO, @"message": @"XCPointerEventPath 或 XCSynthesizedEventRecord 未加载" };
+        }
+        SEL initTouchSel = NSSelectorFromString(@"initForTouchAtPoint:offset:");
+        SEL moveSel = NSSelectorFromString(@"moveToPoint:atOffset:");
+        SEL liftSel = NSSelectorFromString(@"liftUpAtOffset:");
+        SEL addPathSel = NSSelectorFromString(@"addPointerEventPath:");
+        if (![pathCls instancesRespondToSelector:initTouchSel] ||
+            ![pathCls instancesRespondToSelector:moveSel] ||
+            ![pathCls instancesRespondToSelector:liftSel] ||
+            ![recCls instancesRespondToSelector:addPathSel]) {
+            return @{ @"ok": @NO, @"message": @"多指合成缺少预期 selector" };
+        }
+
+        id record = nil;
+        SEL initNameSel = NSSelectorFromString(@"initWithName:interfaceOrientation:");
+        if ([recCls instancesRespondToSelector:initNameSel]) {
+            record = ((id (*)(id, SEL, NSString *, NSInteger))objc_msgSend)(
+                [recCls alloc], initNameSel, @"iAutoJS-MultiTouch", [self currentCachedOrientation]
+            );
+        } else {
+            record = [[recCls alloc] init];
+        }
+
+        NSTimeInterval budgetSec = MAX(0.12, (double)durationMs / 1000.0);
+        NSTimeInterval maxLift = budgetSec + 0.03;
+        NSUInteger addedCount = 0;
+
+        for (NSArray<NSArray<NSNumber *> *> *fingerPts in paths) {
+            if (![fingerPts isKindOfClass:[NSArray class]] || fingerPts.count < 2) { continue; }
+            if (addedCount >= 5) { break; }
+            NSMutableArray<NSValue *> *cgPts = [NSMutableArray arrayWithCapacity:fingerPts.count];
+            for (NSArray<NSNumber *> *pair in fingerPts) {
+                if ([pair isKindOfClass:[NSArray class]] && pair.count >= 2) {
+                    double px = [pair[0] doubleValue];
+                    double py = [pair[1] doubleValue];
+                    if (isfinite(px) && isfinite(py)) {
+                        [cgPts addObject:[NSValue valueWithCGPoint:CGPointMake((CGFloat)px, (CGFloat)py)]];
+                    }
+                }
+            }
+            if (cgPts.count < 2) { continue; }
+            CGPoint p0 = [cgPts[0] CGPointValue];
+            id pObj = ((id (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)([pathCls alloc], initTouchSel, p0, 0.0);
+            NSUInteger segCount = cgPts.count - 1;
+            NSTimeInterval lastT = 0.0;
+            for (NSUInteger i = 1; i <= segCount; i++) {
+                CGPoint target = [cgPts[i] CGPointValue];
+                NSTimeInterval t = budgetSec * ((double)i / (double)segCount);
+                if (t <= lastT + 0.008) { t = lastT + 0.008; }
+                lastT = t;
+                ((void (*)(id, SEL, CGPoint, NSTimeInterval))objc_msgSend)(pObj, moveSel, target, t);
+            }
+            NSTimeInterval liftAt = lastT + 0.03;
+            if (liftAt > maxLift) { maxLift = liftAt; }
+            ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(pObj, liftSel, liftAt);
+            ((void (*)(id, SEL, id))objc_msgSend)(record, addPathSel, pObj);
+            addedCount++;
+        }
+
+        if (addedCount == 0) {
+            return @{ @"ok": @NO, @"message": @"没有有效的手指轨迹" };
+        }
+        NSString *errMsg = @"";
+        BOOL ok = [self dispatchSynthesizedRecord:record expectedDuration:maxLift errorOut:&errMsg];
+        return @{ @"ok": @(ok), @"fingers": @(addedCount), @"error": errMsg };
+    } @catch (NSException *exception) {
+        return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
+    }
+    } // @autoreleasepool
+}
+
 + (NSDictionary<NSString *, id> *)performSemanticClickWithNodeUID:(NSString *)nodeUID {
     [self ensureAXCacheInitialized];
     [sXCTestDriverLock lock];

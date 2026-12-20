@@ -770,7 +770,7 @@ import UIKit
                 defer { try? handle.close() }
                 handle.seekToEndOfFile()
                 if let data = content.data(using: .utf8) {
-                    handle.write(data)
+                    try handle.write(contentsOf: data)
                 }
             } else {
                 try content.write(to: url, atomically: true, encoding: .utf8)

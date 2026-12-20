@@ -1428,7 +1428,7 @@ final class PackageStore: ObservableObject {
             "manifest": [
                 "code": "1000",
                 "name": "TikTok 智能矩阵模板 (内置演示)",
-                "version": "0.7.0",
+                "version": "0.9.0",
                 "description": "多标签 UI 2.0 + 加密多模块演示：含贝塞尔滑动、VPN 检测、防卡死与多线程验证",
                 "main": "src/main.js"
             ],

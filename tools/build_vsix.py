@@ -7,6 +7,7 @@
 import json
 import zipfile
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 ROOT = Path(__file__).resolve().parent.parent
 EXT_DIR = ROOT / "tools" / "vscode-iautojs"
@@ -55,12 +56,12 @@ def main() -> int:
     out_vsix = DIST_DIR / f"{pkg['name']}-{pkg['version']}.vsix"
 
     manifest = MANIFEST_TEMPLATE.format(
-        name=pkg["name"],
-        version=pkg["version"],
-        publisher=pkg["publisher"],
-        displayName=pkg["displayName"],
-        description=pkg["description"],
-        vscode_engine=pkg["engines"]["vscode"],
+        name=xml_escape(str(pkg["name"])),
+        version=xml_escape(str(pkg["version"])),
+        publisher=xml_escape(str(pkg["publisher"])),
+        displayName=xml_escape(str(pkg["displayName"])),
+        description=xml_escape(str(pkg["description"])),
+        vscode_engine=xml_escape(str(pkg["engines"]["vscode"])),
     )
 
     with zipfile.ZipFile(out_vsix, "w", compression=zipfile.ZIP_DEFLATED) as zf:

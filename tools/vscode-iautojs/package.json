@@ -1,8 +1,8 @@
 {
   "name": "iautojs-studio",
   "displayName": "iAutoJS SDK (iOS 自动化工程工作台)",
-  "description": "iAutoJS v0.8.0 多文件工程管理工作台：一键搜索局域网/USB手机、打包前静态体检、增量防漏图热推、商业卡密与可视化云控群控大屏。",
-  "version": "0.8.0",
+  "description": "iAutoJS v0.9.0 多文件工程管理工作台：一键搜索局域网/USB手机、打包前静态体检、增量防漏图热推、商业卡密与可视化云控群控大屏。",
+  "version": "0.9.0",
   "publisher": "iautojs",
   "engines": {
     "vscode": "^1.75.0"
@@ -152,9 +152,21 @@
         "command": "iautojs.refreshSidebar",
         "title": "刷新面板",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "iautojs.evalSelection",
+        "title": "iAutoJS: 在手机上执行选中代码 (Eval)",
+        "icon": "$(debug-start)"
       }
     ],
     "menus": {
+      "editor/context": [
+        {
+          "command": "iautojs.evalSelection",
+          "when": "editorTextFocus && editorHasSelection && editorLangId == javascript",
+          "group": "navigation@1"
+        }
+      ],
       "view/title": [
         {
           "command": "iautojs.loadProjectFolder",
@@ -204,17 +216,17 @@
       {
         "command": "iautojs.runCurrentFile",
         "key": "alt+r",
-        "when": "editorTextFocus"
+        "when": "editorTextFocus && (editorLangId == javascript || resourceFilename == ui.json || resourceFilename == project.json)"
       },
       {
         "command": "iautojs.stopScript",
         "key": "alt+s",
-        "when": "editorTextFocus"
+        "when": "editorTextFocus && (editorLangId == javascript || resourceFilename == ui.json || resourceFilename == project.json)"
       },
       {
         "command": "iautojs.inspectUI",
         "key": "alt+i",
-        "when": "editorTextFocus"
+        "when": "editorTextFocus && (editorLangId == javascript || resourceFilename == ui.json || resourceFilename == project.json)"
       }
     ],
     "snippets": [

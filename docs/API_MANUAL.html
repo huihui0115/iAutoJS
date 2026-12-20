@@ -1096,6 +1096,77 @@
             code: `autoDismiss(["Allow", "Not Now", "我知道了"]);\n\nrunFlow([\n  { name: "遇到验证码", when: "Verify to continue", action: () => {\n      if (!requestHuman("请人工完成滑块验证", 180000)) return "STOP";\n    }\n  },\n  { name: "推荐流刷视频", when: "For You", action: () => {\n      tiktok.watch(6, 12);\n      tiktok.next();\n    }\n  }\n], { maxSteps: 50, intervalMs: 600 });`
           }
         ]
+      },
+      {
+        catId: "v090_new",
+        catName: "十三、v0.9.0 新特性与全量补遗索引",
+        open: true,
+        funcs: [
+          {
+            id: "set_driver_settings",
+            fn: "setDriverSettings",
+            cn: "动态调节驱动快照深度/超时/等待静止 (对齐 Appium)",
+            tag: "v0.9.0 新增",
+            desc: "运行期动态调节原生节点树抓取深度、最大节点/子节点数、是否合并 SpringBoard 以及 waitForQuiescence / snapshotTimeoutMs，刷 TikTok 等动画密集页面更顺滑。",
+            proto: "setDriverSettings({ maxDepth?, maxNodes?, maxChildren?, includeSpringBoard?, waitForQuiescence?, snapshotTimeoutMs? })",
+            params: [
+              ["maxDepth", "number", "可选 (默认 28)", "最大节点遍历深度 (1~64)"],
+              ["maxNodes", "number", "可选 (默认 800)", "最大返回节点总数 (20~3000)"],
+              ["maxChildren", "number", "可选 (默认 80)", "单层最大子节点数 (5~500)"],
+              ["waitForQuiescence", "boolean", "可选 (默认 false)", "是否等待页面动画静止"],
+              ["snapshotTimeoutMs", "number", "可选 (默认 3000)", "单次快照超时毫秒数 (300~15000)"]
+            ],
+            ret: "object — 返回生效后的完整驱动设置",
+            code: `const cfg = setDriverSettings({ maxDepth: 22, maxNodes: 400, waitForQuiescence: false });\nlog("当前驱动设置:", cfg);`
+          },
+          {
+            id: "capture_frame_crop",
+            fn: "images.captureFrame / cropImage",
+            cn: "内存帧锁定与高速区域裁切图 (零重复截屏)",
+            tag: "v0.9.0 新增",
+            desc: "images.captureFrame() 截取当前帧并锁入线程缓存；cropImage() 可直接从当前屏幕或沙盒图片中按矩形裁切并存为 PNG 模板，0 字节包体膨胀。",
+            proto: "images.captureFrame(savePath?)  |  cropImage(srcPathOrNull, x, y, w, h, savePath?)",
+            params: [
+              ["srcPathOrNull", "string | null", "必填", "传 null 裁切当前屏幕，传路径裁切沙盒已有图片"],
+              ["x, y, w, h", "number", "必填", "逻辑坐标区域 (pt) 或源图局部像素"],
+              ["savePath", "string", "可选", "保存到 Documents/data/ 下的 PNG 路径"]
+            ],
+            ret: "{ ok, path, width, height, bytes? }",
+            code: `const f = images.captureFrame();\nconst cut = cropImage(null, 20, 120, 160, 60, "templates/btn_ok.png");\nlog("帧=", f.pixelWidth, "x", f.pixelHeight, "裁切=", cut);`
+          },
+          {
+            id: "multitouch_pinch",
+            fn: "pinchIn / pinchOut / multiTouch",
+            cn: "免 Root 原生双指缩放与多指协同手势",
+            tag: "v0.9.0 新增",
+            desc: "基于进程内 XCPointerEventPath + addPointerEventPath 并发合成最多 5 指触控轨迹，适用于地图/相册/商品图缩放及复杂多指操作。",
+            proto: "pinchIn(scale?, opts?)  |  pinchOut(scale?, opts?)  |  multiTouch(paths, durationMs?)",
+            params: [
+              ["scale", "number", "可选", "pinchIn 默认 0.45，pinchOut 默认 2.4"],
+              ["opts", "object", "可选", "{ x, y, span/baseSpan, durationMs }"],
+              ["paths", "number[][][]", "必填 (multiTouch)", "最多 5 条手指轨迹，每条至少 2 个 [x, y] 点"]
+            ],
+            ret: "boolean",
+            code: `// 双指放大与缩小\npinchOut(2.2, { durationMs: 420 });\nsleep(600);\npinchIn(0.45, { durationMs: 420 });\n\n// 自定义双指同步上滑\nmultiTouch([\n  [[120, 600], [120, 260]],\n  [[260, 600], [260, 260]]\n], 380);`
+          },
+          {
+            id: "extended_apis_index",
+            fn: "其他已内置高频函数速查总表",
+            cn: "补齐全部 48 个顶层导出与对象子方法",
+            desc: "引擎全部 180+ 导出均已与 types/iauto.d.ts 严格对齐，此处集中索引常用快捷别名与对象子方法：",
+            proto: "APP_MAP / app / gesture / ocr / pip / sys",
+            params: [
+              ["方位/点击", "function", "已内置", "clickAbove, clickLeftOf, clickNear, clickColor, longClick, doubleTap, countNodes, existsId, findAbove/Below/LeftOf/RightOf/Near, findColor, readRightOf, setTreeOptions"],
+              ["等待/随机/定时", "function", "已内置", "waitAll, waitExact, waitId, waitRandom, scrollWait, chance, randFloat, randomChoice, randomString, clearTimeout, clearInterval"],
+              ["滑动/剪贴板/设备", "function", "已内置", "swipe, swipeDown, swipeRight, getClipboard, setClipboard, currentAppInfo, getBrightness, getVpnInfo, keepScreenOn"],
+              ["配置/云控/验证", "function", "已内置", "defineConfig, saveConfig, popCloudTask, pushCloudResult, reportCloud, totp"],
+              ["console / fs / threads", "object", "已内置", "console.{log,info,warn,error,time,timeEnd} | fs.{exists,read,readBase64,readLines,write,writeBase64,writeJSON,writeLines,append,appendLine,appendCSV,remove,hasItem,popLine,addUnique} | threads.clearShared"],
+              ["cloud / notify / tiktok", "object", "已内置", "cloud.{config,report,popTask,pushResult,requestHuman} | notify.{bark,feishu,dingtalk,wecom,telegram,webhook} | tiktok.{jumpTag,jumpVideo,kill,openProfile,prev,restart,solveCaptcha}"]
+            ],
+            ret: "参见 types/iauto.d.ts 获取每个重载的精确中文签名提示",
+            code: `// 打开 API_MANUAL.html 支持 / 或 Ctrl+K 极速搜索，并支持 #函数id 深链直达\nlog("当前设备方向:", device.orientation, "宽高:", device.width, device.height);\nconst c = defineConfig({ maxLoops: 30 }, "studio_task");\nsaveConfig(c, "studio_task");`
+          }
+        ]
       }
     ];
 
@@ -1115,8 +1186,20 @@
 
     function toggleTheme() {
       const dark = document.documentElement.classList.toggle("dark");
+      try { localStorage.setItem("iauto_doc_theme", dark ? "dark" : "light"); } catch (_) {}
       document.getElementById("themeBtn").textContent = dark ? "☀️ 浅色" : "🌙 深色";
     }
+    (function initTheme() {
+      try {
+        const saved = localStorage.getItem("iauto_doc_theme");
+        const preferDark = saved ? (saved === "dark") : window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+        if (preferDark) {
+          document.documentElement.classList.add("dark");
+          const btn = document.getElementById("themeBtn");
+          if (btn) btn.textContent = "☀️ 浅色";
+        }
+      } catch (_) {}
+    })();
 
     function toggleCat(catId) {
       const cat = API_TREE.find(c => c.catId === catId);
@@ -1139,7 +1222,7 @@
       for (const cat of API_TREE) {
         const matchedFuncs = cat.funcs.filter(f => {
           if (!kw) return true;
-          const blob = `${f.fn} ${f.cn} ${f.desc} ${f.proto}`.toLowerCase();
+          const blob = `${f.fn} ${f.cn} ${f.desc} ${f.proto} ${JSON.stringify(f.params || [])} ${f.code || ""}`.toLowerCase();
           return kw.split(/\s+/).every(w => blob.includes(w));
         });
         if (kw && matchedFuncs.length === 0) continue;
@@ -1168,6 +1251,7 @@
       const idx = FLAT_FUNCS.findIndex(x => x.id === fnId);
       if (idx === -1) return;
       activeFnId = fnId;
+      try { history.replaceState(null, "", "#" + encodeURIComponent(fnId)); } catch (_) {}
       const item = FLAT_FUNCS[idx];
 
       // 确保所属大类展开
@@ -1226,14 +1310,43 @@
     }
 
     function copyCode(btn, encoded) {
-      navigator.clipboard.writeText(decodeURIComponent(encoded));
+      const txt = decodeURIComponent(encoded);
       const old = btn.textContent;
-      btn.textContent = "已复制 ✓";
-      setTimeout(() => btn.textContent = old, 1200);
+      const done = (ok) => {
+        btn.textContent = ok ? "已复制 ✓" : "复制失败";
+        setTimeout(() => btn.textContent = old, 1200);
+      };
+      const fallback = () => {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = txt;
+          ta.style.position = "fixed";
+          ta.style.left = "-9999px";
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand("copy");
+          document.body.removeChild(ta);
+          done(ok);
+        } catch (_) { done(false); }
+      };
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(txt).then(() => done(true)).catch(fallback);
+      } else {
+        fallback();
+      }
     }
 
+    window.addEventListener("keydown", (e) => {
+      if ((e.key === "/" && document.activeElement?.tagName !== "INPUT") || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")) {
+        e.preventDefault();
+        document.getElementById("filterInput")?.focus();
+      }
+    });
+
+    const initialHash = decodeURIComponent((location.hash || "").replace(/^#/, ""));
+    const initialItem = FLAT_FUNCS.find(x => x.id === initialHash) || FLAT_FUNCS[0];
     renderTree();
-    selectFunc(FLAT_FUNCS[0].id);
+    selectFunc(initialItem.id);
   </script>
 </body>
 </html>

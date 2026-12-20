@@ -1,5 +1,5 @@
 /**
- * iAutoJS v0.5.0 生产级全量 TypeScript 类型声明文件
+ * iAutoJS v0.9.0 生产级全量 TypeScript 类型声明文件
  * 涵盖：
  * 1. 多文件加密工程 `require` / 手机动态参数界面 `ui.getConfig()` / 真·原生独立 VM 多线程 `threads.*`
  * 2. 毫秒级 VPN 检测与双通道一键开关 (`isVpnActive` / `vpnOn` / `vpnOff` / `resetCellularIP`)
@@ -113,6 +113,7 @@ declare function click(x: number, y: number): boolean;
 declare function click(target: NodeTarget, timeoutMs?: number): boolean;
 /** 在目标节点的有效矩形范围内均匀随机生成落点并点击（防固定中心坐标风控，paddingRatio 默认 0.18 避开边缘） */
 declare function clickRandom(target: NodeTarget, timeoutMs?: number, paddingRatio?: number): boolean;
+declare function clickRandom(target: NodeTarget, paddingRatio: number): boolean;
 
 interface HumanTapOptions extends ImageMatchOptions {
   timeoutMs?: number;
@@ -198,6 +199,17 @@ declare function swipe(x1: number, y1: number, x2: number, y2: number, durationM
 declare function humanSwipe(x1: number, y1: number, x2: number, y2: number, optionsOrDurationMs?: number | HumanSwipeOptions): boolean;
 /** 按自定义多点连续轨迹平滑拖动（支持 [x, y] 或带悬停毫秒数的 [x, y, pauseMs]），专用于过拼图滑块验证码或复杂悬停手势 */
 declare function swipePath(points: TrajectoryPoint[], durationMs?: number): boolean;
+/** 并发多指触控轨迹（最多 5 指） */
+declare function multiTouch(paths: Array<Array<[number, number]>>, durationMs?: number): boolean;
+/** 免 Root 双指捏合缩小 */
+declare function pinchIn(scale?: number, opts?: { x?: number; y?: number; span?: number; durationMs?: number }): boolean;
+/** 免 Root 双指撑开放大 */
+declare function pinchOut(scale?: number, opts?: { x?: number; y?: number; baseSpan?: number; durationMs?: number }): boolean;
+/** 动态调节原生驱动快照参数（对齐 Appium updateSettings） */
+declare function setDriverSettings(opts?: { maxDepth?: number; snapshotMaxDepth?: number; maxNodes?: number; maxChildren?: number; includeSpringBoard?: boolean; waitForQuiescence?: boolean; snapshotTimeoutMs?: number }): Record<string, any>;
+/** 内存级裁切当前屏幕或沙盒图片并保存为 PNG */
+declare function cropImage(srcPathOrNull: string | null, x: number, y: number, w: number, h: number, savePath?: string): { ok: boolean; path?: string; width?: number; height?: number; bytes?: number; error?: string };
+declare function cropImage(x: number, y: number, w: number, h: number, savePath?: string): { ok: boolean; path?: string; width?: number; height?: number; bytes?: number; error?: string };
 /** 拟人变速微抖动拖动滑块（自动带轻微 Y 轴真人手抖与末端微回拉） */
 declare function dragSlider(startX: number, startY: number, distanceX: number, durationMs?: number): boolean;
 declare function swipeUp(ratio?: number, durationMs?: number): boolean;
@@ -545,6 +557,8 @@ interface ThreadsSuite {
   stopAll(): void;
 }
 declare const threads: ThreadsSuite;
+/** 子线程启动时由 `threads.start(fn, initData)` 传入的结构化初始参数 */
+declare var __threadData: any;
 
 /** 毫秒级可中断延迟休眠（等价于 sleep） */
 declare function delay(ms: number): void;
@@ -629,7 +643,7 @@ declare function clearInterval(timerId: number): void;
 
 interface FlowRule {
   name?: string;
-  when: string | NodeSelector | (() => any);
+  when: NodeTarget | (() => any);
   action: (matched: any, step: number) => void | "DONE" | "STOP";
 }
 
@@ -761,6 +775,8 @@ interface ImagesAPI {
   findSliderGap(regionOrOptions?: RegionTuple | SliderGapOptions): SliderGapResult | null;
   generateQRCode(text: string, pathOrOptions?: string | QRCodeGenerateOptions, sizePx?: number): QRCodeGenerateResult;
   screenshot(savePath?: string, region?: RegionTuple, quality?: number): ScreenshotSaveResult;
+  captureFrame(savePath?: string): { ok: boolean; width?: number; height?: number; scale?: number; pixelWidth?: number; pixelHeight?: number; path?: string; saved?: boolean; error?: string };
+  cropImage(srcPath: string | null, x: number, y: number, w: number, h: number, savePath?: string): { ok: boolean; path?: string; width?: number; height?: number; bytes?: number; error?: string };
 }
 
 interface DeviceInfo {
@@ -782,6 +798,7 @@ interface DeviceInfo {
   readonly appBundleId: string;
   readonly appName: string;
   readonly driverActive: boolean;
+  readonly orientation: number;
 
   health(): DeviceHealthInfo;
   freeDiskMB(): number;
@@ -801,6 +818,7 @@ interface GestureAPI {
   swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): boolean;
   swipeNorm(nx1: number, ny1: number, nx2: number, ny2: number, durationMs?: number): boolean;
   swipePath(points: TrajectoryPoint[], durationMs?: number): boolean;
+  multiTouch(paths: Array<Array<[number, number]>>, durationMs?: number): boolean;
   pressKey(key: "home" | "volumeUp" | "volumeDown" | "lock"): boolean;
   inputText(text: string): boolean;
 }

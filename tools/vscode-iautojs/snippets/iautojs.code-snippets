@@ -1,10 +1,11 @@
 {
   "TikTok Warmup Loop": {
     "prefix": "ttwarm",
-    "description": "TikTok human-like Bezier video warmup loop",
+    "description": "TikTok 拟人贝塞尔刷视频养号循环",
     "body": [
       "setOcrLang([\"en-US\"]);",
       "setOcrMode(\"fast\");",
+      "setDriverSettings({ maxDepth: 22, maxNodes: 400, waitForQuiescence: false });",
       "tiktok.autoGuard();",
       "",
       "if (tiktok.open()) {",
@@ -23,7 +24,7 @@
   },
   "Proxy Exit Country Guard": {
     "prefix": "ttip",
-    "description": "Verify proxy exit IP country before launching TikTok",
+    "description": "启动 TikTok 前核验代理出口国家",
     "body": [
       "const ipInfo = ensureCountry(\"${1:US}\");",
       "log(\"Exit IP OK:\", ipInfo.ip, ipInfo.country, ipInfo.city);"
@@ -31,7 +32,7 @@
   },
   "Auto Solve Slider Captcha": {
     "prefix": "ttslider",
-    "description": "Auto solve puzzle slider captcha with cloud human fallback",
+    "description": "自动识别缺口并拟人拖滑块验证码（含云控人工兜底）",
     "body": [
       "const cap = solveSlider(\"${1:slider_btn.png}\", ${2:null}, { retries: 2, fallbackHuman: true });",
       "log(\"Slider result:\", cap);"
@@ -39,7 +40,7 @@
   },
   "Cloud Central Account Pool & CSV Report": {
     "prefix": "ttpool",
-    "description": "Atomically pop account from :9100 central pool and push result row to CSV",
+    "description": "从 :9100 中央号池原子抢单并自动注销原租约回传结果",
     "body": [
       "const task = cloud.popTask(\"${1:tiktok_accounts}\");",
       "if (!task) abort(\"中央号池已领完！\");",
@@ -50,14 +51,14 @@
   },
   "Webhook / Bark Report Notification": {
     "prefix": "ttnotify",
-    "description": "Push completion report via Bark / Feishu / WeCom / Telegram",
+    "description": "通过 Bark / 飞书 / 钉钉 / 企微发送战报",
     "body": [
       "notify.bark(\"${1:YOUR_BARK_KEY}\", \"${2:TikTok 矩阵战报}\", \"${3:本机任务已全部完成！}\");"
     ]
   },
   "Persistent Atomic KV Storage": {
     "prefix": "ttstore",
-    "description": "Open isolated persistent JSON KV storage namespace",
+    "description": "原子 JSON 持久化键值存储命名空间",
     "body": [
       "const db = storage.open(\"${1:tiktok_daily}\");",
       "const total = db.incr(\"${2:watched_count}\", 1);",
@@ -66,7 +67,7 @@
   },
   "Anti-Stuck State Machine Flow": {
     "prefix": "ttflow",
-    "description": "Declarative anti-stuck runFlow state machine",
+    "description": "声明式防卡死状态机 runFlow",
     "body": [
       "runFlow([",
       "  {",
@@ -85,12 +86,95 @@
   },
   "2FA TOTP Login Helper": {
     "prefix": "tt2fa",
-    "description": "Pop account from queue and generate fresh 6-digit 2FA code",
+    "description": "从账号队列取一行并生成新鲜 6 位 2FA 验证码",
     "body": [
       "const raw = fs.popLine(\"${1:accounts.txt}\");",
       "if (!raw) abort(\"Account queue empty!\");",
-      "const [user, pass, secret] = raw.split(\":\");",
+      "const [user, pass, secret] = raw.split(\"----\");",
       "const code = totpFresh(secret);"
+    ]
+  },
+  "iAutoJS Human Tap": {
+    "prefix": "iahtap",
+    "description": "生物拟人高斯正态点击（坐标/节点/模板图通用）",
+    "body": ["humanTap(${1:\"Profile\"}, { timeoutMs: ${2:3000} });"]
+  },
+  "iAutoJS Human Swipe": {
+    "prefix": "iahswipe",
+    "description": "拟人贝塞尔曲线滑动",
+    "body": ["humanSwipe(${1:200}, ${2:620}, ${3:195}, ${4:180}, { durationMs: ${5:360} });"]
+  },
+  "iAutoJS Human Type": {
+    "prefix": "iahtype",
+    "description": "拟人分段打字（规避剪贴板风控）",
+    "body": ["humanType(${1:\"Add comment\"}, \"${2:Nice video!}\", { minDelayMs: 60, maxDelayMs: 140 });"]
+  },
+  "iAutoJS Snapshot Lock": {
+    "prefix": "iasnap",
+    "description": "withSnapshot 锁帧零重复 IPC 多条件判断",
+    "body": [
+      "withSnapshot(() => {",
+      "  $0",
+      "});"
+    ]
+  },
+  "iAutoJS Driver Settings": {
+    "prefix": "iaset",
+    "description": "动态调节驱动快照参数（对齐 Appium updateSettings）",
+    "body": ["setDriverSettings({ maxDepth: ${1:22}, maxNodes: ${2:400}, waitForQuiescence: ${3:false} });"]
+  },
+  "iAutoJS Capture Frame & Crop": {
+    "prefix": "iacrop",
+    "description": "内存锁帧并高速裁切区域存为 PNG",
+    "body": [
+      "const frame = images.captureFrame();",
+      "const cut = cropImage(null, ${1:20}, ${2:100}, ${3:160}, ${4:60}, \"${5:templates/cut.png}\");"
+    ]
+  },
+  "iAutoJS Pinch Zoom": {
+    "prefix": "iapinch",
+    "description": "免 Root 原生双指缩放手势",
+    "body": ["pinchOut(${1:2.2}, { durationMs: ${2:420} });"]
+  },
+  "iAutoJS Thread With InitData": {
+    "prefix": "iathread",
+    "description": "独立子线程并安全传递结构化参数 initData",
+    "body": [
+      "const t = threads.start((data) => {",
+      "  log(\"子线程参数:\", data);",
+      "  $0",
+      "}, { ${1:taskId: 1} });",
+      "t && t.join(10000);"
+    ]
+  },
+  "iAutoJS Wait Page Change Since": {
+    "prefix": "iawaitchg",
+    "description": "操作前后对比画面指纹防卡死",
+    "body": [
+      "const beforeFp = capturePageFingerprint();",
+      "${1:click(\"Next\");}",
+      "const changed = waitPageChangeSince(beforeFp, ${2:12000});"
+    ]
+  },
+  "iAutoJS Reset Cellular IP": {
+    "prefix": "iaipreset",
+    "description": "开关飞行模式重换蜂窝出口 IP 并等待恢复",
+    "body": ["const ok = resetCellularIP(${1:6});"]
+  },
+  "iAutoJS Clean Album & Toast": {
+    "prefix": "iaclean",
+    "description": "清理历史脚本导入相册素材并弹 Toast",
+    "body": [
+      "const removed = cleanAlbum(${1:2});",
+      "toast(`已清理 \\${removed} 项素材`);"
+    ]
+  },
+  "iAutoJS QR Generate & Scan": {
+    "prefix": "iaqr",
+    "description": "生成或扫描二维码",
+    "body": [
+      "const qr = generateQRCode(\"${1:https://example.com}\", \"${2:qr/out.png}\", 320);",
+      "const text = scanQRCode();"
     ]
   }
 }

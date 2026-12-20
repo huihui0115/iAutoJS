@@ -300,7 +300,7 @@ private struct PackageCenterTabView: View {
                                                 .font(.caption.bold())
                                                 .padding(.horizontal, 10)
                                                 .padding(.vertical, 5)
-                                                .background(Color.green)
+                                                .background(Color(red: 0.08, green: 0.50, blue: 0.24))
                                                 .foregroundColor(.white)
                                                 .cornerRadius(6)
                                         }
@@ -808,6 +808,14 @@ private struct DynamicPackageConfigView: View {
                 .textFieldStyle(RoundedBorderTextFieldStyle())
                 .frame(width: 110)
             }
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                }
+            }
 
         case "password":
             VStack(alignment: .leading, spacing: 4) {
@@ -1195,21 +1203,33 @@ private struct InspectorTabView: View {
 
                 Section(header: Text("底层引擎手动探针 (后台异步排障)")) {
                     Button("扫描 DDI 与 usr/lib 路径") {
+                        controller.showToast(message: "正在扫描 DDI 路径...", banner: false, durationMs: 1600)
                         DispatchQueue.global(qos: .userInitiated).async { _ = controller.runDDIScan() }
                     }
                     Button("手动执行 dlopen(XCTest) 加载") {
+                        controller.showToast(message: "正在加载 XCTest 框架...", banner: false, durationMs: 1600)
                         DispatchQueue.global(qos: .userInitiated).async { _ = controller.runXCTestLoadProbe() }
                     }
                     Button("探测 XCTRunnerDaemonSession 握手") {
+                        controller.showToast(message: "正在探测 DaemonSession...", banner: false, durationMs: 1600)
                         DispatchQueue.global(qos: .userInitiated).async { _ = controller.runDaemonSessionProbe() }
                     }
                     Button("显式请求开启系统自动化模式") {
+                        controller.showToast(message: "正在请求开启自动化模式...", banner: false, durationMs: 1600)
                         DispatchQueue.global(qos: .userInitiated).async { _ = controller.runEnableAutomationMode() }
                     }
                 }
 
                 if !controller.lastReportJSON.isEmpty {
-                    Section(header: Text("最近一次探针输出预览")) {
+                    Section(header: HStack {
+                        Text("最近一次探针输出预览")
+                        Spacer()
+                        Button("复制") {
+                            UIPasteboard.general.string = controller.lastReportJSON
+                            controller.showToast(message: "已复制探针报告", banner: false)
+                        }
+                        .font(.caption)
+                    }) {
                         Text(String(controller.lastReportJSON.prefix(1500)))
                             .font(.system(size: 11, design: .monospaced))
                     }
@@ -1249,8 +1269,21 @@ private struct ConsoleTabView: View {
             List {
                 Section(
                     header: Text("☁️ 自建云控 / 群控中控服务器 (WebSocket)"),
-                    footer: Text("设备固定 ID: \(cloud.deviceId)（重签覆盖安装不变）。后期搭建服务器后填入 ws://IP:端口/ws/v1/agent 即可按脚本编号批量下发任务、远程投屏与心跳监控。")
+                    footer: Text("设备固定 ID: \(cloud.deviceId)（重签覆盖安装不变）。填入工作室服务器 ws://IP:9100/ws/v1/agent 即可按脚本编号批量下发任务、远程投屏与共享号池。")
                 ) {
+                    HStack {
+                        Text("设备固定 ID").foregroundColor(.secondary)
+                        Spacer()
+                        Text(cloud.deviceId)
+                            .font(.system(size: 12, design: .monospaced))
+                            .lineLimit(1)
+                        Button("复制") {
+                            UIPasteboard.general.string = cloud.deviceId
+                            controller.showToast(message: "已复制设备 ID", banner: false)
+                        }
+                        .font(.caption.bold())
+                        .buttonStyle(BorderlessButtonStyle())
+                    }
                     HStack {
                         Text("连接状态").foregroundColor(.secondary)
                         Spacer()

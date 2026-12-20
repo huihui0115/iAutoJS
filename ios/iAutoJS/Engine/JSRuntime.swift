@@ -724,6 +724,7 @@ final class JSExecutionSession {
     func swipe() -> Bool
     func swipeNorm() -> Bool
     func swipePath() -> Bool
+    func multiTouch() -> Bool
     func pressKey(_ key: String) -> Bool
     func inputText(_ text: String) -> Bool
 }
@@ -806,6 +807,34 @@ final class JSExecutionSession {
         guard points.count >= 2 else { return false }
         let ms = max(60, JSArgs.int(at: 1, default: 550))
         return session.driver.swipePath(points: points, durationMs: ms)
+    }
+
+    /// JS 调用: gesture.multiTouch([[[x1,y1],[x2,y2]], [[x3,y3],[x4,y4]]], durationMs?)
+    func multiTouch() -> Bool {
+        guard let session = session, !session.throwCancelledIfNeeded() else { return false }
+        guard let arrVal = JSArgs.value(at: 0), arrVal.isArray, let rawFingers = arrVal.toArray() else {
+            return false
+        }
+        var paths: [[[Double]]] = []
+        for f in rawFingers {
+            guard let fArr = f as? [Any], fArr.count >= 2 else { continue }
+            var pts: [[Double]] = []
+            for p in fArr {
+                if let pair = p as? [Any], pair.count >= 2,
+                   let x = (pair[0] as? NSNumber)?.doubleValue,
+                   let y = (pair[1] as? NSNumber)?.doubleValue {
+                    pts.append([x, y])
+                } else if let dict = p as? [String: Any],
+                          let x = (dict["x"] as? NSNumber)?.doubleValue,
+                          let y = (dict["y"] as? NSNumber)?.doubleValue {
+                    pts.append([x, y])
+                }
+            }
+            if pts.count >= 2 { paths.append(pts) }
+        }
+        guard !paths.isEmpty else { return false }
+        let ms = max(120, JSArgs.int(at: 1, default: 420))
+        return session.driver.multiTouch(paths: paths, durationMs: ms)
     }
 
     func pressKey(_ key: String) -> Bool {
@@ -983,6 +1012,8 @@ final class JSExecutionSession {
     func findSliderGap() -> [String: Any]?
     func generateQRCode() -> [String: Any]
     func screenshot() -> [String: Any]
+    func captureFrame() -> [String: Any]
+    func cropImage() -> [String: Any]
 }
 
 @objc final class JSImagesBridge: NSObject, JSImagesExport {
@@ -1206,6 +1237,24 @@ final class JSExecutionSession {
         let quality = JSArgs.double(at: 2, default: 0.85)
         return VisionEngine.saveScreenshot(relativePath: path, regionPt: region, quality: quality)
     }
+
+    /// JS 调用: images.captureFrame(savePath?)
+    func captureFrame() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["ok": false, "error": "cancelled"] }
+        return VisionEngine.captureFrameSnapshot(saveRelPath: JSArgs.optString(at: 0))
+    }
+
+    /// JS 调用: images.cropImage(srcOrNull, x, y, w, h, savePath?)
+    func cropImage() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["ok": false, "error": "cancelled"] }
+        let src = JSArgs.optString(at: 0)
+        let x = JSArgs.double(at: 1)
+        let y = JSArgs.double(at: 2)
+        let w = JSArgs.double(at: 3)
+        let h = JSArgs.double(at: 4)
+        let savePath = JSArgs.optString(at: 5)
+        return VisionEngine.cropImage(sourcePath: src, regionPt: NodeRect(x: x, y: y, width: w, height: h), saveRelPath: savePath)
+    }
 }
 
 // MARK: - 7. 全局弹窗守护器 (watcher)
@@ -1384,7 +1433,7 @@ struct WatcherRule {
             remove(key)
             return true
         }
-        let cleanObj = Self.sanitizeJSONValue(rawVal.toObject()) ?? NSNull()
+        let cleanObj = rawVal.isNull ? NSNull() : (Self.sanitizeJSONValue(rawVal.toObject()) ?? NSNull())
         Self.storeLock.lock()
         defer { Self.storeLock.unlock() }
         var dict = loadNamespaceDictLocked()
@@ -1421,7 +1470,7 @@ struct WatcherRule {
         Self.storeLock.lock()
         defer { Self.storeLock.unlock() }
         let dict = loadNamespaceDictLocked()
-        if let val = dict[key] { return !(val is NSNull) }
+        if dict[key] != nil { return true }
         if namespace == "default", UserDefaults.standard.object(forKey: legacyPrefix + key) != nil {
             return true
         }
@@ -2273,6 +2322,27 @@ final class JSRuntime: ObservableObject {
             ]
         }
         context.setObject(treeOptsBlock, forKeyedSubscript: "__setTreeOptions" as NSString)
+
+        let driverSettingsBlock: @convention(block) () -> [String: Any] = {
+            if let arg = JSArgs.value(at: 0), arg.isObject, let dict = arg.toDictionary() {
+                let d = (dict["maxDepth"] as? NSNumber)?.intValue ?? (dict["snapshotMaxDepth"] as? NSNumber)?.intValue
+                let n = (dict["maxNodes"] as? NSNumber)?.intValue
+                let c = (dict["maxChildren"] as? NSNumber)?.intValue
+                let sb = dict["includeSpringBoard"] as? Bool
+                let wq = dict["waitForQuiescence"] as? Bool
+                let st = (dict["snapshotTimeoutMs"] as? NSNumber)?.intValue
+                return NodeSnapshotCache.shared.updateDriverSettings(
+                    maxDepth: d,
+                    maxNodes: n,
+                    maxChildren: c,
+                    includeSpringBoard: sb,
+                    waitForQuiescence: wq,
+                    snapshotTimeoutMs: st
+                )
+            }
+            return NodeSnapshotCache.shared.currentDriverSettings()
+        }
+        context.setObject(driverSettingsBlock, forKeyedSubscript: "__setDriverSettings" as NSString)
 
         let healthBlock: @convention(block) () -> [String: Any] = {
             MemoryAndDeviceMonitor.shared.healthDictionary()

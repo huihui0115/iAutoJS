@@ -167,6 +167,8 @@ final class NodeSnapshotCache {
     private var defaultMaxNodes: Int = 800
     private var defaultMaxChildren: Int = 80
     private var defaultIncludeSpringBoard: Bool = true
+    private var defaultWaitForQuiescence: Bool = false
+    private var defaultSnapshotTimeoutMs: Int = 3000
 
     private var cachedNodes: [UINode] = []
     private var cachedVisibleNodes: [UINode] = []
@@ -207,6 +209,43 @@ final class NodeSnapshotCache {
         cachedVisibleNodes.removeAll()
         cachedTimestamp = 0
         lock.unlock()
+    }
+
+    func updateDriverSettings(
+        maxDepth: Int?,
+        maxNodes: Int?,
+        maxChildren: Int?,
+        includeSpringBoard: Bool?,
+        waitForQuiescence: Bool?,
+        snapshotTimeoutMs: Int?
+    ) -> [String: Any] {
+        updateTreeOptions(maxDepth: maxDepth, maxNodes: maxNodes, maxChildren: maxChildren, includeSpringBoard: includeSpringBoard)
+        lock.lock()
+        if let q = waitForQuiescence { defaultWaitForQuiescence = q }
+        if let t = snapshotTimeoutMs, t >= 300 { defaultSnapshotTimeoutMs = min(15000, t) }
+        let res: [String: Any] = [
+            "maxDepth": defaultMaxDepth,
+            "maxNodes": defaultMaxNodes,
+            "maxChildren": defaultMaxChildren,
+            "includeSpringBoard": defaultIncludeSpringBoard,
+            "waitForQuiescence": defaultWaitForQuiescence,
+            "snapshotTimeoutMs": defaultSnapshotTimeoutMs
+        ]
+        lock.unlock()
+        return res
+    }
+
+    func currentDriverSettings() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        return [
+            "maxDepth": defaultMaxDepth,
+            "maxNodes": defaultMaxNodes,
+            "maxChildren": defaultMaxChildren,
+            "includeSpringBoard": defaultIncludeSpringBoard,
+            "waitForQuiescence": defaultWaitForQuiescence,
+            "snapshotTimeoutMs": defaultSnapshotTimeoutMs
+        ]
     }
 
     func currentTreeOptions() -> (maxDepth: Int, maxNodes: Int, maxChildren: Int, includeSpringBoard: Bool) {
@@ -380,6 +419,7 @@ protocol AutomationDriver: AnyObject {
     func tap(x: Double, y: Double, durationMs: Int) -> Bool
     func swipe(x1: Double, y1: Double, x2: Double, y2: Double, durationMs: Int) -> Bool
     func swipePath(points: [[Double]], durationMs: Int) -> Bool
+    func multiTouch(paths: [[[Double]]], durationMs: Int) -> Bool
     func performSemanticClick(nodeUid: String) -> Bool
     func inputText(_ text: String) -> Bool
     func pressKey(_ key: String) -> Bool
@@ -412,6 +452,11 @@ final class InactiveProbeDriver: AutomationDriver {
 
     func swipePath(points: [[Double]], durationMs: Int) -> Bool {
         LogStore.shared.warn("驱动未激活，忽略 swipePath")
+        return false
+    }
+
+    func multiTouch(paths: [[[Double]]], durationMs: Int) -> Bool {
+        LogStore.shared.warn("驱动未激活，忽略 multiTouch")
         return false
     }
 
@@ -575,6 +620,18 @@ final class SelfRunnerDriver: AutomationDriver {
         if !ok {
             let err = (res["error"] as? String) ?? (res["message"] as? String) ?? "未知错误"
             LogStore.shared.error("SelfRunner swipePath 失败: \(err)")
+        }
+        return ok
+    }
+
+    func multiTouch(paths: [[[Double]]], durationMs: Int) -> Bool {
+        invalidateLiveCachesBeforeMutation()
+        let nsPaths = paths.map { finger in finger.map { $0.map { NSNumber(value: $0) } } }
+        let res = SelfRunnerBridge.synthesizeMultiTouch(paths: nsPaths, durationMs: durationMs)
+        let ok = (res["ok"] as? Bool) ?? false
+        if !ok {
+            let err = (res["error"] as? String) ?? (res["message"] as? String) ?? "未知错误"
+            LogStore.shared.error("SelfRunner multiTouch 失败: \(err)")
         }
         return ok
     }

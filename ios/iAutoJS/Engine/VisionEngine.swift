@@ -1825,6 +1825,82 @@ enum VisionEngine {
 
     private static let sharedQRCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
+    /// 内存级截取当前帧并锁入当前线程帧缓存（供单帧多次比色/找色/找图/裁切零重复截屏）
+    static func captureFrameSnapshot(saveRelPath: String? = nil) -> [String: Any] {
+        autoreleasepool {
+            guard let uiImg = captureScreenshotForVision() else {
+                return ["ok": false, "error": "截屏失败（可能未激活或锁屏）"]
+            }
+            let mapper = CoordinateMapper.current()
+            var result: [String: Any] = [
+                "ok": true,
+                "width": mapper.screenWidthPt,
+                "height": mapper.screenHeightPt,
+                "scale": mapper.scale,
+                "pixelWidth": uiImg.cgImage?.width ?? mapper.pixelWidth,
+                "pixelHeight": uiImg.cgImage?.height ?? mapper.pixelHeight
+            ]
+            if let rel = saveRelPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rel.isEmpty {
+                let saveRes = saveScreenshot(relativePath: rel, regionPt: nil, quality: 0.92)
+                result["path"] = saveRes["path"] ?? rel
+                result["saved"] = saveRes["ok"] ?? false
+            }
+            return result
+        }
+    }
+
+    /// 内存级裁切当前屏幕（或沙盒已有图片）指定逻辑/像素区域并保存为 PNG（对齐竞品裁图能力，0 字节包体增量）
+    static func cropImage(
+        sourcePath: String?,
+        regionPt: NodeRect,
+        saveRelPath: String?
+    ) -> [String: Any] {
+        autoreleasepool {
+            guard regionPt.width >= 1, regionPt.height >= 1 else {
+                return ["ok": false, "error": "裁切宽高必须 >= 1"]
+            }
+            let sourceImg: UIImage?
+            let effectiveScale: Double
+            if let raw = sourcePath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                guard let url = resolveTemplateFileURL(raw) ?? JSFileSystemBridge.resolveSafeDataURL(raw),
+                      let data = try? Data(contentsOf: url),
+                      let loaded = UIImage(data: data) else {
+                    return ["ok": false, "error": "未找到源图片: \(raw)"]
+                }
+                sourceImg = loaded
+                effectiveScale = 1.0
+            } else {
+                sourceImg = captureScreenshotForVision()
+                effectiveScale = CoordinateMapper.current().scale
+            }
+            guard let img = sourceImg, let cg = img.cgImage else {
+                return ["ok": false, "error": "无法获取图像帧数据"]
+            }
+            let pxX = max(0, Int((regionPt.x * effectiveScale).rounded()))
+            let pxY = max(0, Int((regionPt.y * effectiveScale).rounded()))
+            let pxW = min(cg.width - pxX, max(1, Int((regionPt.width * effectiveScale).rounded())))
+            let pxH = min(cg.height - pxY, max(1, Int((regionPt.height * effectiveScale).rounded())))
+            guard pxW >= 1, pxH >= 1,
+                  let cropped = cg.cropping(to: CGRect(x: pxX, y: pxY, width: pxW, height: pxH)),
+                  let pngData = UIImage(cgImage: cropped).pngData() else {
+                return ["ok": false, "error": "裁切区域超出图片边界或编码失败"]
+            }
+            let cleanRel = (saveRelPath?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? "crops/crop_\(Int(Date().timeIntervalSince1970 * 1000)).png"
+            let finalRel = cleanRel.lowercased().hasSuffix(".png") ? cleanRel : (cleanRel + ".png")
+            guard JSFileSystemBridge.writeRawData(relativePath: finalRel, data: pngData) else {
+                return ["ok": false, "error": "保存裁切图失败: \(finalRel)"]
+            }
+            return [
+                "ok": true,
+                "path": finalRel,
+                "width": pxW,
+                "height": pxH,
+                "bytes": pngData.count
+            ]
+        }
+    }
+
     static func generateQRCode(
         text: String,
         saveRelPath: String? = nil,

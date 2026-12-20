@@ -106,6 +106,11 @@ NS_ASSUME_NONNULL_BEGIN
                                                      durationMs:(NSInteger)durationMs
     NS_SWIFT_NAME(synthesizeSwipePath(points:durationMs:));
 
+/// 通过多条 XCPointerEventPath 并发合成双指缩放 / 多指协同手势
++ (NSDictionary<NSString *, id> *)synthesizeMultiTouchPaths:(NSArray<NSArray<NSArray<NSNumber *> *> *> *)paths
+                                                 durationMs:(NSInteger)durationMs
+    NS_SWIFT_NAME(synthesizeMultiTouch(paths:durationMs:));
+
 /// 通过 XCPointerEventPath(initForTextInput) 在进程内向当前焦点输入框合成键盘文本输入（支持中英文与 Emoji）
 + (NSDictionary<NSString *, id> *)synthesizeInputText:(NSString *)text
     NS_SWIFT_NAME(synthesizeInputText(_:));

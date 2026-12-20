@@ -981,6 +981,8 @@ function activate(context) {
     vscode.window.setStatusBarMessage("iAutoJS: 已向手机发送停止信号", 2500);
   });
 
+  const diagCollection = vscode.languages.createDiagnosticCollection("iautojs-check");
+
   const cmdCheckProject = vscode.commands.registerCommand("iautojs.checkProject", async () => {
     await vscode.workspace.saveAll(false);
     const projDir = getActiveProjectFolder(context);
@@ -990,18 +992,52 @@ function activate(context) {
     }
     outputChannel.show(true);
     outputChannel.appendLine(`\n[静态体检] 正在检查工程: ${projDir} ...`);
-    const res = await execCliCapture(["project", "check", projDir]);
-    outputChannel.appendLine(res.stdout || res.stderr);
-    if (res.code === 0) {
-      const hasWarn = (res.stdout || "").includes("⚠️");
-      if (hasWarn) {
-        vscode.window.showWarningMessage("静态体检无阻断错误，但存在提醒项，请在 iAutoJS Console 面板查看详情。");
+    const res = await execCliCapture(["project", "check", projDir, "--json"]);
+    diagCollection.clear();
+    try {
+      const parsed = JSON.parse(res.stdout || "{}");
+      const map = new Map();
+      const pushDiag = (text, sev) => {
+        const m = String(text).match(/\]\s+([^\s:]+\.js)\b/);
+        if (!m) return;
+        const absFile = path.join(projDir, m[1]);
+        const uriKey = absFile.toLowerCase();
+        if (!map.has(uriKey)) map.set(uriKey, { uri: vscode.Uri.file(absFile), list: [] });
+        map.get(uriKey).list.push(new vscode.Diagnostic(new vscode.Range(0, 0, 0, 120), String(text), sev));
+      };
+      (parsed.errors || []).forEach(e => pushDiag(e, vscode.DiagnosticSeverity.Error));
+      (parsed.warnings || []).forEach(w => pushDiag(w, vscode.DiagnosticSeverity.Warning));
+      map.forEach(entry => diagCollection.set(entry.uri, entry.list));
+      outputChannel.appendLine(JSON.stringify(parsed, null, 2));
+      if (parsed.ok) {
+        if ((parsed.warnings || []).length > 0) {
+          vscode.window.showWarningMessage(`静态体检无阻断错误，发现 ${parsed.warnings.length} 条提醒（已标注波浪线）。`);
+        } else {
+          vscode.window.showInformationMessage("✅ 工程静态体检全部通过，可直接调试或打包！");
+        }
       } else {
-        vscode.window.showInformationMessage("✅ 工程静态体检全部通过，可直接发送调试或打包！");
+        vscode.window.showErrorMessage(`静态体检发现 ${(parsed.errors || []).length} 项错误（已标注红波浪线）。`);
       }
-    } else {
-      vscode.window.showErrorMessage("工程静态体检发现错误，请在 iAutoJS Console 面板查看详情。");
+    } catch (_) {
+      outputChannel.appendLine(res.stdout || res.stderr);
+      if (res.code !== 0) {
+        vscode.window.showErrorMessage("工程静态体检发现错误，请在 iAutoJS Console 面板查看详情。");
+      }
     }
+  });
+
+  const cmdEvalSelection = vscode.commands.registerCommand("iautojs.evalSelection", async () => {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.selection.isEmpty) {
+      vscode.window.showWarningMessage("请先选中一段要执行测试的 JavaScript 代码。");
+      return;
+    }
+    const snippet = editor.document.getText(editor.selection).trim();
+    if (!snippet) return;
+    outputChannel.show(true);
+    outputChannel.appendLine(`\n[Eval 单步] >>> ${snippet.slice(0, 120)}`);
+    const res = await execCliCapture(["eval", snippet]);
+    outputChannel.appendLine(res.stdout || res.stderr);
   });
 
   // 5. 一键打包加密脚本文件夹 (build/<编号>/)
@@ -1254,9 +1290,10 @@ function activate(context) {
 
   context.subscriptions.push(
     outputChannel,
+    diagCollection,
     statusItemDevice, statusItemProject, statusItemRun, statusItemPack, statusItemStop,
     cmdSearchLan, cmdSearchUsb, cmdConnectDisc, cmdManualWifi, cmdUsbActivate,
-    cmdLoadFolder, cmdRunProject, cmdRunSmart, cmdStop, cmdCheckProject, cmdPack, cmdInstallPkg,
+    cmdLoadFolder, cmdRunProject, cmdRunSmart, cmdStop, cmdCheckProject, cmdEvalSelection, cmdPack, cmdInstallPkg,
     cmdStartServer, cmdCloudAdmin, cmdManual, cmdInspect, cmdWebStudio, cmdPullTemplates, cmdMenu,
     cmdOpenFile, cmdRevealDir, cmdRefresh
   );
