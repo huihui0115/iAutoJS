@@ -77,14 +77,30 @@ final class BuiltinLoopbackTunnel {
             return (false, nil, "当前包未嵌入 TunnelProv 扩展")
         }
 
+        final class LoadStateBox {
+            private let lock = NSLock()
+            private var _targetManager: NETunnelProviderManager?
+            private var _loadErr: Error?
+            func set(manager: NETunnelProviderManager?, error: Error?) {
+                lock.lock()
+                _targetManager = manager
+                _loadErr = error
+                lock.unlock()
+            }
+            func get() -> (NETunnelProviderManager?, Error?) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (_targetManager, _loadErr)
+            }
+        }
+
         let loadSem = DispatchSemaphore(value: 0)
-        var targetManager: NETunnelProviderManager?
-        var loadErr: Error?
+        let box = LoadStateBox()
         let expectedBundleId = providerBundleIdentifier
 
         NETunnelProviderManager.loadAllFromPreferences { managers, error in
             if let error = error {
-                loadErr = error
+                box.set(manager: nil, error: error)
                 loadSem.signal()
                 return
             }
@@ -97,7 +113,7 @@ final class BuiltinLoopbackTunnel {
             proto.providerBundleIdentifier = expectedBundleId
             proto.serverAddress = "10.7.0.1 (Local Loopback)"
             proto.providerConfiguration = [
-                "TunnelDeviceIP": "10.7.0.0",
+                "TunnelDeviceIP": "10.7.0.2",
                 "TunnelFakeIP": "10.7.0.1",
                 "TunnelSubnetMask": "255.255.255.0"
             ]
@@ -107,20 +123,23 @@ final class BuiltinLoopbackTunnel {
 
             manager.saveToPreferences { saveError in
                 if let saveError = saveError {
-                    loadErr = saveError
+                    box.set(manager: nil, error: saveError)
                     loadSem.signal()
                     return
                 }
                 // iOS NetworkExtension 铁律：saveToPreferences 后必须重新 loadFromPreferences 才能 startVPNTunnel
                 manager.loadFromPreferences { reloadError in
-                    loadErr = reloadError
-                    targetManager = manager
+                    box.set(manager: manager, error: reloadError)
                     loadSem.signal()
                 }
             }
         }
 
-        _ = loadSem.wait(timeout: .now() + timeoutSeconds)
+        let waited = loadSem.wait(timeout: .now() + timeoutSeconds)
+        if waited == .timedOut {
+            return (false, nil, "加载内置回环配置超时")
+        }
+        let (targetManager, loadErr) = box.get()
         if let err = loadErr {
             return (false, nil, "内置回环权限未就绪 (需使用付费开发者账号/带VPN权限证书签名): \(err.localizedDescription)")
         }
@@ -134,14 +153,14 @@ final class BuiltinLoopbackTunnel {
 
         do {
             try manager.connection.startVPNTunnel(options: [
-                "TunnelDeviceIP": "10.7.0.0" as NSString,
+                "TunnelDeviceIP": "10.7.0.2" as NSString,
                 "TunnelFakeIP": "10.7.0.1" as NSString
             ])
         } catch {
             return (false, manager, "启动内置回环隧道失败: \(error.localizedDescription)")
         }
 
-        let deadline = Date().addingTimeInterval(min(timeoutSeconds, 8.0))
+        let deadline = Date().addingTimeInterval(min(max(timeoutSeconds, 4.0), 20.0))
         while Date() < deadline {
             let st = manager.connection.status
             if st == .connected {
@@ -160,7 +179,8 @@ final class BuiltinLoopbackTunnel {
 
     func disconnect(_ manager: NETunnelProviderManager?) {
         guard let manager = manager else { return }
-        if manager.connection.status == .connected || manager.connection.status == .connecting {
+        let st = manager.connection.status
+        if st == .connected || st == .connecting || st == .reasserting {
             manager.connection.stopVPNTunnel()
         }
     }

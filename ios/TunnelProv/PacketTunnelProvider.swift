@@ -9,12 +9,13 @@ import Foundation
 import NetworkExtension
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
-    private var tunnelDeviceIp: String = "10.7.0.0"
+    private var tunnelDeviceIp: String = "10.7.0.2"
     private var tunnelFakeIp: String = "10.7.0.1"
     private var tunnelSubnetMask: String = "255.255.255.0"
 
     private var deviceIpValue: UInt32 = 0
     private var fakeIpValue: UInt32 = 0
+    private var isStopping = false
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let protoCfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
@@ -30,10 +31,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         deviceIpValue = Self.ipToUInt32(tunnelDeviceIp)
         fakeIpValue = Self.ipToUInt32(tunnelFakeIp)
+        isStopping = false
 
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelDeviceIp)
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelFakeIp)
         let ipv4 = NEIPv4Settings(addresses: [tunnelDeviceIp], subnetMasks: [tunnelSubnetMask])
-        ipv4.includedRoutes = [NEIPv4Route(destinationAddress: tunnelDeviceIp, subnetMask: tunnelSubnetMask)]
+        ipv4.includedRoutes = [NEIPv4Route(destinationAddress: tunnelFakeIp, subnetMask: "255.255.255.255")]
         ipv4.excludedRoutes = [NEIPv4Route.default()]
         settings.ipv4Settings = ipv4
         settings.mtu = 1500
@@ -49,34 +51,58 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        isStopping = true
         completionHandler()
     }
 
     private func pumpLoopbackPackets() {
+        guard !isStopping else { return }
         packetFlow.readPackets { [weak self] packets, protocols in
-            guard let self = self else { return }
+            guard let self = self, !self.isStopping else { return }
+            guard !packets.isEmpty else {
+                // 空批次直接停止递归，防止隧道断开期 CPU 空转
+                return
+            }
             let fakeIp = self.fakeIpValue
             let devIp = self.deviceIpValue
-            var outPackets = packets
+            var replyPackets: [Data] = []
+            var replyProtocols: [NSNumber] = []
+            replyPackets.reserveCapacity(packets.count)
+            replyProtocols.reserveCapacity(packets.count)
 
-            for i in outPackets.indices where protocols[i].int32Value == AF_INET && outPackets[i].count >= 20 {
-                outPackets[i].withUnsafeMutableBytes { rawBuf in
-                    guard rawBuf.count >= 20, let base = rawBuf.baseAddress else { return }
+            for i in packets.indices where protocols[i].int32Value == AF_INET && packets[i].count >= 20 {
+                var pkt = packets[i]
+                let matched = pkt.withUnsafeMutableBytes { rawBuf -> Bool in
+                    guard rawBuf.count >= 20, let base = rawBuf.baseAddress else { return false }
                     let bytes = base.assumingMemoryBound(to: UInt8.self)
+                    let version = bytes[0] >> 4
+                    let ihl = Int(bytes[0] & 0x0F) * 4
+                    let totalLen = (Int(bytes[2]) << 8) | Int(bytes[3])
+                    guard version == 4, ihl >= 20, totalLen >= ihl, totalLen <= rawBuf.count else {
+                        return false
+                    }
                     let src = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
                     let dst = (UInt32(bytes[16]) << 24) | (UInt32(bytes[17]) << 16) | (UInt32(bytes[18]) << 8) | UInt32(bytes[19])
-                    // 按单字节安全成对互换 src (10.7.0.0) 与 dst (10.7.0.1)，彻底免疫 ARM64 未对齐指针异常且 16 位反码校验和恒等不变
+                    // 仅回环本机 10.7.0.2 <-> 10.7.0.1 数据包，其余无关 IPv6/mDNS/广播一律丢弃防止回环风暴
                     if (src == devIp && dst == fakeIp) || (src == fakeIp && dst == devIp) {
                         for k in 0..<4 {
                             let tmp = bytes[12 + k]
                             bytes[12 + k] = bytes[16 + k]
                             bytes[16 + k] = tmp
                         }
+                        return true
                     }
+                    return false
+                }
+                if matched {
+                    replyPackets.append(pkt)
+                    replyProtocols.append(protocols[i])
                 }
             }
 
-            self.packetFlow.writePackets(outPackets, withProtocols: protocols)
+            if !replyPackets.isEmpty {
+                self.packetFlow.writePackets(replyPackets, withProtocols: replyProtocols)
+            }
             self.pumpLoopbackPackets()
         }
     }

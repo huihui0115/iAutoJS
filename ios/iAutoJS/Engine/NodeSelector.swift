@@ -459,8 +459,31 @@ final class InactiveProbeDriver: AutomationDriver {
 /// 真实 Self-Runner 驱动（进程内直调 XCAXClient_iOS 原生节点树 + XCPointerEventPath 触控/文本合成）
 final class SelfRunnerDriver: AutomationDriver {
     let name = "SelfRunnerDriver (XCTest 进程内直调)"
-    private(set) var isActive: Bool = true
+    private let activeLock = NSLock()
+    private var _isActive: Bool = true
+    var isActive: Bool {
+        activeLock.lock()
+        defer { activeLock.unlock() }
+        return _isActive
+    }
+    var onAuthorizationLost: (() -> Void)?
     let supportsNodeTree: Bool = true
+
+    func markUnauthorized() {
+        activeLock.lock()
+        let changed = _isActive
+        _isActive = false
+        activeLock.unlock()
+        if changed {
+            onAuthorizationLost?()
+        }
+    }
+
+    private func checkAuthorizationLostIfNeeded() {
+        if SelfRunnerBridge.consumeAuthorizationLostFlag() {
+            markUnauthorized()
+        }
+    }
 
     private func invalidateLiveCachesBeforeMutation() {
         NodeSnapshotCache.shared.invalidate(forceEvenIfLocked: true)
@@ -485,8 +508,10 @@ final class SelfRunnerDriver: AutomationDriver {
                 includeSpringBoard: includeSpringBoard
             )
             guard let rawList = res["nodes"] as? [[String: Any]] else {
+                checkAuthorizationLostIfNeeded()
                 return []
             }
+            checkAuthorizationLostIfNeeded()
             var out: [UINode] = []
             out.reserveCapacity(rawList.count)
             for item in rawList {

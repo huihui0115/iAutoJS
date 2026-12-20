@@ -228,28 +228,37 @@ pub unsafe extern "C" fn iauto_pair_run_host(
         ctx,
     };
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            (*out).error = to_cstr(format!("启动 Tokio 运行时失败: {e}"));
-            return 1;
-        }
-    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                (*out).error = to_cstr(format!("启动 Tokio 运行时失败: {e}"));
+                return 1;
+            }
+        };
 
-    match rt.block_on(run_pair_host(bind_addr, port, host_name, host_model, out_path, cbs)) {
-        Ok((name, model, udid, saved_path)) => {
-            (*out).device_name = to_cstr(name);
-            (*out).device_model = to_cstr(model);
-            (*out).device_udid = to_cstr(udid);
-            (*out).pairing_file_path = to_cstr(saved_path);
-            0
+        match rt.block_on(run_pair_host(bind_addr, port, host_name, host_model, out_path, cbs)) {
+            Ok((name, model, udid, saved_path)) => {
+                (*out).device_name = to_cstr(name);
+                (*out).device_model = to_cstr(model);
+                (*out).device_udid = to_cstr(udid);
+                (*out).pairing_file_path = to_cstr(saved_path);
+                0
+            }
+            Err(e) => {
+                (*out).error = to_cstr(e);
+                1
+            }
         }
-        Err(e) => {
-            (*out).error = to_cstr(e);
-            1
+    }));
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            (*out).error = to_cstr("Rust FFI 配对服务发生内部异常 (已安全捕获避免闪退)");
+            -1
         }
     }
 }
@@ -368,42 +377,51 @@ pub unsafe extern "C" fn iauto_self_activate_rp(
         ctx,
     };
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            (*out).error = to_cstr(format!("启动 Tokio 运行时失败: {e}"));
-            return 1;
-        }
-    };
-
     let major = if ios_major_version == 0 { 17 } else { ios_major_version };
-    match rt.block_on(async {
-        tokio::time::timeout(
-            Duration::from_secs(18),
-            self_activate_rp_flow(
-                host_addr,
-                port,
-                scope_id,
-                pairing_path,
-                target_pid,
-                major,
-                auth_cb,
-            ),
-        )
-        .await
-        .map_err(|_| "本机 CDTunnel 自激活总耗时超过 18s 超时，已安全中止".to_string())?
-    }) {
-        Ok((session_uuid, rsd_count)) => {
-            (*out).session_uuid = to_cstr(session_uuid);
-            (*out).rsd_service_count = rsd_count;
-            0
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                (*out).error = to_cstr(format!("启动 Tokio 运行时失败: {e}"));
+                return 1;
+            }
+        };
+
+        match rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(18),
+                self_activate_rp_flow(
+                    host_addr,
+                    port,
+                    scope_id,
+                    pairing_path,
+                    target_pid,
+                    major,
+                    auth_cb,
+                ),
+            )
+            .await
+            .map_err(|_| "本机 CDTunnel 自激活总耗时超过 18s 超时，已安全中止".to_string())?
+        }) {
+            Ok((session_uuid, rsd_count)) => {
+                (*out).session_uuid = to_cstr(session_uuid);
+                (*out).rsd_service_count = rsd_count;
+                0
+            }
+            Err(e) => {
+                (*out).error = to_cstr(e);
+                1
+            }
         }
-        Err(e) => {
-            (*out).error = to_cstr(e);
-            1
+    }));
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            (*out).error = to_cstr("Rust FFI 自激活(RP)发生内部异常 (已安全捕获避免闪退)");
+            -1
         }
     }
 }
@@ -736,8 +754,14 @@ async fn authorize_pid_over_dtx<R1: idevice::ReadWrite, R2: idevice::ReadWrite>(
         .map_err(|_| "等待 testmanagerd PID 授权响应超时".to_string())?
         .map_err(|e| format!("读取 PID 授权响应失败: {e}"))?;
 
-    if let Some(Value::Boolean(false)) = auth_reply.data {
-        return Err("testmanagerd 拒绝授权当前进程 PID (返回 false)".to_string());
+    match &auth_reply.data {
+        Some(Value::Boolean(false)) => {
+            return Err("testmanagerd 拒绝授权当前进程 PID (返回 false)".to_string());
+        }
+        Some(Value::Dictionary(dict)) if dict.contains_key("NSLocalizedDescription") || dict.contains_key("error") => {
+            return Err(format!("testmanagerd 返回错误拒绝 PID 授权: {dict:?}"));
+        }
+        _ => {}
     }
 
     // 4. 在保持 DTX 会话不断开的同一刻，回调 Swift 进程内加载 XCTest 并建立 DaemonSession 握手
@@ -864,39 +888,48 @@ pub unsafe extern "C" fn iauto_self_activate_lockdown(
         ctx,
     };
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            (*out).error = to_cstr(format!("启动 Tokio 运行时失败: {e}"));
-            return 1;
-        }
-    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                (*out).error = to_cstr(format!("启动 Tokio 运行时失败: {e}"));
+                return 1;
+            }
+        };
 
-    match rt.block_on(async {
-        tokio::time::timeout(
-            Duration::from_secs(18),
-            self_activate_lockdown_flow(
-                host_addr,
-                port,
-                pairing_path,
-                target_pid,
-                ios_major_version,
-                auth_cb,
-            ),
-        )
-        .await
-        .map_err(|_| "本机 Lockdown 自激活总耗时超过 18s 超时，已安全中止".to_string())?
-    }) {
-        Ok(session_uuid) => {
-            (*out).session_uuid = to_cstr(session_uuid);
-            0
+        match rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(18),
+                self_activate_lockdown_flow(
+                    host_addr,
+                    port,
+                    pairing_path,
+                    target_pid,
+                    ios_major_version,
+                    auth_cb,
+                ),
+            )
+            .await
+            .map_err(|_| "本机 Lockdown 自激活总耗时超过 18s 超时，已安全中止".to_string())?
+        }) {
+            Ok(session_uuid) => {
+                (*out).session_uuid = to_cstr(session_uuid);
+                0
+            }
+            Err(e) => {
+                (*out).error = to_cstr(e);
+                1
+            }
         }
-        Err(e) => {
-            (*out).error = to_cstr(e);
-            1
+    }));
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            (*out).error = to_cstr("Rust FFI 自激活(Lockdown)发生内部异常 (已安全捕获避免闪退)");
+            -1
         }
     }
 }

@@ -175,6 +175,16 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         NotificationCenter.default.removeObserver(self)
     }
 
+    /// 供 muteDevice() 等合法调节音量 API 临时抑制“双击音量键急停”，避免脚本误停自己
+    func suppressVolumeEmergencyStop(seconds: TimeInterval) {
+        let clamped = max(0.2, min(15.0, seconds))
+        let until = ProcessInfo.processInfo.systemUptime + clamped
+        stateLock.lock()
+        ignoreVolumeUntilUptime = max(ignoreVolumeUntilUptime, until)
+        lastVolumePressUptime = 0
+        stateLock.unlock()
+    }
+
     private func setupVolumeEmergencyStopObserver() {
         let session = AVAudioSession.sharedInstance()
         volumeObservation = session.observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
@@ -189,12 +199,19 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             self.stateLock.lock()
             let ignoreUntil = self.ignoreVolumeUntilUptime
             let prevPress = self.lastVolumePressUptime
+            self.stateLock.unlock()
             if now < ignoreUntil {
+                return
+            }
+            // 在 stateLock 外回调外部闭包，避免潜在锁顺序反转死锁
+            guard self.isScriptRunningProvider?() == true else {
+                self.stateLock.lock()
+                self.lastVolumePressUptime = 0
                 self.stateLock.unlock()
                 return
             }
-            guard self.isScriptRunningProvider?() == true else {
-                self.lastVolumePressUptime = 0
+            self.stateLock.lock()
+            if now < self.ignoreVolumeUntilUptime {
                 self.stateLock.unlock()
                 return
             }

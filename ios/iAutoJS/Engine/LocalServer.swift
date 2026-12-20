@@ -131,6 +131,16 @@ final class LocalServer: ObservableObject {
     }
 
     private func handleConnection(_ connection: NWConnection) {
+        // 限制最大并发连接数（防半连接风暴撑爆 2GB RAM iPhone 7）
+        if activeConnections.count >= 40 {
+            let body = Data("{\"ok\":false,\"error\":\"并发连接数已达上限，请稍后重试\"}".utf8)
+            let header = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            connection.start(queue: ioQueue)
+            connection.send(content: Data(header.utf8) + body, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            return
+        }
         let key = ObjectIdentifier(connection)
         activeConnections[key] = connection
         let state = ReceiveState()
@@ -204,9 +214,7 @@ final class LocalServer: ObservableObject {
                         expectsContinue: expectsCont
                     )
                     state.parsedHeader = parsed
-                    if cl > 0 {
-                        state.buffer.reserveCapacity(headerRange.upperBound + cl)
-                    }
+                    // 移除按请求头盲目 reserveCapacity(最高 16MB)，避免畸形 Content-Length 瞬间触发 Jetsam
                     if expectsCont && !state.sent100Continue {
                         state.sent100Continue = true
                         connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
@@ -365,15 +373,26 @@ final class LocalServer: ObservableObject {
             return false
         }
         if let reqHostHeader = headers["host"]?.lowercased() {
-            let reqHostOnly = reqHostHeader.split(separator: ":").first.map(String.init) ?? reqHostHeader
+            // 兼容 IPv6 字面量 Host（如 [fe80::1]:8900），避免 split(":") 截断错误
+            let reqHostOnly: String
+            if reqHostHeader.hasPrefix("[") {
+                if let closeIdx = reqHostHeader.firstIndex(of: "]") {
+                    reqHostOnly = String(reqHostHeader[...closeIdx])
+                } else {
+                    reqHostOnly = reqHostHeader
+                }
+            } else {
+                reqHostOnly = reqHostHeader.split(separator: ":").first.map(String.init) ?? reqHostHeader
+            }
+            let normalizedOriginHost = originHost.contains(":") && !originHost.hasPrefix("[") ? "[\(originHost)]" : originHost
             let fullOriginHostPort: String
             if let p = originURL.port {
-                fullOriginHostPort = "\(originHost):\(p)"
+                fullOriginHostPort = "\(normalizedOriginHost):\(p)"
             } else {
-                fullOriginHostPort = originHost
+                fullOriginHostPort = normalizedOriginHost
             }
             // 严格要求 Origin 与当前访问的 Host:Port 完全一致，阻止跨站网页跨域操控本地自动化接口（直接打开 IP:8900 免口令直通）
-            if fullOriginHostPort == reqHostHeader || (originURL.port == nil && originHost == reqHostOnly) {
+            if fullOriginHostPort == reqHostHeader || (originURL.port == nil && normalizedOriginHost == reqHostOnly) {
                 return true
             }
         }
@@ -2983,17 +3002,39 @@ final class LocalServer: ObservableObject {
       flushSmartRecorderBox();
     }
 
-    // ==================== 通用一键真机执行、复制与插入脚本 ====================
+    // ==================== 通用一键真机执行、复制与插入脚本（兼容 HTTP 非安全上下文回退） ====================
     function copyCodeFrom(boxId, btnId) {
       const el = document.getElementById(boxId);
       const code = (el.value !== undefined ? el.value : el.textContent).trim();
       if (!code) return;
-      navigator.clipboard?.writeText(code);
-      if (btnId) {
+      const markDone = (ok) => {
+        if (!btnId) return;
         const btn = document.getElementById(btnId);
+        if (!btn) return;
         const old = btn.textContent;
-        btn.textContent = '✅ 已复制';
-        setTimeout(() => { btn.textContent = old; }, 900);
+        btn.textContent = ok ? '✅ 已复制' : '❌ 复制失败';
+        setTimeout(() => { btn.textContent = old; }, 1100);
+      };
+      const fallbackCopy = () => {
+        try {
+          const tmp = document.createElement('textarea');
+          tmp.value = code;
+          tmp.setAttribute('readonly', '');
+          tmp.style.position = 'fixed';
+          tmp.style.left = '-9999px';
+          document.body.appendChild(tmp);
+          tmp.select();
+          const ok = document.execCommand('copy');
+          document.body.removeChild(tmp);
+          markDone(ok);
+        } catch (_) {
+          markDone(false);
+        }
+      };
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(code).then(() => markDone(true)).catch(fallbackCopy);
+      } else {
+        fallbackCopy();
       }
     }
 

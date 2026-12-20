@@ -64,13 +64,44 @@ import UIKit
                     includeSpringBoard: true
                 )
                 guard let rawNodes = snap["nodes"] as? [[String: Any]] else { continue }
-                for item in rawNodes {
-                    let proc = (item["process"] as? String) ?? ""
-                    guard proc == "SpringBoard" else { continue }
-                    let visible = (item["visible"] as? Bool) ?? true
-                    guard visible else { continue }
+                let sbNodes = rawNodes.filter {
+                    (($0["process"] as? String) ?? "") == "SpringBoard" && (($0["visible"] as? Bool) ?? true)
+                }
+                guard !sbNodes.isEmpty else { continue }
+                // 严格确认存在系统弹窗容器且文案属于相册照片/视频删除语境，杜绝误点卸载 App 或其他系统删除确认框
+                var dialogUids = Set<String>()
+                var byUid: [String: [String: Any]] = [:]
+                var hasMediaDeleteContext = false
+                for n in sbNodes {
+                    let uid = (n["uid"] as? String) ?? ""
+                    if !uid.isEmpty { byUid[uid] = n }
+                    let nType = (n["type"] as? String) ?? ""
+                    if nType == "Alert" || nType == "Sheet" || nType == "ActionSheet" {
+                        if !uid.isEmpty { dialogUids.insert(uid) }
+                    }
+                    let txt = (((n["label"] as? String) ?? "") + " " + ((n["title"] as? String) ?? "")).lowercased()
+                    if txt.contains("照片") || txt.contains("相片") || txt.contains("视频") || txt.contains("影片")
+                        || txt.contains("项目") || txt.contains("photo") || txt.contains("video")
+                        || txt.contains("item") || txt.contains("最近删除") || txt.contains("recently deleted") {
+                        hasMediaDeleteContext = true
+                    }
+                }
+                guard !dialogUids.isEmpty && hasMediaDeleteContext else { continue }
+
+                func isInsideDialog(_ node: [String: Any]) -> Bool {
+                    var parent = (node["parentUid"] as? String) ?? ""
+                    var hops = 0
+                    while !parent.isEmpty && hops < 12 {
+                        if dialogUids.contains(parent) { return true }
+                        parent = (byUid[parent]?["parentUid"] as? String) ?? ""
+                        hops += 1
+                    }
+                    return false
+                }
+
+                for item in sbNodes {
                     let nType = (item["type"] as? String) ?? ""
-                    guard nType == "Button" else { continue }
+                    guard nType == "Button", isInsideDialog(item) else { continue }
 
                     let label = ((item["label"] as? String) ?? (item["title"] as? String) ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)

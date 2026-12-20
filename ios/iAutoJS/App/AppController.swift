@@ -37,6 +37,7 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
     private var loopTimer: DispatchSourceTimer?
     private var dailyScheduleTimer: DispatchSourceTimer?
     private var lastTriggeredScheduleSlot: String = ""
+    private var lastAutoReactivateUptime: TimeInterval = 0
     private let stateLock = NSLock()
     private let debugDirLock = NSLock()
     private var pendingReadyRunToken: UUID?
@@ -337,6 +338,10 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
 
         debugDirLock.lock()
         defer { debugDirLock.unlock() }
+        // 若正在运行任务且未先停止，严禁提前删除旧工程图片模板目录
+        if jsRuntime.isRunning {
+            return (false, "已有脚本正在运行，请先停止后再热推工程")
+        }
         // 支持图片哈希缓存免重传增量热推：跨工程切换 (A->B->A) 时强制清理旧工程图片防止漏图
         let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let debugPkgDir = cachesDir.appendingPathComponent("iauto_dev_debug", isDirectory: true)
@@ -430,7 +435,9 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
     }
 
     func stopAllExecution() {
+        stateLock.lock()
         pendingReadyRunToken = nil
+        stateLock.unlock()
         stopLoopTimerOnly()
         cloudAgent.resumeHumanIntervention(approved: false)
         jsRuntime.stop()
@@ -689,22 +696,51 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         LogStore.shared.info("正在执行 XCTRunnerDaemonSession 握手...")
         let result = SelfRunnerBridge.probeDaemonSessionHandshake()
         let ok = (result["ok"] as? Bool) ?? false
+        let hasProxy = (result["hasDaemonProxy"] as? Bool) ?? false
+        let hasAX = (result["axClientAvailable"] as? Bool) ?? false
         let msg = (result["message"] as? String) ?? ""
-        if ok {
+        if ok && (hasProxy || hasAX) {
             SelfRunnerBridge.resetAXSubsystemState()
+            let autoRes = SelfRunnerBridge.enableAutomationMode()
+            let autoOk = (autoRes["ok"] as? Bool) ?? false
             let newDrv = SelfRunnerDriver()
+            newDrv.onAuthorizationLost = { [weak self] in
+                guard let self = self else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                self.stateLock.lock()
+                let elapsed = now - self.lastAutoReactivateUptime
+                let allow = elapsed > 12.0
+                if allow { self.lastAutoReactivateUptime = now }
+                self.stateLock.unlock()
+                DispatchQueue.main.async {
+                    self.driverName = "SelfRunnerDriver (授权已失效，自动重连中)"
+                    self.objectWillChange.send()
+                }
+                LogStore.shared.warn("检测到 testmanagerd 授权失效 (Not authorized)，正在降级驱动状态...")
+                if allow && self.pairingController.hasAnyPairingCredential {
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                        LogStore.shared.info("正在尝试自动重新发起本机自激活续期...")
+                        self?.pairingController.startOnDeviceSelfActivation(silentAuto: true)
+                    }
+                }
+            }
             jsRuntime.driver = newDrv
             DispatchQueue.main.async { self.driverName = newDrv.name }
             keepAliveManager.updateStatusBanner("驱动已激活")
-            LogStore.shared.info("DaemonSession 握手就绪并已激活驱动: \(msg)")
-            _ = SelfRunnerBridge.enableAutomationMode()
+            LogStore.shared.info("DaemonSession 握手就绪并已激活驱动 (proxy=\(hasProxy), ax=\(hasAX), autoMode=\(autoOk)): \(msg)")
             if keepAliveManager.autoStartPiPOnBackground {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
                     self?.keepAliveManager.armAndTryAutoStartPiP(tryImmediateStart: true)
                 }
             }
         } else {
-            LogStore.shared.warn("DaemonSession 探测未通过: \(msg)")
+            let reason = ok ? "DaemonProxy 与 AXClient 均不可用，未切换为已激活态" : msg
+            LogStore.shared.warn("DaemonSession 探测未通过: \(reason)")
+            var failRes = result
+            failRes["ok"] = false
+            failRes["message"] = reason
+            updateLastReport(["action": "daemon_session_probe", "result": failRes])
+            return failRes
         }
         updateLastReport(["action": "daemon_session_probe", "result": result])
         return result

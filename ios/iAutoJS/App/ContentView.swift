@@ -288,9 +288,12 @@ private struct PackageCenterTabView: View {
 
                                         Button(action: {
                                             packageStore.selectedPackageCode = pkg.code
-                                            let (ok, err) = controller.runInstalledPackage(code: pkg.code)
-                                            if !ok, let err = err {
-                                                controller.showToast(message: err, banner: false)
+                                            let code = pkg.code
+                                            DispatchQueue.global(qos: .userInitiated).async {
+                                                let (ok, err) = controller.runInstalledPackage(code: code)
+                                                if !ok, let err = err {
+                                                    controller.showToast(message: err, banner: false, durationMs: 3200)
+                                                }
                                             }
                                         }) {
                                             Text("▶ 启动")
@@ -374,7 +377,7 @@ private struct PackageCenterTabView: View {
                     }
                 }
             }
-            .navigationTitle("iAutoJS v0.7.0")
+            .navigationTitle("iAutoJS v\((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.8.1")")
             .onAppear {
                 if codeInput.isEmpty {
                     codeInput = packageStore.lastInputCode
@@ -390,6 +393,10 @@ private struct PackageCenterTabView: View {
         }
         if case .activating(let step) = pairing.phase {
             return "自动激活中: \(step)"
+        }
+        if case .failed(let err) = pairing.phase {
+            let shortErr = err.count > 36 ? String(err.prefix(36)) + "..." : err
+            return "激活失败: \(shortErr)"
         }
         if pairing.hasAnyPairingCredential {
             return "驱动待激活 (已存本机凭证)"

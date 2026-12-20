@@ -2141,6 +2141,19 @@ final class JSRuntime: ObservableObject {
         }
         context.setObject(logLevelBlock, forKeyedSubscript: "__logLevel" as NSString)
 
+        let logErrorBlock: @convention(block) () -> Void = { [weak session] in
+            if session?.throwCancelledIfNeeded() == true { return }
+            let msg = JSArgs.string(at: 0)
+            LogStore.shared.error(msg)
+        }
+        context.setObject(logErrorBlock, forKeyedSubscript: "__logError" as NSString)
+
+        let suppressVolStopBlock: @convention(block) () -> Void = { [weak self] in
+            let sec = JSArgs.double(at: 0, default: 2.5)
+            self?.keepAliveManager?.suppressVolumeEmergencyStop(seconds: sec)
+        }
+        context.setObject(suppressVolStopBlock, forKeyedSubscript: "__suppressVolumeEmergencyStop" as NSString)
+
         let sleepBlock: @convention(block) (Int) -> Void = { [weak session] ms in
             guard let session = session else { return }
             session.interruptibleSleep(ms: ms)

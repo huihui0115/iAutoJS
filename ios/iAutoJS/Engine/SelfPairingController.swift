@@ -586,6 +586,7 @@ final class SelfPairingController: ObservableObject {
     }
 
     private func runRpSelfActivationCandidates(_ candidates: [(String, UInt16, UInt32)], silentAuto: Bool) {
+        resetAuthorizedProbeResult()
         let pairPath = Self.rpPairingFilePath
         let pid = UInt32(SelfRunnerBridge.currentProcessID())
         let major = UInt8(clamping: DeviceMetricsCache.shared.snapshot.iosMajorVersion)
@@ -683,7 +684,7 @@ final class SelfPairingController: ObservableObject {
                     }
                     if BuiltinLoopbackTunnel.shared.autoDisconnectAfterActivate {
                         BuiltinLoopbackTunnel.shared.disconnect(tunMgr)
-                        LogStore.shared.info("单包内置瞬时回环已自动关闭释放，不影响外部代理 VPN 使用")
+                        LogStore.shared.info("单包内置瞬时回环已断开释放（注：若之前开着第三方代理 VPN，请在脚本开头调用 vpnOn() 恢复）")
                     }
                 } else {
                     LogStore.shared.warn("内置回环未启动: \(tunMsg)")
@@ -691,10 +692,11 @@ final class SelfPairingController: ObservableObject {
             }
 
             Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
+            let (probeOk, probeErr) = self.consumeAuthorizedProbeResult()
 
             DispatchQueue.main.async {
                 self.releaseBusy()
-                if finalRc == 0 {
+                if finalRc == 0 && probeOk {
                     if hitPort > 0 {
                         UserDefaults.standard.set(Int(hitPort), forKey: Self.cachedRpPortKey)
                     }
@@ -703,9 +705,14 @@ final class SelfPairingController: ObservableObject {
                     self.phase = .activated(msg)
                 } else {
                     let hint = self.relayHostIP.isEmpty
-                        ? "请电脑插线运行一次新版激活器(自动开启9101无线反射)，或手机开启 StosVPN(10.7.0.1) 单机回环"
-                        : "请确认电脑端激活器/服务器(\(self.relayHostIP):\(self.relayPort))在线且同Wi-Fi，或户外开启 StosVPN(10.7.0.1)"
-                    let raw = finalErr.isEmpty ? "code=\(finalRc)" : finalErr
+                        ? "请电脑插线运行一次新版激活器(自动开启9101无线反射)，或确保已授权单包内置回环"
+                        : "请确认电脑端激活器/服务器(\(self.relayHostIP):\(self.relayPort))在线且同Wi-Fi，或重试单包内置回环"
+                    let raw: String
+                    if finalRc == 0 && !probeOk {
+                        raw = "PID 授权已通过，但驱动握手未就绪: \(probeErr)"
+                    } else {
+                        raw = finalErr.isEmpty ? "code=\(finalRc)" : finalErr
+                    }
                     let msg = "\(raw)（提示：iOS 17.4~27 禁止普通网卡自连，\(hint)）"
                     if !silentAuto {
                         LogStore.shared.error("本机自激活失败: \(msg)")
@@ -720,6 +727,7 @@ final class SelfPairingController: ObservableObject {
     }
 
     private func runLockdownSelfActivation(silentAuto: Bool = false) {
+        resetAuthorizedProbeResult()
         let pairPath = Self.lockdownPairingFilePath
         let pid = UInt32(SelfRunnerBridge.currentProcessID())
         let major = UInt8(clamping: DeviceMetricsCache.shared.snapshot.iosMajorVersion)
@@ -799,15 +807,21 @@ final class SelfPairingController: ObservableObject {
                 }
             }
             Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
+            let (probeOk, probeErr) = self.consumeAuthorizedProbeResult()
 
             DispatchQueue.main.async {
                 self.releaseBusy()
-                if finalRc == 0 {
+                if finalRc == 0 && probeOk {
                     let msg = "本机自动激活成功 (Session:\(finalUuid.prefix(8)))"
                     LogStore.shared.info(msg)
                     self.phase = .activated(msg)
                 } else {
-                    let msg = finalErr.isEmpty ? "Lockdown 自激活失败" : finalErr
+                    let msg: String
+                    if finalRc == 0 && !probeOk {
+                        msg = "Lockdown PID 授权通过，但驱动握手未就绪: \(probeErr)"
+                    } else {
+                        msg = finalErr.isEmpty ? "Lockdown 自激活失败" : finalErr
+                    }
                     if !silentAuto {
                         LogStore.shared.error(msg)
                         self.phase = .failed(msg)
@@ -847,11 +861,42 @@ final class SelfPairingController: ObservableObject {
         )
     }
 
-    /// 在 Rust testmanagerd DTX 会话存活期间同步执行进程内 dlopen 与 DaemonSession 握手
+    private let probeResultLock = NSLock()
+    private var lastAuthorizedProbeOK = false
+    private var lastAuthorizedProbeErr = ""
+
+    /// 在 Rust testmanagerd DTX 会话存活期间同步执行进程内 dlopen 与 DaemonSession 握手，并记录真实成败
     fileprivate func handleAuthorizedInProcess(sessionUUID: String) {
         LogStore.shared.info("testmanagerd 已授权本机 PID！立即在进程内执行 XCTest 加载与握手 (UUID=\(sessionUUID))...")
-        _ = appController?.runXCTestLoadProbe(sessionUUID: sessionUUID)
-        _ = appController?.runDaemonSessionProbe()
+        let loadRes = appController?.runXCTestLoadProbe(sessionUUID: sessionUUID) ?? [:]
+        let loadOk = (loadRes["ok"] as? Bool) ?? false
+        let sessRes = loadOk ? (appController?.runDaemonSessionProbe() ?? [:]) : [:]
+        let sessOk = (sessRes["ok"] as? Bool) ?? false
+        let errMsg: String
+        if !loadOk {
+            errMsg = (loadRes["message"] as? String) ?? "XCTest 框架加载失败"
+        } else if !sessOk {
+            errMsg = (sessRes["message"] as? String) ?? "DaemonSession 握手未通过"
+        } else {
+            errMsg = ""
+        }
+        probeResultLock.lock()
+        lastAuthorizedProbeOK = loadOk && sessOk
+        lastAuthorizedProbeErr = errMsg
+        probeResultLock.unlock()
+    }
+
+    private func consumeAuthorizedProbeResult() -> (Bool, String) {
+        probeResultLock.lock()
+        defer { probeResultLock.unlock() }
+        return (lastAuthorizedProbeOK, lastAuthorizedProbeErr)
+    }
+
+    private func resetAuthorizedProbeResult() {
+        probeResultLock.lock()
+        lastAuthorizedProbeOK = false
+        lastAuthorizedProbeErr = ""
+        probeResultLock.unlock()
     }
 
     private func stopBonjourAdvertising() {

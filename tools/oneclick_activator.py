@@ -439,19 +439,55 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
             finally:
                 await provider_conn.close()
 
-        print("[6/6] 已断开电脑 DTX 控制通道，正在验证【拔线脱机态】原生节点树抓取...")
-        time.sleep(0.6)
-        offline = http_json(local_port, "GET", "/api/nodes?maxDepth=24&maxNodes=400", timeout=20)
-        if not offline.get("ok"):
-            # 首次可能需要开启系统自动化模式开关
-            http_json(local_port, "POST", "/api/probe/enable-automation", timeout=30)
-            offline = http_json(local_port, "GET", "/api/nodes?maxDepth=24&maxNodes=400", timeout=20)
+        print("[6/6] 已断开电脑 DTX 控制通道，正在验证【拔线脱机态】节点树与真机截屏闭环...")
+        time.sleep(0.8)
+        offline = {}
+        for attempt in range(2):
+            try:
+                offline = http_json(local_port, "GET", "/api/nodes?maxDepth=24&maxNodes=400", timeout=20)
+                if offline.get("ok"):
+                    break
+            except Exception as exc:
+                offline = {"ok": False, "error": str(exc)}
+            if attempt == 0:
+                try:
+                    http_json(local_port, "POST", "/api/probe/enable-automation", timeout=30)
+                except Exception:
+                    pass
+                time.sleep(0.6)
 
-        cnt = offline.get("nodeCount", 0)
+        if not offline.get("ok"):
+            raise RuntimeError(f"脱机态原生节点树验收失败: {offline.get('error') or offline.get('message') or offline}")
+
+        cnt = int(offline.get("nodeCount", 0))
         cost = offline.get("costMs", 0)
+        if cnt <= 0:
+            raise RuntimeError("脱机态原生节点树返回 0 个节点，驱动可能未真正就绪")
         print(f"      ✓ 脱机态原生节点树实测成功：{cnt} 个节点，耗时仅 {cost} ms！")
+
+        # 同步验收真机截屏接口（防假绿灯：必须拿到真实 JPEG 数据）
+        shot_ok = False
+        shot_err = ""
+        for _ in range(2):
+            try:
+                req = urllib.request.Request(f"http://127.0.0.1:{local_port}/api/screenshot?q=0.4", method="GET")
+                with _DIRECT_HTTP_OPENER.open(req, timeout=15) as resp:
+                    raw_img = resp.read()
+                    if resp.status == 200 and len(raw_img) > 1000 and raw_img[:2] == b"\xff\xd8":
+                        print(f"      ✓ 脱机态真机截屏实测成功：{len(raw_img)} 字节 JPEG！")
+                        shot_ok = True
+                        break
+                    shot_err = f"返回异常图像 data={len(raw_img)}"
+            except urllib.error.HTTPError as he:
+                shot_err = f"HTTP {he.code}: {he.read().decode('utf-8', 'ignore')[:180]}"
+            except Exception as exc:
+                shot_err = str(exc)
+            time.sleep(0.8)
+        if not shot_ok:
+            raise RuntimeError(f"脱机态真机截屏验收未通过: {shot_err}")
+
         print("\n========================================================")
-        print(" 🎉 激活圆满成功！现在你可以直接【拔掉 USB 数据线】脱机运行脚本！")
+        print(" 🎉 激活与双项脱机验收圆满成功！现在可以【拔掉 USB 数据线】脱机运行脚本！")
         if wifi_ip and wifi_ip != "127.0.0.1":
             print(f" 💻 局域网可视化 Web Studio : http://{wifi_ip}:8900")
         print(f" 🔌 USB 免局域网 Web Studio : http://127.0.0.1:{local_port}")

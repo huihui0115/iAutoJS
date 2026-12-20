@@ -64,6 +64,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 重置无障碍子系统加载缓存（testmanagerd 重连或授权恢复后调用自愈）
 + (void)resetAXSubsystemState;
 
+/// 消费并重置运行期检测到的 “Not authorized” 授权失效标志（供 Swift 层自动降级并重激活）
++ (BOOL)consumeAuthorizationLostFlag;
+
 /// 获取最近一次截屏失败的详细诊断原因（供 HTTP 503 返回清晰错误）
 + (NSString *)lastScreenshotErrorMessage;
 

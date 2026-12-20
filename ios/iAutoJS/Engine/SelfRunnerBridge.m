@@ -30,6 +30,7 @@ static const NSUInteger kMaxCachedAXElements = 3200;
 static NSString *sLastForegroundSummary = @"";
 static NSString *sLastScreenshotError = @"";
 static BOOL sAXSubsystemLoaded = NO;
+static BOOL sAuthorizationLostFlag = NO;
 static NSDictionary<NSString *, id> *sCachedForegroundInfo = nil;
 static CFAbsoluteTime sCachedForegroundInfoTime = 0;
 
@@ -1017,12 +1018,37 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
 + (void)resetAXSubsystemState {
     [self ensureAXCacheInitialized];
-    [sAXElementCacheLock lock];
+    [sXCTestDriverLock lock];
     sAXSubsystemLoaded = NO;
+    [sXCTestDriverLock unlock];
+    [sAXElementCacheLock lock];
     sCachedForegroundInfo = nil;
     sCachedForegroundInfoTime = 0;
     sLastScreenshotError = @"";
+    sAuthorizationLostFlag = NO;
     [sAXElementCacheLock unlock];
+}
+
++ (void)checkAndMarkAuthorizationLost:(nullable NSString *)errorText {
+    if (errorText.length == 0) { return; }
+    NSString *lower = [errorText lowercaseString];
+    if ([lower containsString:@"not authorized"] || [lower containsString:@"not permitted for ui testing"]) {
+        [sXCTestDriverLock lock];
+        sAXSubsystemLoaded = NO;
+        [sXCTestDriverLock unlock];
+        [sAXElementCacheLock lock];
+        sAuthorizationLostFlag = YES;
+        [sAXElementCacheLock unlock];
+    }
+}
+
++ (BOOL)consumeAuthorizationLostFlag {
+    [self ensureAXCacheInitialized];
+    [sAXElementCacheLock lock];
+    BOOL lost = sAuthorizationLostFlag;
+    sAuthorizationLostFlag = NO;
+    [sAXElementCacheLock unlock];
+    return lost;
 }
 
 + (NSString *)lastScreenshotErrorMessage {
@@ -1175,7 +1201,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 axClient, snapSel, axElem, attrs, params, &err
             );
             if (err != nil) {
-                [errors addObject:err.localizedDescription ?: [err description]];
+                NSString *errDesc = err.localizedDescription ?: [err description];
+                [errors addObject:errDesc];
+                [self checkAndMarkAuthorizationLost:errDesc];
             }
             if (snapshot != nil) {
                 NSString *procName = isSpringBoardElem
@@ -1470,29 +1498,57 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                     };
                     ((void (*)(id, SEL, id, id))objc_msgSend)(evSynth, sessSynthSel, record, completionSafe);
                 }
-                if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitTimeout * NSEC_PER_SEC))) == 0 && cbOk) {
-                    *errorOut = @"";
-                    return YES;
+                long evWait = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitTimeout * NSEC_PER_SEC)));
+                if (evWait == 0) {
+                    if (cbOk) {
+                        *errorOut = @"";
+                        return YES;
+                    }
+                    if (cbErr.length > 0) {
+                        *errorOut = cbErr;
+                        [self checkAndMarkAuthorizationLost:cbErr];
+                    }
+                } else {
+                    // 超时直接返回，严禁穿透回退路径导致同一手势双发
+                    *errorOut = @"eventSynthesizer synthesizeEvent:completion: 等待超时";
+                    return NO;
                 }
-                if (cbErr.length > 0) { *errorOut = cbErr; }
             }
         }
 
-        // 回退路径 2：经由 XCTRunnerDaemonSession.synthesizeEvent:completion:
+        // 回退路径 2：经由 XCTRunnerDaemonSession.synthesizeEvent:completion:（自适应参数签名）
         id session = [self sharedDaemonSession];
         if (session != nil && [session respondsToSelector:sessSynthSel]) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             __block BOOL callbackOk = NO;
             __block NSString *callbackErr = @"";
-            void (^completion)(NSError * _Nullable) = ^(NSError * _Nullable err) {
-                callbackOk = (err == nil);
-                callbackErr = err ? (err.localizedDescription ?: [err description]) : @"";
-                dispatch_semaphore_signal(sem);
-            };
-            ((void (*)(id, SEL, id, id))objc_msgSend)(session, sessSynthSel, record, completion);
+            NSInteger sArgCnt = [self expectedCompletionBlockArgCountForTarget:session selector:sessSynthSel];
+            if (sArgCnt == 2) {
+                void (^completion2)(BOOL, NSError * _Nullable) = ^(BOOL res, NSError * _Nullable err) {
+                    callbackOk = res && (err == nil);
+                    callbackErr = err ? (err.localizedDescription ?: [err description]) : @"";
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, id))objc_msgSend)(session, sessSynthSel, record, completion2);
+            } else if (sArgCnt == 1) {
+                void (^completion1)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+                    callbackOk = (err == nil);
+                    callbackErr = err ? (err.localizedDescription ?: [err description]) : @"";
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, id))objc_msgSend)(session, sessSynthSel, record, completion1);
+            } else {
+                void (^completionSafe)(uintptr_t) = ^(uintptr_t a1) {
+                    callbackOk = (a1 == 0 || a1 == 1);
+                    callbackErr = callbackOk ? @"" : @"DaemonSession 返回非成功状态";
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, id))objc_msgSend)(session, sessSynthSel, record, completionSafe);
+            }
             long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitTimeout * NSEC_PER_SEC)));
             if (waitRes == 0) {
                 *errorOut = callbackErr;
+                [self checkAndMarkAuthorizationLost:callbackErr];
                 return callbackOk;
             }
             *errorOut = @"synthesizeEvent:completion: 等待超时";
@@ -1827,6 +1883,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             }
             long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)));
             if (waited == 0) {
+                [self checkAndMarkAuthorizationLost:replyErr];
                 return @{ @"ok": @(replyOk), @"nodeUID": nodeUID, @"via": @"DaemonSession", @"error": replyErr };
             }
         }
@@ -1948,11 +2005,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     } @catch (NSException *exc) {
         NSString *reason = exc.reason ?: exc.name ?: @"未知截屏异常";
         [self setLastScreenshotErrorMessage:[NSString stringWithFormat:@"截屏异常: %@", reason]];
-        if ([[reason lowercaseString] containsString:@"not authorized"]) {
-            [sAXElementCacheLock lock];
-            sAXSubsystemLoaded = NO;
-            [sAXElementCacheLock unlock];
-        }
+        [self checkAndMarkAuthorizationLost:reason];
         return nil;
     } @finally {
         [sXCTestDriverLock unlock];
@@ -2073,6 +2126,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 [sAXElementCacheLock lock];
                 sLastForegroundSummary = bundleID;
                 [sAXElementCacheLock unlock];
+            } else {
+                [self checkAndMarkAuthorizationLost:errMsg];
             }
             return @{ @"ok": @(ok), @"bundleID": bundleID, @"error": errMsg };
         }
@@ -2102,6 +2157,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     [self ensureAXCacheInitialized];
     [self invalidateForegroundInfoMicroCache];
     [sXCTestDriverLock lock];
+    __block BOOL lockHeld = YES;
     @try {
         id session = [self sharedDaemonSession];
         SEL sessTermSel = NSSelectorFromString(@"terminateApplicationWithBundleID:pid:completion:");
@@ -2141,7 +2197,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         SEL termSel = NSSelectorFromString(@"terminate");
         if (xcAppCls != Nil && [xcAppCls instancesRespondToSelector:initBidSel] && [xcAppCls instancesRespondToSelector:termSel]) {
             [sXCTestDriverLock unlock];
-            __block BOOL lockReacquired = NO;
+            lockHeld = NO;
             __block BOOL termDone = NO;
             void (^runOnMain)(void) = ^{
                 @try {
@@ -2163,8 +2219,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 dispatch_semaphore_wait(mainSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)));
             }
             [sXCTestDriverLock lock];
-            lockReacquired = YES;
-            (void)lockReacquired;
+            lockHeld = YES;
             if (termDone) {
                 return @{ @"ok": @YES, @"bundleID": bundleID, @"via": @"XCUIApplication" };
             }
@@ -2174,7 +2229,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
     } @finally {
-        [sXCTestDriverLock unlock];
+        if (lockHeld) {
+            [sXCTestDriverLock unlock];
+        }
     }
 }
 
@@ -2196,6 +2253,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     [self ensureAXCacheInitialized];
     [self invalidateForegroundInfoMicroCache];
     [sXCTestDriverLock lock];
+    __block BOOL lockHeld = YES;
     @try {
         id session = [self sharedDaemonSession];
         SEL openSel = NSSelectorFromString(@"openDefaultApplicationForURL:completion:");
@@ -2216,9 +2274,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 };
                 ((void (*)(id, SEL, id, id))objc_msgSend)(session, openSel, url, completion1);
             } else {
-                // 单寄存器安全判定（绝不读 x2 脏寄存器）
+                // 未知签名时同时兼容 (NSError * == nil) 与 (BOOL == YES)，防止把成功误判失败导致重复拉起三次
                 void (^completionSafe)(uintptr_t) = ^(uintptr_t a1) {
-                    ok = (a1 == 1);
+                    ok = (a1 == 0 || a1 == 1);
                     dispatch_semaphore_signal(sem);
                 };
                 ((void (*)(id, SEL, id, id))objc_msgSend)(session, openSel, url, completionSafe);
@@ -2243,23 +2301,32 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             }
         }
 
-        // 3. 兜底走 UIApplication.openURL（先释放驱动锁再切主线程，彻底消灭死锁风险）
+        // 3. 兜底走 UIApplication.openURL（先释放驱动锁再处理主线程，消除主线程自死锁风险）
         [sXCTestDriverLock unlock];
+        lockHeld = NO;
         __block BOOL uiOpened = NO;
-        dispatch_semaphore_t uiSem = dispatch_semaphore_create(0);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
-                uiOpened = success;
-                dispatch_semaphore_signal(uiSem);
-            }];
-        });
-        dispatch_semaphore_wait(uiSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)));
+        if ([NSThread isMainThread]) {
+            [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+            uiOpened = YES;
+        } else {
+            dispatch_semaphore_t uiSem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
+                    uiOpened = success;
+                    dispatch_semaphore_signal(uiSem);
+                }];
+            });
+            dispatch_semaphore_wait(uiSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)));
+        }
         [sXCTestDriverLock lock];
+        lockHeld = YES;
         return @{ @"ok": @(uiOpened), @"url": urlString, @"via": @"UIApplication" };
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
     } @finally {
-        [sXCTestDriverLock unlock];
+        if (lockHeld) {
+            [sXCTestDriverLock unlock];
+        }
     }
 }
 

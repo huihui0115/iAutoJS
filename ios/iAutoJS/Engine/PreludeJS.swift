@@ -86,7 +86,8 @@ enum PreludeJS {
       throw new TypeError("setTimeout expects a function callback");
     }
     const id = __nextTimerId++;
-    const waitMs = Math.max(0, Number(delayMs || 0));
+    const rawWait = Number(delayMs);
+    const waitMs = Number.isFinite(rawWait) ? Math.max(0, rawWait) : 0;
     const extraArgs = Array.prototype.slice.call(arguments, 2);
     __timerQueue.push({
       id: id,
@@ -104,7 +105,8 @@ enum PreludeJS {
       throw new TypeError("setInterval expects a function callback");
     }
     const id = __nextTimerId++;
-    const gap = Math.max(10, Number(intervalMs || 10));
+    const rawGap = Number(intervalMs);
+    const gap = Number.isFinite(rawGap) ? Math.max(10, rawGap) : 10;
     const extraArgs = Array.prototype.slice.call(arguments, 2);
     __timerQueue.push({
       id: id,
@@ -267,9 +269,19 @@ enum PreludeJS {
     return (typeof __keepScreenOn === "function") ? __keepScreenOn(enabled === undefined ? true : Boolean(enabled)) : false;
   }
   function muteDevice() {
-    for (let i = 0; i < 16 && !isStopped(); i++) {
-      gesture.pressKey("volumeDown");
-      sleep(45);
+    // 先打开音量急停静默窗口，防止连按音量减误触发“双击音量键急停”导致脚本自停
+    if (typeof __suppressVolumeEmergencyStop === "function") {
+      __suppressVolumeEmergencyStop(3.0);
+    }
+    try {
+      for (let i = 0; i < 16 && !isStopped(); i++) {
+        gesture.pressKey("volumeDown");
+        sleep(45);
+      }
+    } finally {
+      if (typeof __suppressVolumeEmergencyStop === "function") {
+        __suppressVolumeEmergencyStop(1.2);
+      }
     }
     return true;
   }
@@ -2073,6 +2085,7 @@ enum PreludeJS {
     };
   }
 
+  let __lastPoppedCloudPool = "";
   const cloud = {
     config: function () { return (typeof __cloudGetConfig === "function") ? (__cloudGetConfig() || {}) : {}; },
     report: function (eventName, payload) {
@@ -2098,28 +2111,47 @@ enum PreludeJS {
       if (!resp || !resp.ok || !resp.body) return null;
       try {
         const parsed = JSON.parse(resp.body);
-        return (parsed && parsed.ok && parsed.item !== undefined) ? parsed.item : null;
+        if (parsed && parsed.ok && parsed.item !== undefined && parsed.item !== null) {
+          __lastPoppedCloudPool = pool;
+          return parsed.item;
+        }
+        return null;
       } catch (_) {
         return null;
       }
     },
     /**
-     * 向 :9100 云控服务器中央结果池提交 1 条采集线索或养号战报（服务器自动汇总生成 Excel 可直开的 CSV 总表）
+     * 向 :9100 云控服务器中央结果池提交 1 条采集线索或养号战报（自动透传 sourcePool 注销原号池租约）
      */
-    pushResult: function (poolName, rowData, serverUrl) {
+    pushResult: function (poolName, rowData, serverUrl, sourcePool) {
       const pool = String(poolName || "results").trim();
       const ctx = __resolveCloudHttpTarget(serverUrl);
       if (!ctx.base) return false;
-      const resp = http.postJSON(ctx.base + "/api/pool/push", {
+      const resolvedSourcePool = String(
+        sourcePool !== undefined && sourcePool !== null && String(sourcePool).trim() !== ""
+          ? sourcePool
+          : __lastPoppedCloudPool
+      ).trim();
+      const payload = {
         pool: pool,
         deviceId: ctx.deviceId,
         alias: ctx.alias,
         data: rowData
-      }, ctx.headers, 8000);
+      };
+      if (resolvedSourcePool) {
+        payload.sourcePool = resolvedSourcePool;
+      }
+      const resp = http.postJSON(ctx.base + "/api/pool/push", payload, ctx.headers, 8000);
       if (!resp || !resp.ok || !resp.body) return false;
       try {
         const parsed = JSON.parse(resp.body);
-        return Boolean(parsed && parsed.ok);
+        if (parsed && parsed.ok) {
+          if (resolvedSourcePool && resolvedSourcePool === __lastPoppedCloudPool) {
+            __lastPoppedCloudPool = "";
+          }
+          return true;
+        }
+        return false;
       } catch (_) {
         return false;
       }
