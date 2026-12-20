@@ -1828,17 +1828,16 @@ enum VisionEngine {
     /// 内存级截取当前帧并锁入当前线程帧缓存（供单帧多次比色/找色/找图/裁切零重复截屏）
     static func captureFrameSnapshot(saveRelPath: String? = nil) -> [String: Any] {
         autoreleasepool {
-            guard let uiImg = captureScreenshotForVision() else {
+            guard let (cgImg, mapper) = captureScreenCGImage(bypassCache: false) else {
                 return ["ok": false, "error": "截屏失败（可能未激活或锁屏）"]
             }
-            let mapper = CoordinateMapper.current()
             var result: [String: Any] = [
                 "ok": true,
                 "width": mapper.screenWidthPt,
                 "height": mapper.screenHeightPt,
                 "scale": mapper.scale,
-                "pixelWidth": uiImg.cgImage?.width ?? mapper.pixelWidth,
-                "pixelHeight": uiImg.cgImage?.height ?? mapper.pixelHeight
+                "pixelWidth": cgImg.width,
+                "pixelHeight": cgImg.height
             ]
             if let rel = saveRelPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rel.isEmpty {
                 let saveRes = saveScreenshot(relativePath: rel, regionPt: nil, quality: 0.92)
@@ -1859,29 +1858,30 @@ enum VisionEngine {
             guard regionPt.width >= 1, regionPt.height >= 1 else {
                 return ["ok": false, "error": "裁切宽高必须 >= 1"]
             }
-            let sourceImg: UIImage?
+            let cgImg: CGImage
             let effectiveScale: Double
             if let raw = sourcePath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                guard let url = resolveTemplateFileURL(raw) ?? JSFileSystemBridge.resolveSafeDataURL(raw),
+                guard let url = AccelerateTemplateMatcher.resolveTemplateFileURL(raw) ?? JSFileSystemBridge.resolveSafeDataURL(raw),
                       let data = try? Data(contentsOf: url),
-                      let loaded = UIImage(data: data) else {
+                      let loaded = UIImage(data: data),
+                      let loadedCG = loaded.cgImage else {
                     return ["ok": false, "error": "未找到源图片: \(raw)"]
                 }
-                sourceImg = loaded
+                cgImg = loadedCG
                 effectiveScale = 1.0
             } else {
-                sourceImg = captureScreenshotForVision()
-                effectiveScale = CoordinateMapper.current().scale
-            }
-            guard let img = sourceImg, let cg = img.cgImage else {
-                return ["ok": false, "error": "无法获取图像帧数据"]
+                guard let (capturedCG, mapper) = captureScreenCGImage(bypassCache: false) else {
+                    return ["ok": false, "error": "无法获取图像帧数据"]
+                }
+                cgImg = capturedCG
+                effectiveScale = mapper.scale
             }
             let pxX = max(0, Int((regionPt.x * effectiveScale).rounded()))
             let pxY = max(0, Int((regionPt.y * effectiveScale).rounded()))
-            let pxW = min(cg.width - pxX, max(1, Int((regionPt.width * effectiveScale).rounded())))
-            let pxH = min(cg.height - pxY, max(1, Int((regionPt.height * effectiveScale).rounded())))
+            let pxW = min(cgImg.width - pxX, max(1, Int((regionPt.width * effectiveScale).rounded())))
+            let pxH = min(cgImg.height - pxY, max(1, Int((regionPt.height * effectiveScale).rounded())))
             guard pxW >= 1, pxH >= 1,
-                  let cropped = cg.cropping(to: CGRect(x: pxX, y: pxY, width: pxW, height: pxH)),
+                  let cropped = cgImg.cropping(to: CGRect(x: pxX, y: pxY, width: pxW, height: pxH)),
                   let pngData = UIImage(cgImage: cropped).pngData() else {
                 return ["ok": false, "error": "裁切区域超出图片边界或编码失败"]
             }
