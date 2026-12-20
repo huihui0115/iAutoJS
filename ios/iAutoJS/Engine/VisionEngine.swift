@@ -1823,6 +1823,8 @@ enum VisionEngine {
 
     // MARK: - 原生高清二维码生成 (generateQRCode) 与拼图滑块验证码缺口高速定位 (detectSliderGap)
 
+    private static let sharedQRCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
     static func generateQRCode(
         text: String,
         saveRelPath: String? = nil,
@@ -1848,8 +1850,7 @@ enum VisionEngine {
             let scaleX = CGFloat(targetSize) / extent.width
             let scaleY = CGFloat(targetSize) / extent.height
             let transformed = outputCI.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
-            let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
-            guard let cgImg = ciCtx.createCGImage(transformed, from: transformed.extent),
+            guard let cgImg = Self.sharedQRCIContext.createCGImage(transformed, from: transformed.extent),
                   let pngData = UIImage(cgImage: cgImg).pngData() else {
                 return ["ok": false, "error": "编码二维码 PNG 失败"]
             }

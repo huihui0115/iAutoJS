@@ -44,6 +44,7 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
     private var lastDebugProjectCode: String = ""
     private var toastDismissWorkItem: DispatchWorkItem?
     private var notificationAuthRequested = false
+    private var didBecomeActiveObserver: NSObjectProtocol?
     private var cancellables = Set<AnyCancellable>()
 
     override init() {
@@ -80,42 +81,12 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
             self?.showToast(message: "⛔ 已通过双击音量键紧急停止脚本", banner: true, durationMs: 3200)
         }
 
-        // 转发子模块状态变更以驱动顶层视图刷新
-        jsRuntime.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-
-        packageStore.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-
-        cloudAgent.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-
-        pairingController.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-
-        keepAliveManager.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-
-        healthMonitor.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-
+        // 各 Tab 子视图已各自持有独立的 @ObservedObject，此处不再全量级联转发 6 个子对象的 objectWillChange（显著降低 iPhone 7 无效 SwiftUI 重绘与发热）
         refreshDeviceState()
         localServer.start()
 
         // 杀后台重进 App 全自动无感自激活：冷启动 0.8s 首次触发 + 用户点完首次『允许本地网络』系统弹窗切回前台时立即自动触发 + 6s 温和兜底复查
-        NotificationCenter.default.addObserver(
+        didBecomeActiveObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
@@ -138,6 +109,9 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
     deinit {
         loopTimer?.cancel()
         dailyScheduleTimer?.cancel()
+        if let obs = didBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     /// 冷启动检测到本机已有配对凭证时，自动静默执行本机自激活，无需用户再次点激活按钮
@@ -505,8 +479,11 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
             let hhmm = fmtHHMM.string(from: now)
             guard currentSlots.contains(hhmm) else { return }
             let uniqueKey = fmtDayMin.string(from: now)
-            guard self.lastTriggeredScheduleSlot != uniqueKey else { return }
-            self.lastTriggeredScheduleSlot = uniqueKey
+            self.stateLock.lock()
+            let alreadyHit = (self.lastTriggeredScheduleSlot == uniqueKey)
+            if !alreadyHit { self.lastTriggeredScheduleSlot = uniqueKey }
+            self.stateLock.unlock()
+            guard !alreadyHit else { return }
 
             let targetCode = self.packageStore.selectedPackageCode.isEmpty
                 ? (self.packageStore.packagesSnapshot().first?.code ?? "")

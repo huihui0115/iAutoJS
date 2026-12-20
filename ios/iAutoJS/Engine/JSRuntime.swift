@@ -1363,7 +1363,10 @@ struct WatcherRule {
         Self.storeLock.lock()
         defer { Self.storeLock.unlock() }
         let dict = loadNamespaceDictLocked()
-        if let hit = dict[key], !(hit is NSNull) {
+        if let hit = dict[key] {
+            if hit is NSNull {
+                return NSNull()
+            }
             return hit
         }
         // 向下兼容读取早期版本写在 UserDefaults 中的旧键值
@@ -1418,7 +1421,7 @@ struct WatcherRule {
         Self.storeLock.lock()
         defer { Self.storeLock.unlock() }
         let dict = loadNamespaceDictLocked()
-        if let val = dict[key], !(val is NSNull) { return true }
+        if let val = dict[key] { return !(val is NSNull) }
         if namespace == "default", UserDefaults.standard.object(forKey: legacyPrefix + key) != nil {
             return true
         }
@@ -1499,6 +1502,12 @@ struct WatcherRule {
         if let payloadVal = JSArgs.value(at: 1) {
             if payloadVal.isString {
                 jsonData = payloadVal.toString()?.data(using: .utf8)
+            } else if payloadVal.isNull {
+                jsonData = Data("null".utf8)
+            } else if payloadVal.isBoolean {
+                jsonData = Data((payloadVal.toBool() ? "true" : "false").utf8)
+            } else if payloadVal.isNumber, let num = payloadVal.toNumber() {
+                jsonData = Data(num.stringValue.utf8)
             } else if let obj = payloadVal.toObject(), JSONSerialization.isValidJSONObject(obj) {
                 jsonData = try? JSONSerialization.data(withJSONObject: obj, options: [])
             }
@@ -1777,6 +1786,7 @@ struct WatcherRule {
 @objc final class JSThreadsNativeBridge: NSObject, JSThreadsNativeExport {
     private static let idLock = NSLock()
     private static var nextThreadId: Int = 1
+    private static var activeThreadCount: Int = 0
 
     private weak var session: JSExecutionSession?
     private weak var runtime: JSRuntime?
@@ -1794,6 +1804,12 @@ struct WatcherRule {
         guard !trimmed.isEmpty else { return nil }
 
         Self.idLock.lock()
+        if Self.activeThreadCount >= 6 {
+            Self.idLock.unlock()
+            LogStore.shared.warn("threads.start 已达并发上限 (6 线程)，拒绝新建子线程以防 2GB 机型 OOM")
+            return nil
+        }
+        Self.activeThreadCount += 1
         let tid = Self.nextThreadId
         Self.nextThreadId += 1
         Self.idLock.unlock()
@@ -1814,6 +1830,9 @@ struct WatcherRule {
             defer {
                 VisionEngine.bindCurrentThreadPackageImagesDirectory(nil)
                 // 注意：不要在子线程退出时清空全局共享的 VisionEngine / NodeSnapshotCache 微缓存，以免破坏主线程或其他子线程的锁帧快照！
+                Self.idLock.lock()
+                Self.activeThreadCount = max(0, Self.activeThreadCount - 1)
+                Self.idLock.unlock()
                 parentSession?.unregisterChildSession(childSession)
                 handle.markFinished()
             }
@@ -2002,6 +2021,18 @@ final class JSRuntime: ObservableObject {
 
         queue.async { [weak self] in
             guard let self = self else { return }
+            if session.isCancelled {
+                // 若任务在排队启动前就被紧急停止，跳过 VM 初始化与 PreludeJS 加载
+                self.stateLock.lock()
+                self.activeMainSession = nil
+                self.runningFlag = false
+                self.stateLock.unlock()
+                DispatchQueue.main.async {
+                    self.isRunning = false
+                    self.activeScriptName = ""
+                }
+                return
+            }
             var uncaughtError: String?
             VisionEngine.bindCurrentThreadPackageImagesDirectory(session.packageImagesDirectory)
 
@@ -2165,8 +2196,8 @@ final class JSRuntime: ObservableObject {
         }
         context.setObject(stoppedBlock, forKeyedSubscript: "isStopped" as NSString)
 
-        let nodeFactory: @convention(block) () -> JSNodeSelector = { [weak session, weak self] in
-            let activeSession = session ?? JSExecutionSession(runtime: self ?? JSRuntime())
+        let nodeFactory: @convention(block) () -> JSNodeSelector? = { [weak session] in
+            guard let activeSession = session else { return nil }
             return JSNodeSelector(session: activeSession)
         }
         context.setObject(nodeFactory, forKeyedSubscript: "node" as NSString)

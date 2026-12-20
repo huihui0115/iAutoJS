@@ -626,12 +626,15 @@ def _collect_project_assets(folder_path: Path) -> Tuple[Dict[str, Any], Dict[str
             ui_obj = json.loads(ui_cand.read_text(encoding="utf-8-sig"))
             break
 
-    # 收集工程内所有 .js 模块（排除 build / dist / node_modules / .git）
+    # 收集工程内所有业务 .js 模块（排除 build / dist / node_modules / .git 与常见开发配置/测试脚本）
     excluded_roots = {"build", "dist", "node_modules", ".git", ".iauto", ".vscode"}
     modules: Dict[str, str] = {}
     for js_file in sorted(folder.rglob("*.js")):
         rel_parts = js_file.relative_to(folder).parts
         if any(p in excluded_roots for p in rel_parts):
+            continue
+        low_name = js_file.name.lower()
+        if len(rel_parts) == 1 and (low_name.endswith(".config.js") or low_name.endswith(".test.js") or low_name.endswith(".spec.js")):
             continue
         rel_posix = js_file.relative_to(folder).as_posix()
         modules[rel_posix] = js_file.read_text(encoding="utf-8-sig")
@@ -663,8 +666,8 @@ def extract_default_ui_config(ui_obj: Dict[str, Any]) -> Dict[str, Any]:
         for tab in ui_obj["tabs"]:
             if isinstance(tab, dict) and isinstance(tab.get("items"), list):
                 all_items.extend(tab["items"])
-    else:
-        all_items.extend(ui_obj.get("items") or [])
+    if isinstance(ui_obj.get("items"), list) and ui_obj["items"]:
+        all_items.extend(ui_obj["items"])
 
     for item in all_items:
         if not isinstance(item, dict):
@@ -924,7 +927,9 @@ def check_project_folder(folder_path: Path) -> Dict[str, Any]:
                 timeout=8,
             )
             if chk.returncode != 0:
-                errors.append(f"[语法错误] {rel_js}: {(chk.stderr or chk.stdout).strip().splitlines()[0]}")
+                lines_err = (chk.stderr or chk.stdout or "").strip().splitlines()
+                first_err = lines_err[0] if lines_err else f"exit={chk.returncode}"
+                errors.append(f"[语法错误] {rel_js}: {first_err}")
 
         clean = strip_js_comments_safe(content)
 

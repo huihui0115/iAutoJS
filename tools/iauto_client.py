@@ -46,9 +46,15 @@ def load_connection_config() -> Dict[str, Any]:
     return {"mode": "auto", "wifiHost": "", "port": 8900, "usbLocalPort": 18900, "apiToken": ""}
 
 
+def _atomic_write_json_file(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{int(time.time() * 1000)}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
 def save_connection_config(cfg: Dict[str, Any]) -> None:
-    SNAP_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_json_file(CONFIG_FILE, cfg)
 
 
 def _is_local_port_occupied(port: int) -> bool:
@@ -512,10 +518,13 @@ class IAutoClient:
 
     def push_binary_file(self, remote_rel_path: str, raw_bytes: bytes) -> Dict[str, Any]:
         q = urllib.parse.quote(remote_rel_path)
-        res = self.request_json("POST", f"/api/fs/write-raw?path={q}", raw_bytes, timeout=30)
-        if res.get("ok"):
-            return res
-        # 兼容旧版手机端无 /api/fs/write-raw 路由时平滑回退 Base64 接口
+        try:
+            res = self.request_json("POST", f"/api/fs/write-raw?path={q}", raw_bytes, timeout=30)
+            if res.get("ok"):
+                return res
+        except Exception:
+            pass
+        # 兼容旧版手机端无 /api/fs/write-raw 路由（含纯文本 404）时平滑回退 Base64 接口
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         return self.request_json("POST", "/api/fs/write-base64", {"path": remote_rel_path, "base64": b64})
 
@@ -634,12 +643,9 @@ class IAutoClient:
         )
         res = self.run_debug_project(payload, clear_logs_first=clear_logs_first)
         if res.get("ok") and supports_inc:
-            SNAP_DIR.mkdir(parents=True, exist_ok=True)
             cache_all[dev_key] = cur_hashes
             cache_all[f"__last_proj__:{dev_id_key}"] = proj_resolved
-            tmp_cache = DEBUG_IMG_CACHE_FILE.with_suffix(".json.tmp")
-            tmp_cache.write_text(json.dumps(cache_all, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp_cache.replace(DEBUG_IMG_CACHE_FILE)
+            _atomic_write_json_file(DEBUG_IMG_CACHE_FILE, cache_all)
         return res, payload
 
     def install_package_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1045,5 +1051,4 @@ def _merge_and_save_discovered_cache(
         cur["wifi"] = wifi_items
     if usb_items is not None:
         cur["usb"] = usb_items
-    SNAP_DIR.mkdir(parents=True, exist_ok=True)
-    DISCOVERED_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_json_file(DISCOVERED_FILE, cur)

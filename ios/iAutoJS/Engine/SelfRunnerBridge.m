@@ -597,7 +597,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         classStatus[clsName] = @(NSClassFromString(clsName) != Nil);
     }
 
+    BOOL loadOk = (loadedCount > 0) && [classStatus[@"XCTRunnerDaemonSession"] boolValue];
     return @{
+        @"ok": @(loadOk),
         @"pid": @([self currentProcessID]),
         @"sessionUUID": uuid,
         @"envVerified": @(readBack != NULL && strcmp(readBack, uuid.UTF8String) == 0),

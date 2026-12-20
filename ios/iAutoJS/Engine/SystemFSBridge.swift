@@ -496,8 +496,8 @@ import UIKit
                 }
 
                 let writeHandle = try FileHandle(forWritingTo: url)
-                writeHandle.seekToEndOfFile()
-                writeHandle.write(tailBytes)
+                try writeHandle.seekToEnd()
+                try writeHandle.write(contentsOf: tailBytes)
                 try writeHandle.close()
 
                 return try JSCryptoBridge.streamingMD5Hex(of: url)

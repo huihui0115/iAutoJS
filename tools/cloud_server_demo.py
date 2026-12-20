@@ -625,6 +625,7 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
   let wallLeaseTimer = null;
   let activeModalDevId = '';
   let modalFrameTimer = null;
+  let modalLeaseTimer = null;
   let touchDragStart = null;
 
   document.getElementById('inpToken').value = localStorage.getItem('iauto_cloud_token') || '';
@@ -678,7 +679,7 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
     const code = document.getElementById('selPkg').value;
     if (!code) { alert('请先在下拉框选择一个加密脚本包'); return; }
     const ids = getTargetIds();
-    if (!ids.length) { alert('当前无在线手机'); return; }
+    if (!ids.length) return;
     await sendCmd(ids, 'run_package', { packageCode: code, forceUpdate: true });
     setTimeout(refreshState, 400);
   }
@@ -931,6 +932,13 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
     syncActiveModal();
     await sendCmd([devId], 'screen_start', { mode: 'control', leaseSeconds: 60 });
     if (modalFrameTimer) clearInterval(modalFrameTimer);
+    if (modalLeaseTimer) clearInterval(modalLeaseTimer);
+    // 每 25 秒自动续期控屏租约，避免 1 分钟后手机自动停流
+    modalLeaseTimer = setInterval(() => {
+      if (activeModalDevId) {
+        sendCmd([activeModalDevId], 'screen_start', { mode: 'control', leaseSeconds: 60 });
+      }
+    }, 25000);
     modalFrameTimer = setInterval(() => {
       if (!activeModalDevId) return;
       document.getElementById('remoteImg').src = frameUrl(activeModalDevId, Date.now());
@@ -942,6 +950,7 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
     activeModalDevId = '';
     document.getElementById('remoteModal').style.display = 'none';
     if (modalFrameTimer) { clearInterval(modalFrameTimer); modalFrameTimer = null; }
+    if (modalLeaseTimer) { clearInterval(modalLeaseTimer); modalLeaseTimer = null; }
     if (oldId && !wallActive) sendCmd([oldId], 'screen_stop', {});
   }
 
@@ -986,13 +995,27 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
     setTimeout(refreshState, 400);
   }
 
-  // 远程画面鼠标点选与拖拽滑块事件 (自动换算 0.0~1.0 归一化比例坐标适配任意 iPhone 分辨率)
+  // 远程画面鼠标点选与拖拽滑块事件 (严格扣除 object-fit: contain 黑边偏移，防止非 9:16 弹窗偏位)
   const rImg = document.getElementById('remoteImg');
   function imgNormPt(e) {
     const r = rImg.getBoundingClientRect();
+    let boxLeft = r.left, boxTop = r.top, boxW = Math.max(1, r.width), boxH = Math.max(1, r.height);
+    if (rImg.naturalWidth > 0 && rImg.naturalHeight > 0) {
+      const natRatio = rImg.naturalWidth / rImg.naturalHeight;
+      const boxRatio = boxW / boxH;
+      if (natRatio > boxRatio) {
+        const drawnH = boxW / natRatio;
+        boxTop += (boxH - drawnH) * 0.5;
+        boxH = drawnH;
+      } else {
+        const drawnW = boxH * natRatio;
+        boxLeft += (boxW - drawnW) * 0.5;
+        boxW = drawnW;
+      }
+    }
     return {
-      rx: Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width))),
-      ry: Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height))),
+      rx: Math.max(0, Math.min(1, (e.clientX - boxLeft) / Math.max(1, boxW))),
+      ry: Math.max(0, Math.min(1, (e.clientY - boxTop) / Math.max(1, boxH))),
       pxDist: (other) => Math.hypot(e.clientX - other.cx, e.clientY - other.cy),
       cx: e.clientX, cy: e.clientY
     };
@@ -1296,9 +1319,20 @@ async def handle_plain_http(
                             existing = loaded
                     except Exception:
                         pass
+                def _canon_pool_key(raw_val: Any) -> str:
+                    if isinstance(raw_val, (dict, list)):
+                        return json.dumps(raw_val, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    txt = str(raw_val).strip()
+                    if txt.startswith("{") and txt.endswith("}"):
+                        try:
+                            return json.dumps(json.loads(txt), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                        except Exception:
+                            pass
+                    return txt
+
                 dedup = bool(req.get("dedup", True))
-                seen = {str(x) for x in existing} if dedup else set()
-                # 同时对已领取历史去重，避免重复导入已跑过的账号
+                seen = {_canon_pool_key(x) for x in existing} if dedup else set()
+                # 同时对已领取历史去重（统一规范化 JSON 键顺序与空白），避免重复导入已跑过的账号
                 hfile = pdir / f"{pool_name}.history.jsonl"
                 if dedup and hfile.is_file():
                     try:
@@ -1307,10 +1341,8 @@ async def handle_plain_http(
                                 continue
                             hobj = json.loads(hline)
                             hi = hobj.get("item")
-                            if isinstance(hi, (dict, list)):
-                                seen.add(json.dumps(hi, ensure_ascii=False))
-                            elif hi is not None:
-                                seen.add(str(hi))
+                            if hi is not None:
+                                seen.add(_canon_pool_key(hi))
                     except Exception:
                         pass
                 added = 0
@@ -1318,17 +1350,19 @@ async def handle_plain_http(
                     s = str(line).strip()
                     if not s:
                         continue
-                    if dedup and s in seen:
+                    ck = _canon_pool_key(s)
+                    if dedup and ck in seen:
                         continue
                     existing.append(s)
-                    seen.add(s)
+                    seen.add(ck)
                     added += 1
                 _atomic_write_json(qfile, existing)
                 out = {"ok": True, "added": added, "remaining": len(existing)}
             elif act == "clear_queue":
-                qfile = pdir / f"{pool_name}.queue.json"
-                if qfile.is_file():
-                    qfile.unlink()
+                for suffix in (".queue.json", ".leases.json", ".history.jsonl"):
+                    fp = pdir / f"{pool_name}{suffix}"
+                    if fp.is_file():
+                        fp.unlink()
                 out = {"ok": True}
             elif act == "clear_results":
                 rfile = pdir / f"{pool_name}.results.jsonl"
@@ -1346,19 +1380,20 @@ async def handle_plain_http(
         rfile = _pools_dir(packages_dir) / f"{pool_name}.results.jsonl"
         rows: list[Dict[str, Any]] = []
         fieldnames: list[str] = []
-        if rfile.is_file():
-            for line in rfile.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if isinstance(obj, dict):
-                        rows.append(obj)
-                        for k in obj.keys():
-                            if k not in fieldnames:
-                                fieldnames.append(k)
-                except Exception:
-                    pass
+        async with DATA_STORE_LOCK:
+            if rfile.is_file():
+                for line in rfile.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            rows.append(obj)
+                            for k in obj.keys():
+                                if k not in fieldnames:
+                                    fieldnames.append(k)
+                    except Exception:
+                        pass
         sio = io.StringIO()
         if fieldnames:
             writer_csv = csv.DictWriter(sio, fieldnames=fieldnames)
@@ -1588,7 +1623,11 @@ async def handle_client(
 
         ws_key = headers.get("sec-websocket-key")
         if not ws_key:
-            cl = max(0, int(headers.get("content-length", "0") or "0"))
+            try:
+                cl = max(0, int(headers.get("content-length", "0") or "0"))
+            except ValueError:
+                await send_http_response(writer, "400 Bad Request", "application/json; charset=utf-8", b'{"ok":false,"error":"Invalid Content-Length"}')
+                return
             if cl > 4 * 1024 * 1024:
                 await send_http_response(writer, "413 Payload Too Large", "text/plain; charset=utf-8", b"Payload Too Large")
                 return
@@ -1984,6 +2023,16 @@ def ensure_relay_daemon_in_background(relay_port: int = 9101) -> bool:
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
         )
+    popen_kwargs: Dict[str, Any] = dict(
+        cwd=str(PROJECT_ROOT),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creation_flags,
+        close_fds=True,
+    )
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
     try:
         subprocess.Popen(
             [
@@ -1994,12 +2043,7 @@ def ensure_relay_daemon_in_background(relay_port: int = 9101) -> bool:
                 str(relay_port),
                 "--quiet",
             ],
-            cwd=str(PROJECT_ROOT),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creation_flags,
-            close_fds=True,
+            **popen_kwargs,
         )
         for _ in range(12):
             if is_local_port_listening(relay_port):

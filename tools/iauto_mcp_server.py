@@ -8,6 +8,7 @@ iAutoJS v0.7.0 标准 MCP Server (stdio JSON-RPC 2.0)
 
 import atexit
 import json
+import os
 import subprocess
 import sys
 import time
@@ -308,8 +309,15 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
 
     if name == "iauto_activate":
         activator = PROJECT_ROOT / "tools" / "oneclick_activator.py"
+        cmd = [sys.executable, str(activator)]
+        udid = str(args.get("udid", "") or "").strip()
+        if udid:
+            cmd.extend(["--udid", udid])
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
         res = subprocess.run(
-            [sys.executable, str(activator)],
+            cmd,
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -343,6 +351,9 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
 
     if name == "iauto_project_pack":
         folder = _resolve_folder_arg(args.get("folder", ""))
+        chk = check_project_folder(folder)
+        if not chk.get("ok"):
+            return json.dumps({"ok": False, "error": "打包前静态体检未通过", "check": chk}, ensure_ascii=False, indent=2)
         sync_srv = bool(args.get("sync_to_local_server", True))
         return json.dumps(pack_project_folder(folder, sync_to_local_server=sync_srv), ensure_ascii=False, indent=2)
 
@@ -412,12 +423,14 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
             time.sleep(0.5)
             if not client.get_status().get("jsRunning"):
                 break
+        raw_logs = client.get_logs(limit=120)
+        has_error = any(str(x.get("level") or "").upper() == "ERROR" for x in raw_logs)
         logs = [
             f"[{x.get('timestamp')}] [{x.get('level')}] {x.get('message')}"
-            for x in client.get_logs(limit=120)
+            for x in raw_logs
         ]
         return json.dumps(
-            {"started": start_res, "syncedDependencies": synced, "stillRunning": client.get_status().get("jsRunning"), "logs": logs},
+            {"started": start_res, "hasError": has_error, "syncedDependencies": synced, "stillRunning": client.get_status().get("jsRunning"), "logs": logs},
             ensure_ascii=False,
             indent=2,
         )
@@ -434,13 +447,16 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
             time.sleep(0.5)
             if not client.get_status().get("jsRunning"):
                 break
+        raw_logs = client.get_logs(limit=150)
+        has_error = any(str(x.get("level") or "").upper() == "ERROR" for x in raw_logs)
         logs = [
             f"[{x.get('timestamp')}] [{x.get('level')}] {x.get('message')}"
-            for x in client.get_logs(limit=150)
+            for x in raw_logs
         ]
         return json.dumps(
             {
                 "started": start_res,
+                "hasError": has_error,
                 "project": payload.get("project"),
                 "moduleCount": len(payload.get("modules") or {}),
                 "sentImages": len(payload.get("imagesBase64") or {}),

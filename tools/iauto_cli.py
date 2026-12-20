@@ -35,6 +35,7 @@ from iauto_project import (
 
 def cmd_connect(args: argparse.Namespace) -> int:
     cfg = load_connection_config()
+    prev_cfg = dict(cfg)
     target = args.target.strip()
     explicit_tok = getattr(args, "token", "").strip()
     explicit_label = getattr(args, "label", "").strip()
@@ -46,8 +47,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
         cfg["mode"] = "auto"
         cfg["usbUdid"] = ""
         cfg["deviceLabel"] = ""
-        save_connection_config(cfg)
-        print("已切换连接模式为: auto (优先 USB，拔线自动回退局域网 Wi-Fi)")
+        host_hint = ""
+        mode_desc = "auto (优先 USB，拔线自动回退局域网 Wi-Fi)"
     elif low == "usb" or low.startswith("usb:"):
         picked_udid = target.split(":", 1)[1].strip() if ":" in target else ""
         cfg["mode"] = "usb"
@@ -55,8 +56,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
         cfg["usbLocalPort"] = dedicated_usb_port_for_udid(picked_udid) if picked_udid else 18900
         if explicit_label:
             cfg["deviceLabel"] = explicit_label
-        save_connection_config(cfg)
-        print(f"已绑定 USB 调试手机: {picked_udid or '自动首台 USB 设备'} (本地映射端口 {cfg['usbLocalPort']})")
+        host_hint = ""
+        mode_desc = f"USB 调试手机: {picked_udid or '自动首台 USB 设备'} (端口 {cfg['usbLocalPort']})"
     else:
         normalized_url = target if (target.startswith("http://") or target.startswith("https://")) else f"http://{target}"
         parsed = urllib.parse.urlparse(normalized_url)
@@ -71,19 +72,25 @@ def cmd_connect(args: argparse.Namespace) -> int:
         cfg["usbUdid"] = ""
         if explicit_label:
             cfg["deviceLabel"] = explicit_label
-        save_connection_config(cfg)
-        print(f"已绑定局域网无线手机: http://{cfg['wifiHost']}:{cfg['port']}")
+        host_hint = f"http://{cfg['wifiHost']}:{cfg['port']}"
+        mode_desc = f"局域网无线手机: {host_hint}"
 
-    with IAutoClient() as client:
-        st = client.get_status()
-        real_label = f"{st.get('modelName') or st.get('machine')} (iOS {st.get('systemVersion')})"
-        latest_cfg = load_connection_config()
-        latest_cfg["deviceLabel"] = real_label
-        save_connection_config(latest_cfg)
-        print(
-            f"✓ 连通成功 [{st['_channel']}] -> iAutoJS v{st.get('appVersion', '0.7.0')} | "
-            f"{real_label} | 驱动激活={st.get('driverActive')}"
-        )
+    # 先验证连通再正式落盘，防止输错地址把原有可用配置写脏
+    save_connection_config(cfg)
+    try:
+        with IAutoClient() as client:
+            st = client.get_status()
+            real_label = f"{st.get('modelName') or st.get('machine')} (iOS {st.get('systemVersion')})"
+            cfg["deviceLabel"] = real_label
+            save_connection_config(cfg)
+            print(f"已绑定 {mode_desc}")
+            print(
+                f"✓ 连通成功 [{st['_channel']}] -> iAutoJS v{st.get('appVersion', '0.8.5')} | "
+                f"{real_label} | 驱动激活={st.get('driverActive')}"
+            )
+    except Exception:
+        save_connection_config(prev_cfg)
+        raise
     return 0
 
 
@@ -188,24 +195,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         if args.wait <= 0:
             return 0
-
-        deadline = time.time() + args.wait
-        while time.time() < deadline:
-            time.sleep(0.5)
-            logs = client.get_logs(limit=150)
-            for item in logs:
-                eid = item.get("id")
-                if eid not in seen_ids:
-                    seen_ids.add(eid)
-                    print(f"[{item.get('timestamp')}] [{item.get('level')}] {item.get('message')}")
-            st = client.get_status()
-            if not st.get("jsRunning"):
-                for item in client.get_logs(limit=50):
-                    eid = item.get("id")
-                    if eid not in seen_ids:
-                        seen_ids.add(eid)
-                        print(f"[{item.get('timestamp')}] [{item.get('level')}] {item.get('message')}")
-                break
+        has_err = _stream_logs_until_done(client, seen_ids, args.wait)
+        return 1 if has_err else 0
     return 0
 
 
@@ -305,26 +296,37 @@ def cmd_template(args: argparse.Namespace) -> int:
     return 0
 
 
-def _stream_logs_until_done(client: IAutoClient, seen_ids: set, wait_sec: int) -> None:
+def _stream_logs_until_done(client: IAutoClient, seen_ids: set, wait_sec: int) -> bool:
     if wait_sec <= 0:
-        return
+        return False
+    has_err = False
     deadline = time.time() + wait_sec
     while time.time() < deadline:
         time.sleep(0.5)
-        logs = client.get_logs(limit=150)
-        for item in logs:
-            eid = item.get("id")
-            if eid not in seen_ids:
-                seen_ids.add(eid)
-                print(f"[{item.get('timestamp')}] [{item.get('level')}] {item.get('message')}")
-        st = client.get_status()
-        if not st.get("jsRunning"):
-            for item in client.get_logs(limit=50):
+        try:
+            logs = client.get_logs(limit=150)
+            for item in logs:
                 eid = item.get("id")
                 if eid not in seen_ids:
                     seen_ids.add(eid)
-                    print(f"[{item.get('timestamp')}] [{item.get('level')}] {item.get('message')}")
-            break
+                    lv = str(item.get("level") or "")
+                    if lv.upper() == "ERROR":
+                        has_err = True
+                    print(f"[{item.get('timestamp')}] [{lv}] {item.get('message')}")
+            st = client.get_status()
+            if not st.get("jsRunning"):
+                for item in client.get_logs(limit=50):
+                    eid = item.get("id")
+                    if eid not in seen_ids:
+                        seen_ids.add(eid)
+                        lv = str(item.get("level") or "")
+                        if lv.upper() == "ERROR":
+                            has_err = True
+                        print(f"[{item.get('timestamp')}] [{lv}] {item.get('message')}")
+                break
+        except Exception:
+            continue
+    return has_err
 
 
 def cmd_project(args: argparse.Namespace) -> int:
@@ -358,6 +360,14 @@ def cmd_project(args: argparse.Namespace) -> int:
         return 0
 
     if args.sub == "pack":
+        chk = check_project_folder(folder)
+        if not chk.get("ok"):
+            print("✗ 打包前静态体检未通过，已拦截打包：", file=sys.stderr)
+            for err in chk.get("errors") or []:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+        for warn in chk.get("warnings") or []:
+            print(f"  ⚠ {warn}")
         out_root = Path(args.out).resolve() if args.out else None
         res = pack_project_folder(folder, out_root=out_root, sync_to_local_server=not args.no_server_sync)
         print(
@@ -389,8 +399,8 @@ def cmd_project(args: argparse.Namespace) -> int:
                 f"▶ 已发送整个工程至手机运行 ({client.channel}): #{proj['code']}《{proj.get('name')}》 "
                 f"[模块={len(payload['modules'])}, 图片={img_desc}]"
             )
-            _stream_logs_until_done(client, seen_ids, args.wait)
-        return 0
+            has_err = _stream_logs_until_done(client, seen_ids, args.wait)
+        return 1 if has_err else 0
 
     if args.sub == "install":
         payload = build_install_payload_from_dir(folder)

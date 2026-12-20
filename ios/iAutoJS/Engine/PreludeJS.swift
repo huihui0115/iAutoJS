@@ -828,7 +828,7 @@ enum PreludeJS {
     if (isNodeObject(a)) {
       return tapBoundsGaussian(a.bounds, opts);
     }
-    if (typeof a === "string" && /\.(png|jpg|jpeg)$/i.test(a.trim())) {
+    if (typeof a === "string" && /\.(png|jpg|jpeg|webp)$/i.test(a.trim())) {
       const hit = waitImage(a.trim(), timeoutMs, opts);
       return hit ? tapBoundsGaussian(hit, opts) : false;
     }
@@ -921,7 +921,7 @@ enum PreludeJS {
   // --- Spatial Relative Element Lookup (rightOf / leftOf / below / above / near) ---
   function matchesRelativeFilter(candidate, filter) {
     if (!filter) return candidate.type !== "Application" && candidate.type !== "Window";
-    if (isSelectorObject(filter)) return true;
+    if (isSelectorObject(filter) || (typeof filter === "object" && filter !== null)) return true;
     const f = String(filter);
     return candidate.type === f || nodeMatchesKeyword(candidate, f);
   }
@@ -930,7 +930,10 @@ enum PreludeJS {
     const base = isNodeObject(anchor) ? anchor : wait(anchor, 2000);
     if (!base) return null;
     const ab = base.bounds;
-    const pool = isSelectorObject(filter) ? filter.findAll() : node().maxDepth(24).findAll();
+    const resolvedFilter = (filter && typeof filter === "object" && !isSelectorObject(filter))
+      ? buildSelector(filter)
+      : filter;
+    const pool = isSelectorObject(resolvedFilter) ? resolvedFilter.findAll() : node().maxDepth(24).findAll();
     const limit = maxDistPt || 360;
 
     let best = null;
@@ -1549,12 +1552,24 @@ enum PreludeJS {
       }
     }
     log("[resetCellularIP] Airplane Mode OFF, waiting for cellular registration...");
-    sleep(4500);
+    let reconnected = false;
+    const recoverDeadline = Date.now() + 10000;
+    while (!isStopped() && Date.now() < recoverDeadline) {
+      sleep(1200);
+      const probe = checkIP(2500);
+      if (probe && probe.ok) {
+        reconnected = true;
+        break;
+      }
+    }
+    if (!reconnected) {
+      log("[resetCellularIP] Warning: cellular IP probe did not recover within 10s");
+    }
 
     if (prevApp && prevApp.indexOf("Preferences") === -1 && prevApp.toLowerCase().indexOf("iautojs") === -1) {
       openApp(prevApp, 1200);
     }
-    return true;
+    return reconnected;
   }
 
   function totp(secret) { return sys.totp(String(secret ?? "")); }
@@ -1580,8 +1595,8 @@ enum PreludeJS {
         parse: function (j) { return { ip: j.ip, country: j.country_code, region: j.region || "", city: j.city || "", isp: j.isp || j.organization || "" }; }
       },
       {
-        url: "http://ip-api.com/json",
-        parse: function (j) { return { ip: j.query, country: j.countryCode, region: j.regionName || "", city: j.city || "", isp: j.isp || "" }; }
+        url: "https://ipwho.is/",
+        parse: function (j) { return { ip: j.ip, country: j.country_code, region: j.region || "", city: j.city || "", isp: (j.connection && j.connection.isp) || "" }; }
       }
     ];
     for (let i = 0; i < endpoints.length; i++) {
@@ -1731,7 +1746,7 @@ enum PreludeJS {
         const w = Number(target.width || 44);
         return { cx: Number(target.x), cy: Number(target.y), leftX: Number(target.x) - w * 0.5, width: w };
       }
-      if (typeof target === "string" && /\.(png|jpg|jpeg)$/i.test(target.trim())) {
+      if (typeof target === "string" && /\.(png|jpg|jpeg|webp)$/i.test(target.trim())) {
         const hit = waitImage(target.trim(), 2500);
         if (!hit) return null;
         return { cx: Number(hit.centerX), cy: Number(hit.centerY), leftX: Number(hit.x), width: Number(hit.width || 44) };
@@ -1875,11 +1890,18 @@ enum PreludeJS {
       return __fsNative.write(String(p), JSON.stringify(data, null, 2));
     },
     appendCSV: function (p, rowArray) {
+      const target = String(p);
+      const needBom = !__fsNative.exists(target);
       const cells = (Array.isArray(rowArray) ? rowArray : [rowArray]).map(function (v) {
-        const s = String(v ?? "");
+        let s = String(v ?? "");
+        // 防 Excel 公式注入（=, +, -, @ 开头前置单引号）
+        if (/^[=+\-@\t\r]/.test(s)) {
+          s = "'" + s;
+        }
         return /[",\r\n]/.test(s) ? ('"' + s.replace(/"/g, '""') + '"') : s;
       });
-      return __fsNative.append(String(p), cells.join(",") + "\n");
+      const line = (needBom ? "\uFEFF" : "") + cells.join(",") + "\n";
+      return __fsNative.append(target, line);
     }
   };
 
@@ -1909,17 +1931,25 @@ enum PreludeJS {
   }
 
   function loadRawModuleBundle(normKey) {
-    if (__privateReadModuleScript) {
-      const hit = __privateReadModuleScript(normKey);
-      if (hit) {
-        if (typeof hit === "string") return { resolvedPath: normKey, code: hit };
-        if (typeof hit === "object" && hit.code) {
-          return { resolvedPath: String(hit.resolvedPath || normKey), code: String(hit.code) };
+    const candidates = [normKey];
+    if (!/\.(js|json)$/i.test(normKey)) {
+      candidates.push(normKey + ".js", normKey + ".json", normKey + "/index.js");
+    }
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i];
+      if (__privateReadModuleScript) {
+        const hit = __privateReadModuleScript(cand);
+        if (hit) {
+          if (typeof hit === "string") return { resolvedPath: cand, code: hit };
+          if (typeof hit === "object" && hit.code) {
+            return { resolvedPath: String(hit.resolvedPath || cand), code: String(hit.code) };
+          }
         }
       }
+      const fallbackCode = __fsNative.readScript(cand);
+      if (fallbackCode) return { resolvedPath: cand, code: fallbackCode };
     }
-    const fallbackCode = __fsNative.readScript(normKey);
-    return fallbackCode ? { resolvedPath: normKey, code: fallbackCode } : null;
+    return null;
   }
 
   function createRequire(currentDir) {
@@ -1954,8 +1984,11 @@ enum PreludeJS {
       const slashIdx = canonicalKey.lastIndexOf("/");
       const nextDir = slashIdx >= 0 ? canonicalKey.slice(0, slashIdx) : "";
       try {
-        const wrapper = new Function("exports", "module", "require", loaded.code);
-        wrapper(mod.exports, mod, createRequire(nextDir));
+        const wrapper = new Function(
+          "exports", "module", "require", "__filename", "__dirname",
+          loaded.code + "\n//# sourceURL=" + canonicalKey
+        );
+        wrapper(mod.exports, mod, createRequire(nextDir), canonicalKey, nextDir);
         return mod.exports;
       } catch (err) {
         delete __moduleCache[canonicalKey];
@@ -2176,19 +2209,24 @@ enum PreludeJS {
       const raw = String(keyOrUrl || "").trim();
       if (!raw) return false;
       const endpoint = /^https?:\/\//i.test(raw) ? raw.replace(/\/+$/, "") : ("https://api.day.app/" + encodeURIComponent(raw));
-      const hasTwo = (maybeBody !== undefined && typeof maybeBody !== "object");
+      const isOptsObj = (typeof maybeBody === "object" && maybeBody !== null);
+      const hasTwo = (maybeBody !== undefined && maybeBody !== null && !isOptsObj);
       const title = hasTwo ? String(titleOrBody ?? "iAutoJS") : "iAutoJS 战报";
-      const body = hasTwo ? String(maybeBody ?? "") : String(titleOrBody ?? "");
-      const opts = (typeof maybeBody === "object" && maybeBody !== null) ? maybeBody : (options || {});
+      const body = hasTwo ? String(maybeBody) : String(titleOrBody ?? "");
+      const opts = isOptsObj ? maybeBody : (options || {});
       const payload = Object.assign({
         title: title,
         body: body,
         group: opts.group || "iAutoJS"
       }, opts);
       const resp = http.postJSON(endpoint, payload, {}, 8000);
-      return Boolean(resp && resp.ok);
+      if (!resp || !resp.ok) return false;
+      try {
+        const j = JSON.parse(resp.body || "{}");
+        return j.code === undefined || j.code === 200 || j.code === 0;
+      } catch (_) { return true; }
     },
-    /** 飞书自定义群机器人推送 */
+    /** 飞书自定义群机器人推送（校验 JSON 业务码防 HTTP 200 假成功） */
     feishu: function (webhookUrl, titleOrText, maybeText) {
       if (!webhookUrl) return false;
       const text = (maybeText === undefined)
@@ -2198,25 +2236,39 @@ enum PreludeJS {
         msg_type: "text",
         content: { text: text }
       }, {}, 8000);
-      return Boolean(resp && resp.ok);
+      if (!resp || !resp.ok) return false;
+      try {
+        const j = JSON.parse(resp.body || "{}");
+        if (j.code !== undefined) return Number(j.code) === 0;
+        if (j.StatusCode !== undefined) return Number(j.StatusCode) === 0;
+        return true;
+      } catch (_) { return false; }
     },
-    /** 钉钉自定义群机器人推送 */
+    /** 钉钉自定义群机器人推送（校验 JSON errcode） */
     dingtalk: function (webhookUrl, text) {
       if (!webhookUrl) return false;
       const resp = http.postJSON(String(webhookUrl), {
         msgtype: "text",
         text: { content: String(text ?? "") }
       }, {}, 8000);
-      return Boolean(resp && resp.ok);
+      if (!resp || !resp.ok) return false;
+      try {
+        const j = JSON.parse(resp.body || "{}");
+        return j.errcode === undefined || Number(j.errcode) === 0;
+      } catch (_) { return false; }
     },
-    /** 企业微信自定义群机器人推送 */
+    /** 企业微信自定义群机器人推送（校验 JSON errcode） */
     wecom: function (webhookUrl, text) {
       if (!webhookUrl) return false;
       const resp = http.postJSON(String(webhookUrl), {
         msgtype: "text",
         text: { content: String(text ?? "") }
       }, {}, 8000);
-      return Boolean(resp && resp.ok);
+      if (!resp || !resp.ok) return false;
+      try {
+        const j = JSON.parse(resp.body || "{}");
+        return j.errcode === undefined || Number(j.errcode) === 0;
+      } catch (_) { return false; }
     },
     /** Telegram 机器人消息推送 */
     telegram: function (botToken, chatId, text) {
@@ -2352,15 +2404,26 @@ enum PreludeJS {
         || node().type("TextView").findOne(800)
         || node().type("TextField").findOne(800);
       if (!inputField) return false;
-      const typedOk = usePaste
-        ? (paste(inputField, msg) || humanType(inputField, msg))
-        : (humanType(inputField, msg) || paste(inputField, msg));
+      let typedOk = false;
+      if (usePaste) {
+        typedOk = paste(inputField, msg);
+      } else {
+        typedOk = humanType(inputField, msg);
+        // 仅当输入框仍为空时才回退 paste，避免分段打字半途失败叠加粘贴造成重复乱码
+        if (!typedOk) {
+          const curTxt = String(readText(inputField, 200) || "").trim();
+          if (!curTxt) typedOk = paste(inputField, msg);
+        }
+      }
       if (!typedOk) return false;
       sleepRandom(450, 850);
       return Boolean(
         click({ type: "Button", text: "Post" }, 1200)
         || click({ type: "Button", text: "Send" }, 800)
         || click({ type: "Button", textContains: "发送" }, 800)
+        || click({ type: "Button", textContains: "發送" }, 600)
+        || click({ type: "Button", textContains: "发布" }, 600)
+        || click({ type: "Button", textContains: "發布" }, 600)
         || clickId("send", 800)
       );
     },

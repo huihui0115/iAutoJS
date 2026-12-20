@@ -99,7 +99,10 @@ def resolve_or_build_p12(p12_pass_hint: str = "") -> Tuple[Path, str]:
                 )
             except Exception:
                 continue
-            if cert.public_key().public_numbers() == pub_numbers:
+            cert_pub = cert.public_key()
+            if not hasattr(cert_pub, "public_numbers") or type(cert_pub) is not type(private_key.public_key()):
+                continue
+            if cert_pub.public_numbers() == pub_numbers:
                 p12_bytes = pkcs12.serialize_key_and_certificates(
                     name=b"iAutoJS Development",
                     key=private_key,
@@ -664,11 +667,11 @@ async def scan_connected_usb_iphones() -> List[Dict[str, str]]:
         ios_ver = ""
         paired = "yes"
         try:
-            lockdown = await create_using_usbmux(serial=udid, autopair=True)
-            vals = lockdown.all_values or {}
-            name = str(vals.get("DeviceName") or "iPhone")
-            model = str(vals.get("ProductType") or "iPhone")
-            ios_ver = str(vals.get("ProductVersion") or "")
+            async with await create_using_usbmux(serial=udid, autopair=True) as lockdown:
+                vals = lockdown.all_values or {}
+                name = str(vals.get("DeviceName") or "iPhone")
+                model = str(vals.get("ProductType") or "iPhone")
+                ios_ver = str(vals.get("ProductVersion") or "")
         except Exception as exc:
             paired = f"需解锁并在手机屏幕点【信任】({exc})"
         results.append(

@@ -25,13 +25,22 @@ final class CloudAgent: NSObject, ObservableObject {
             UserDefaults.standard.set(serverURL, forKey: Self.kServerURLKey)
         }
     }
+    private var tokenSaveWorkItem: DispatchWorkItem?
+
     @Published var token: String {
         didSet {
+            let latest = token
             lock.lock()
-            _tokenSnapshot = token
+            _tokenSnapshot = latest
+            tokenSaveWorkItem?.cancel()
+            let work = DispatchWorkItem {
+                Self.saveSecretToKeychain(account: Self.kTokenKeychainAccount, value: latest)
+                UserDefaults.standard.removeObject(forKey: Self.kTokenKey)
+            }
+            tokenSaveWorkItem = work
             lock.unlock()
-            Self.saveSecretToKeychain(account: Self.kTokenKeychainAccount, value: token)
-            UserDefaults.standard.removeObject(forKey: Self.kTokenKey)
+            // 异步防抖落盘 Keychain，彻底消除 iPhone 7 输入时每键卡顿
+            workQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
     }
     @Published var deviceAlias: String {
@@ -293,7 +302,8 @@ final class CloudAgent: NSObject, ObservableObject {
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 20
-        let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        // 弱引用代理包装，彻底打破 URLSession -> delegate(self) 强引用环
+        let session = URLSession(configuration: cfg, delegate: CloudSocketDelegateProxy(owner: self), delegateQueue: nil)
 
         lock.lock()
         let curTok = _tokenSnapshot
@@ -528,11 +538,11 @@ final class CloudAgent: NSObject, ObservableObject {
         hb.resume()
         heartbeatTimer = hb
 
-        // 2. 2.5s 增量批量日志推流（保留断线重连前的游标不重置，仅在明确清空或首次建连时对齐，确保闪断零丢日志）
+        // 2. 2.5s 增量批量日志推流（保留断线重连游标实现零丢日志；首次建连最多回溯最近 30 条启动排障日志）
         let latestLogSeq = LogStore.shared.snapshot(limit: 1).last?.seq ?? 0
         lock.lock()
         if lastPushedLogSeq == 0 || lastPushedLogSeq > latestLogSeq {
-            lastPushedLogSeq = latestLogSeq
+            lastPushedLogSeq = max(0, latestLogSeq - 30)
         }
         lock.unlock()
         let lp = DispatchSource.makeTimerSource(queue: workQueue)
@@ -894,10 +904,12 @@ final class CloudAgent: NSObject, ObservableObject {
         screenStreamFormat = format
         screenStreamExpireTime = ProcessInfo.processInfo.systemUptime + leaseSeconds
         let needNewTimer = (screenStreamTimer == nil || modeChanged)
+        let oldTimer = needNewTimer ? screenStreamTimer : nil
+        if needNewTimer { screenStreamTimer = nil }
         lock.unlock()
 
         guard needNewTimer else { return }
-        screenStreamTimer?.cancel()
+        oldTimer?.cancel()
 
         let interval: TimeInterval = (mode == "control") ? 0.22 : 0.75
         let quality: Double = (mode == "control") ? 0.56 : 0.32
@@ -1120,6 +1132,22 @@ final class CloudAgent: NSObject, ObservableObject {
             "waitingHuman": waitSnap,
             "humanReason": reasonSnap
         ]
+    }
+}
+
+private final class CloudSocketDelegateProxy: NSObject, URLSessionWebSocketDelegate {
+    private weak var owner: CloudAgent?
+    init(owner: CloudAgent) {
+        self.owner = owner
+    }
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        owner?.urlSession(session, webSocketTask: webSocketTask, didOpenWithProtocol: `protocol`)
+    }
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        owner?.urlSession(session, webSocketTask: webSocketTask, didCloseWith: closeCode, reason: reason)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        owner?.urlSession(session, task: task, didCompleteWithError: error)
     }
 }
 

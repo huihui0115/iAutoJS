@@ -517,7 +517,19 @@ final class LocalServer: ObservableObject {
                 let data = try SelfRunnerBridge.captureScreenshotJPEG(quality: q)
                 sendResponse(connection: connection, status: "200 OK", contentType: "image/jpeg", body: data)
             } catch {
-                sendJSON(connection: connection, status: "503 Service Unavailable", object: ["ok": false, "error": error.localizedDescription])
+                let errMsg = error.localizedDescription
+                if errMsg.lowercased().contains("not authorized") {
+                    // 偶发子系统未预热时尝试一次轻量节点探针后自动重试截屏
+                    _ = SelfRunnerBridge.dumpForegroundNodes(maxDepth: 6, maxNodes: 30, maxChildren: 20, includeSpringBoard: false)
+                    if let retryData = try? SelfRunnerBridge.captureScreenshotJPEG(quality: q) {
+                        sendResponse(connection: connection, status: "200 OK", contentType: "image/jpeg", body: retryData)
+                        return
+                    }
+                    if let selfDrv = controller.jsRuntime.driver as? SelfRunnerDriver {
+                        selfDrv.markUnauthorized()
+                    }
+                }
+                sendJSON(connection: connection, status: "503 Service Unavailable", object: ["ok": false, "error": errMsg])
             }
         case ("POST", "/api/ocr"):
             guard heavyVisionSemaphore.wait(timeout: .now() + 4.0) == .success else {
