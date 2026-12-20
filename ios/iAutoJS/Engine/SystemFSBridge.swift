@@ -194,6 +194,7 @@ import UIKit
             if isCancelledCheck?() == true { return false }
             guard let remoteURL = URL(string: trimmed) else { return false }
             let dlSem = DispatchSemaphore(value: 0)
+            let dlLock = NSLock()
             var downloadedURL: URL?
             var statusErrMsg: String?
             let defaultExt = (forceKind == "image") ? "jpg" : "mp4"
@@ -202,11 +203,11 @@ import UIKit
             let task = URLSession.shared.downloadTask(with: remoteURL) { tmpURL, resp, err in
                 defer { dlSem.signal() }
                 if let err = err {
-                    statusErrMsg = err.localizedDescription
+                    dlLock.lock(); statusErrMsg = err.localizedDescription; dlLock.unlock()
                     return
                 }
                 if let httpResp = resp as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
-                    statusErrMsg = "HTTP \(httpResp.statusCode)"
+                    dlLock.lock(); statusErrMsg = "HTTP \(httpResp.statusCode)"; dlLock.unlock()
                     return
                 }
                 guard let tmpURL = tmpURL else { return }
@@ -215,9 +216,9 @@ import UIKit
                 let dest = FileManager.default.temporaryDirectory.appendingPathComponent("iauto_\(UUID().uuidString).\(finalExt)")
                 do {
                     try FileManager.default.moveItem(at: tmpURL, to: dest)
-                    downloadedURL = dest
+                    dlLock.lock(); downloadedURL = dest; dlLock.unlock()
                 } catch {
-                    statusErrMsg = error.localizedDescription
+                    dlLock.lock(); statusErrMsg = error.localizedDescription; dlLock.unlock()
                 }
             }
             task.resume()
@@ -236,8 +237,12 @@ import UIKit
             if !finished {
                 task.cancel()
             }
-            guard let dl = downloadedURL else {
-                let reason = statusErrMsg ?? (finished ? "响应为空" : "下载超时")
+            dlLock.lock()
+            let safeDownloadedURL = downloadedURL
+            let safeStatusErrMsg = statusErrMsg
+            dlLock.unlock()
+            guard let dl = safeDownloadedURL else {
+                let reason = safeStatusErrMsg ?? (finished ? "响应为空" : "下载超时")
                 LogStore.shared.error("下载远程媒体入相册失败 (\(reason)): \(trimmed)")
                 return false
             }

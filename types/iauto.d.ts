@@ -531,8 +531,11 @@ interface ThreadHandle {
 }
 
 interface ThreadsSuite {
-  /** 在独立的原生后台线程与独立 JS 虚拟机中并行运行函数 `fn`（主脚本停止时所有子线程自动安全销毁） */
-  start(fn: () => void): ThreadHandle | null;
+  /**
+   * 在独立的原生后台线程与独立 JS 虚拟机中并行运行函数 `fn`（主脚本停止时所有子线程自动安全销毁）。
+   * 注意：子线程不共享主线程闭包变量，请通过第二参数 `initData` 显式传参（或在子线程内读取 `globalThis.__threadData` / `threads.getShared()`）。
+   */
+  start<T = any>(fn: (data: T) => void, initData?: T): ThreadHandle | null;
   /** 线程安全地写入跨线程共享变量（自动支持对象/数组/布尔/数字 JSON 序列化） */
   setShared(key: string, value: any): void;
   /** 线程安全地读取跨线程共享变量 */
@@ -660,8 +663,8 @@ interface TikTokSuite {
   jumpProfile(usernameOrUid: string): boolean;
   jumpVideo(videoId: string): boolean;
   jumpTag(hashtag: string): boolean;
-  comment(spintaxOrText: string): boolean;
-  autoGuard(extraWords?: string[]): void;
+  comment(spintaxOrText: string, opts?: { usePaste?: boolean }): boolean;
+  autoGuard(extraWords?: string[], opts?: { allowSystemAlerts?: boolean }): void;
   solveCaptcha(
     sliderTarget: NodeTarget | [number, number] | { x: number; y: number; width?: number },
     puzzleRegion?: RegionInput | SliderGapOptions | null,

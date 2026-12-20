@@ -1767,7 +1767,7 @@ struct WatcherRule {
 }
 
 @objc protocol JSThreadsNativeExport: JSExport {
-    func startSource(_ fnSource: String) -> JSThreadHandle?
+    func startSource(_ fnSource: String, _ initDataJSON: String?) -> JSThreadHandle?
     func setSharedRaw()
     func getSharedRaw(_ key: String) -> String?
     func clearShared()
@@ -1786,7 +1786,7 @@ struct WatcherRule {
         self.runtime = runtime
     }
 
-    func startSource(_ fnSource: String) -> JSThreadHandle? {
+    func startSource(_ fnSource: String, _ initDataJSON: String?) -> JSThreadHandle? {
         guard let parentSession = session,
               let runtime = runtime,
               !parentSession.throwCancelledIfNeeded() else { return nil }
@@ -1807,13 +1807,13 @@ struct WatcherRule {
         )
         parentSession.registerChildSession(childSession)
         let handle = JSThreadHandle(id: tid, childSession: childSession, parentSession: parentSession)
+        let capturedInitJSON = initDataJSON
 
         DispatchQueue.global(qos: .userInitiated).async { [weak runtime, weak parentSession] in
             VisionEngine.bindCurrentThreadPackageImagesDirectory(childSession.packageImagesDirectory)
             defer {
                 VisionEngine.bindCurrentThreadPackageImagesDirectory(nil)
-                VisionEngine.resetAllScreenLocks()
-                NodeSnapshotCache.shared.resetAllLocks()
+                // 注意：不要在子线程退出时清空全局共享的 VisionEngine / NodeSnapshotCache 微缓存，以免破坏主线程或其他子线程的锁帧快照！
                 parentSession?.unregisterChildSession(childSession)
                 handle.markFinished()
             }
@@ -1835,7 +1835,19 @@ struct WatcherRule {
                 }
                 runtime.injectGlobals(into: childCtx, session: childSession)
                 _ = childCtx.evaluateScript(PreludeJS.source, withSourceURL: URL(string: "iautojs:///prelude.js"))
-                let wrapped = "(\(trimmed))();"
+                if let rawInit = capturedInitJSON, !rawInit.isEmpty {
+                    childCtx.setObject(rawInit as NSString, forKeyedSubscript: "__threadInitDataJSON" as NSString)
+                }
+                let wrapped = """
+                (function() {
+                  var __arg = undefined;
+                  if (typeof __threadInitDataJSON === "string") {
+                    try { __arg = JSON.parse(__threadInitDataJSON); } catch (_) { __arg = __threadInitDataJSON; }
+                    globalThis.__threadData = __arg;
+                  }
+                  return (\(trimmed))(__arg);
+                })();
+                """
                 let topRes = childCtx.evaluateScript(wrapped, withSourceURL: URL(string: "iautojs:///thread_\(tid).js"))
                 runtime.drainJSEventLoop(in: childCtx, session: childSession, topResult: topRes)
             }
@@ -1904,6 +1916,8 @@ final class JSRuntime: ObservableObject {
     private let stateLock = NSLock()
     private var runningFlag = false
     private var activeMainSession: JSExecutionSession?
+    private var activeEvalSessions: [Int: JSExecutionSession] = [:]
+    private var nextEvalSessionId: Int = 900000
     private weak var activeMainContext: JSContext?
     private var activeChildContexts: [Int: WeakJSContextBox] = [:]
 
@@ -1962,8 +1976,9 @@ final class JSRuntime: ObservableObject {
         let session = JSExecutionSession(runtime: self, packageContext: packageContext, isChildThread: false)
         stateLock.lock()
         if runningFlag {
+            let curName = activeScriptName
             stateLock.unlock()
-            LogStore.shared.warn("已有脚本正在运行 (\(activeScriptName))，请先停止后再启动。")
+            LogStore.shared.warn("已有脚本正在运行 (\(curName))，请先停止后再启动。")
             completion?(false, "已有脚本正在运行")
             return false
         }
@@ -2045,7 +2060,8 @@ final class JSRuntime: ObservableObject {
                 self.injectGlobals(into: context, session: session)
                 _ = context.evaluateScript(PreludeJS.source, withSourceURL: URL(string: "iautojs:///prelude.js"))
                 let start = Date()
-                let topResult = context.evaluateScript(code, withSourceURL: URL(string: "iautojs:///\(name)"))
+                let safeNameEnc = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "script.js"
+                let topResult = context.evaluateScript(code, withSourceURL: URL(string: "iautojs:///\(safeNameEnc)"))
                 if uncaughtError == nil {
                     self.drainJSEventLoop(in: context, session: session, topResult: topResult)
                 }
@@ -2092,11 +2108,15 @@ final class JSRuntime: ObservableObject {
         stateLock.lock()
         let wasRunning = runningFlag
         let session = activeMainSession
+        let evals = Array(activeEvalSessions.values)
         stateLock.unlock()
 
         session?.cancel()
-        if wasRunning {
-            LogStore.shared.warn("已发送停止信号（主线程与所有子线程即将安全退出）...")
+        for es in evals {
+            es.cancel()
+        }
+        if wasRunning || !evals.isEmpty {
+            LogStore.shared.warn("已发送停止信号（主线程、子线程与 eval 会话即将安全退出）...")
         }
     }
 
@@ -2164,6 +2184,19 @@ final class JSRuntime: ObservableObject {
             "appName": hostAppName,
             "driverActive": driver.isActive
         ]
+        let screenMetricsBlock: @convention(block) () -> [String: Any] = {
+            let cur = DeviceMetricsCache.shared.snapshot
+            let curMapper = CoordinateMapper(screenWidthPt: cur.widthPt, screenHeightPt: cur.heightPt, scale: cur.scale)
+            return [
+                "width": curMapper.screenWidthPt,
+                "height": curMapper.screenHeightPt,
+                "scale": curMapper.scale,
+                "pixelWidth": curMapper.pixelWidth,
+                "pixelHeight": curMapper.pixelHeight,
+                "orientation": cur.orientationRaw
+            ]
+        }
+        context.setObject(screenMetricsBlock, forKeyedSubscript: "__getDeviceMetrics" as NSString)
         context.setObject(deviceDict, forKeyedSubscript: "device" as NSString)
         context.setObject((session.packageContext?.entryDirectory ?? "") as NSString, forKeyedSubscript: "__entryModuleDir" as NSString)
 
@@ -2456,7 +2489,8 @@ final class JSRuntime: ObservableObject {
             hostVC.present(alert, animated: true)
         }
 
-        while true {
+        let alertDeadline = Date().addingTimeInterval(120.0)
+        while Date() < alertDeadline {
             lock.lock()
             let done = finished
             lock.unlock()
@@ -2472,19 +2506,37 @@ final class JSRuntime: ObservableObject {
         }
 
         lock.lock()
-        let res: [String: Any] = ["confirmed": confirmed, "text": inputValue]
+        let wasDone = finished
+        let res: [String: Any] = ["confirmed": wasDone ? confirmed : (kind == "alert"), "text": inputValue, "timedOut": !wasDone]
         lock.unlock()
+        if !wasDone {
+            DispatchQueue.main.async {
+                presentedAlert?.dismiss(animated: false)
+            }
+            LogStore.shared.warn("\(kind)() 等待用户操作超过 120s 已自动放行，防止脚本永久挂起")
+        }
         return res
     }
 
-    /// 供 AI 工具 (CLI / MCP / 云控) 单步执行一行极简 JS 表达式并立即返回序列化结果
+    /// 供 AI 工具 (CLI / MCP / 云控) 单步执行一行极简 JS 表达式（注册进全局停止与内存 GC 监管，支持 /api/js/stop 中断）
     func evaluateQuickExpression(_ expression: String) -> [String: Any] {
         autoreleasepool {
             guard let context = JSContext() else {
                 return ["ok": false, "error": "无法创建临时 JSContext"]
             }
             let evalSession = JSExecutionSession(runtime: self)
+            stateLock.lock()
+            let eid = nextEvalSessionId
+            nextEvalSessionId += 1
+            activeEvalSessions[eid] = evalSession
+            activeChildContexts[eid] = WeakJSContextBox(context)
+            stateLock.unlock()
+
             defer {
+                stateLock.lock()
+                activeEvalSessions.removeValue(forKey: eid)
+                activeChildContexts.removeValue(forKey: eid)
+                stateLock.unlock()
                 evalSession.cancelAllChildren()
                 evalSession.clearWatcherRules()
                 JSGarbageCollect(context.jsGlobalContextRef)

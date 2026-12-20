@@ -14,16 +14,17 @@ import time
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
-from iauto_client import IAutoClient, PROJECT_ROOT
+from iauto_client import IAutoClient, PROJECT_ROOT, discover_lan_devices, discover_usb_devices
 from iauto_project import (
     build_install_payload_from_dir,
+    check_project_folder,
     init_project_folder,
     pack_project_folder,
 )
 
 SERVER_INFO = {
     "name": "iautojs-mcp",
-    "version": "0.7.0",
+    "version": "0.8.0",
 }
 
 _CLIENT_POOL: Dict[str, IAutoClient] = {}
@@ -278,6 +279,27 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "iauto_discover",
+        "description": "Discover connected USB iPhones and LAN Wi-Fi iAutoJS devices.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["all", "usb", "lan"], "description": "Discovery scope (default all)."},
+            },
+        },
+    },
+    {
+        "name": "iauto_project_check",
+        "description": "Run static pre-pack diagnostics on a multi-file iAutoJS project (JS syntax, ui.json key mismatch, missing images, require paths, threads.start closure warnings).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Project folder path."},
+            },
+            "required": ["folder"],
+        },
+    },
 ]
 
 
@@ -305,6 +327,19 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
         code = str(args.get("code", "1001") or "1001")
         proj_name = str(args.get("name", "") or "").strip() or None
         return json.dumps(init_project_folder(folder, code=code, name=proj_name), ensure_ascii=False, indent=2)
+
+    if name == "iauto_discover":
+        mode = str(args.get("mode", "all") or "all").lower()
+        out: Dict[str, Any] = {"ok": True}
+        if mode in ("all", "usb"):
+            out["usb"] = discover_usb_devices()
+        if mode in ("all", "lan"):
+            out["wifi"] = discover_lan_devices()
+        return json.dumps(out, ensure_ascii=False, indent=2)
+
+    if name == "iauto_project_check":
+        folder = _resolve_folder_arg(args.get("folder", ""))
+        return json.dumps(check_project_folder(folder), ensure_ascii=False, indent=2)
 
     if name == "iauto_project_pack":
         folder = _resolve_folder_arg(args.get("folder", ""))
@@ -390,7 +425,7 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
     if name == "iauto_project_run":
         folder = _resolve_folder_arg(args.get("folder", ""))
         if not (folder / "project.json").is_file():
-            init_project_folder(folder)
+            raise FileNotFoundError(f"工程目录不存在或缺少 project.json: {folder}（请先调用 iauto_project_init 创建工程，已防止误写空目录）")
         clear_first = bool(args.get("clear_logs", True))
         start_res, payload = client.run_debug_project_smart(folder, clear_logs_first=clear_first)
         wait_sec = max(0.0, min(60.0, float(args.get("wait_seconds", 10) or 0)))
@@ -501,6 +536,8 @@ def read_message() -> Tuple[Optional[Dict[str, Any]], str]:
 
         if stripped.lower().startswith(b"content-length:"):
             length = int(stripped.split(b":", 1)[1].strip())
+            if length < 0 or length > 32 * 1024 * 1024:
+                raise ValueError(f"非法的 Content-Length: {length}")
             while True:
                 hdr = stdin.readline()
                 if not hdr:
@@ -601,6 +638,13 @@ def main() -> int:
         except Exception as exc:
             sys.stderr.write(f"[iauto-mcp fatal] {exc}\n")
             sys.stderr.flush()
+            try:
+                write_message(
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse/IO error: {exc}"}},
+                    "line",
+                )
+            except Exception:
+                pass
     return 0
 
 

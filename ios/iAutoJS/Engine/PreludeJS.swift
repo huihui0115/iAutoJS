@@ -171,7 +171,7 @@ enum PreludeJS {
       return Math.min(60, Math.max(1, __timerQueue[0].dueAt - now));
     }
 
-    // 触发当前已到期的所有定时器，随后立即返回宿主以排空回调内 resolve() 产生的微任务
+    // 触发当前已到期的所有定时器，单个回调异常隔离不拖垮整轮循环；超 64 个时让出 2ms 防忙等
     let guardCount = 0;
     while (!isStopped() && __timerQueue.length > 0 && __timerQueue[0].dueAt <= Date.now() && guardCount < 64) {
       guardCount++;
@@ -180,10 +180,18 @@ enum PreludeJS {
         task.dueAt = Date.now() + task.intervalMs;
         __timerQueue.push(task);
       }
-      task.fn.apply(global, task.args);
+      try {
+        task.fn.apply(global, task.args);
+      } catch (timerErr) {
+        if (String(timerErr || "").indexOf("__IAUTOJS_CANCELLED__") >= 0) {
+          throw timerErr;
+        }
+        const tmsg = (timerErr && timerErr.message) ? timerErr.message : String(timerErr);
+        if (typeof __logError === "function") __logError("[定时器异常] " + tmsg);
+      }
       __timerQueue.sort(function (a, b) { return a.dueAt - b.dueAt; });
     }
-    return 0;
+    return guardCount >= 64 ? 2 : 0;
   }
 
   // =========================================================================
@@ -1194,8 +1202,15 @@ enum PreludeJS {
         tapRectHuman(b, 2);
       }
       sleepRandom(200, 340);
-      const afterVal = String((wait(target, 0) || {}).value || "");
-      if (afterVal === "") return true;
+      // 若传入的是静态节点快照对象，直接通过其 id/type 重新抓取实时节点判断 value 是否已清空
+      let fresh = null;
+      if (isNodeObject(target)) {
+        if (el.id) fresh = node().id(el.id).findOne(0);
+        else if (el.type) fresh = node().type(el.type).findOne(0);
+      } else {
+        fresh = wait(target, 0);
+      }
+      if (fresh && String(fresh.value || "") === "") return true;
     }
     if (clickAny(["Clear text", "清除文本", "清除文字"])) return true;
     return gesture.inputText("\b".repeat(Math.min(140, existingLen)));
@@ -1739,7 +1754,11 @@ enum PreludeJS {
       dragSlider(btn.cx + randFloat(-3, 3), btn.cy + randFloat(-3, 3), dist, randInt(640, 980));
       sleepRandom(1250, 1750);
 
-      const stillThere = Array.isArray(sliderTarget) ? !hasPageChangedSince(baseFp) : Boolean(resolveSliderOrigin(sliderTarget));
+      const isCoordinateTarget = Array.isArray(sliderTarget) || (
+        sliderTarget && typeof sliderTarget === "object" && !isNodeObject(sliderTarget) &&
+        sliderTarget.x !== undefined && sliderTarget.y !== undefined
+      );
+      const stillThere = isCoordinateTarget ? !hasPageChangedSince(baseFp) : Boolean(resolveSliderOrigin(sliderTarget));
       if (!stillThere) {
         return { ok: true, method: "auto", distance: Math.round(dist * 10) / 10, attempts: attempt, gap: gap };
       }
@@ -1910,6 +1929,16 @@ enum PreludeJS {
       const mod = { exports: {} };
       __moduleCache[canonicalKey] = mod;
       __moduleCache[normKey] = mod;
+      if (/\.json$/i.test(canonicalKey)) {
+        try {
+          mod.exports = JSON.parse(String(loaded.code).replace(/^\uFEFF/, ""));
+          return mod.exports;
+        } catch (jsonErr) {
+          delete __moduleCache[canonicalKey];
+          delete __moduleCache[normKey];
+          throw jsonErr;
+        }
+      }
       const slashIdx = canonicalKey.lastIndexOf("/");
       const nextDir = slashIdx >= 0 ? canonicalKey.slice(0, slashIdx) : "";
       try {
@@ -1942,9 +1971,9 @@ enum PreludeJS {
   };
 
   const threads = {
-    start: function (fn) {
+    start: function (fn, initData) {
       if (typeof fn !== "function") {
-        throw new Error("threads.start(fn) requires a function argument");
+        throw new Error("threads.start(fn, initData?) requires a function argument");
       }
       if (typeof __threadsNative === "undefined") return null;
       let src = fn.toString().trim();
@@ -1955,7 +1984,8 @@ enum PreludeJS {
           src = "function " + src;
         }
       }
-      return __threadsNative.startSource(src);
+      const initJson = (initData === undefined) ? null : JSON.stringify(initData);
+      return __threadsNative.startSource(src, initJson);
     },
     setShared: function (key, value) {
       if (typeof __threadsNative === "undefined") return;
@@ -2278,8 +2308,9 @@ enum PreludeJS {
       if (!clean) return false;
       return openLink("https://www.tiktok.com/tag/" + encodeURIComponent(clean), 2500);
     },
-    comment: function (templateOrText) {
+    comment: function (templateOrText, opts) {
       const msg = spintax(templateOrText);
+      const usePaste = Boolean(opts && opts.usePaste);
       if (!clickAny(["comments", "Comment", "评论", "評論"]) && !clickId("comment")) return false;
       sleepRandom(900, 1500);
       const inputField = wait("Add comment", 2500)
@@ -2289,7 +2320,10 @@ enum PreludeJS {
         || node().type("TextView").findOne(800)
         || node().type("TextField").findOne(800);
       if (!inputField) return false;
-      if (!paste(inputField, msg) && !input(inputField, msg)) return false;
+      const typedOk = usePaste
+        ? (paste(inputField, msg) || humanType(inputField, msg))
+        : (humanType(inputField, msg) || paste(inputField, msg));
+      if (!typedOk) return false;
       sleepRandom(450, 850);
       return Boolean(
         click({ type: "Button", text: "Post" }, 1200)
@@ -2298,9 +2332,11 @@ enum PreludeJS {
         || clickId("send", 800)
       );
     },
-    autoGuard: function (extraWords) {
-      const defaults = ["Allow", "Not Now", "Not now", "Skip", "Got it", "Later", "OK", "允许", "以后再说", "跳过", "我知道了"];
-      autoDismiss(extraWords ? defaults.concat(extraWords) : defaults);
+    autoGuard: function (extraWords, opts) {
+      const allowSystemAlerts = Boolean(opts && opts.allowSystemAlerts);
+      const safeDefaults = ["Not Now", "Not now", "Skip", "Got it", "Later", "以后再说", "跳过", "我知道了"];
+      const list = allowSystemAlerts ? safeDefaults.concat(["Allow", "OK", "允许"]) : safeDefaults;
+      autoDismiss(extraWords ? list.concat(extraWords) : list);
     },
     solveCaptcha: function (sliderTarget, puzzleRegion, options) {
       return solveSlider(sliderTarget, puzzleRegion, options);
@@ -2336,6 +2372,22 @@ enum PreludeJS {
     __trackTopPromise, __stepEventLoop,
     runFlow, autoDismiss, tiktok
   };
+
+  // 将 device.width / height / scale / orientation 绑定为动态实时属性，适配横竖屏切换
+  if (typeof __getDeviceMetrics === "function" && global.device && typeof Object.defineProperty === "function") {
+    ["width", "height", "scale", "pixelWidth", "pixelHeight", "orientation"].forEach(function (k) {
+      try {
+        Object.defineProperty(global.device, k, {
+          enumerable: true,
+          configurable: true,
+          get: function () {
+            const m = __getDeviceMetrics();
+            return (m && m[k] !== undefined) ? m[k] : 0;
+          }
+        });
+      } catch (_) {}
+    });
+  }
 
   for (const name in exportsMap) {
     global[name] = exportsMap[name];

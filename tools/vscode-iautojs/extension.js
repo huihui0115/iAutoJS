@@ -766,6 +766,12 @@ function activate(context) {
       "iautojs.stopScript"
     ),
     new SimpleActionItem(
+      "🩺 工程打包前静态体检",
+      "查 JS 语法、UI 键名错配、缺图与闭包陷阱",
+      "check-all",
+      "iautojs.checkProject"
+    ),
+    new SimpleActionItem(
       "📦 打包加密脚本文件夹",
       "生成 build/<编号>/ 供放服务器下载",
       "package",
@@ -975,6 +981,29 @@ function activate(context) {
     vscode.window.setStatusBarMessage("iAutoJS: 已向手机发送停止信号", 2500);
   });
 
+  const cmdCheckProject = vscode.commands.registerCommand("iautojs.checkProject", async () => {
+    await vscode.workspace.saveAll(false);
+    const projDir = getActiveProjectFolder(context);
+    if (!projDir) {
+      vscode.window.showWarningMessage("请先点击『选择文件夹载入工程』载入要体检的脚本文件夹！");
+      return;
+    }
+    outputChannel.show(true);
+    outputChannel.appendLine(`\n[静态体检] 正在检查工程: ${projDir} ...`);
+    const res = await execCliCapture(["project", "check", projDir]);
+    outputChannel.appendLine(res.stdout || res.stderr);
+    if (res.code === 0) {
+      const hasWarn = (res.stdout || "").includes("⚠️");
+      if (hasWarn) {
+        vscode.window.showWarningMessage("静态体检无阻断错误，但存在提醒项，请在 iAutoJS Console 面板查看详情。");
+      } else {
+        vscode.window.showInformationMessage("✅ 工程静态体检全部通过，可直接发送调试或打包！");
+      }
+    } else {
+      vscode.window.showErrorMessage("工程静态体检发现错误，请在 iAutoJS Console 面板查看详情。");
+    }
+  });
+
   // 5. 一键打包加密脚本文件夹 (build/<编号>/)
   const cmdPack = vscode.commands.registerCommand("iautojs.packProject", async () => {
     await vscode.workspace.saveAll(false);
@@ -1102,43 +1131,51 @@ function activate(context) {
     const usbLocalPort = Number(cfg.usbLocalPort || 18900);
     const preferredUdid = String(cfg.usbUdid || "").trim();
 
-    const r = await execCliCapture(["status"]);
-    try {
-      const st = JSON.parse(r.stdout);
-      const tok = String(st.apiToken || savedToken || "").trim();
-      const httpPort = Number(st.httpPort || 8900);
+      const r = await execCliCapture(["status"]);
+      try {
+        const st = JSON.parse(r.stdout);
+        const tok = String(st.apiToken || savedToken || "").trim();
+        const httpPort = Number(st.httpPort || 8900);
 
-      if (cfg.mode !== "usb" && st.wifiIP && st.wifiIP !== "127.0.0.1") {
-        const wifiOk = await probeHttpStatus(st.wifiIP, httpPort, tok, 1200);
-        if (wifiOk) {
-          vscode.env.openExternal(vscode.Uri.parse(`http://${st.wifiIP}:${httpPort}`));
+        if (cfg.mode !== "usb" && st.wifiIP && st.wifiIP !== "127.0.0.1") {
+          const wifiOk = await probeHttpStatus(st.wifiIP, httpPort, tok, 1200);
+          if (wifiOk) {
+            vscode.env.openExternal(vscode.Uri.parse(`http://${st.wifiIP}:${httpPort}`));
+            return;
+          }
+        }
+
+        let usbOk = await probeHttpStatus("127.0.0.1", usbLocalPort, tok, 600);
+        if (!usbOk) {
+          const { py } = getPythonAndCli(root);
+          const udid = await detectUsbUdid(root, py, preferredUdid);
+          if (preferredUdid && !udid) {
+            vscode.window.showErrorMessage(`未检测到绑定的 USB 手机 (UDID: ${preferredUdid})，请插好数据线重试。`);
+            return;
+          }
+          if (usbStudioForwardProc) {
+            killProcessTree(usbStudioForwardProc);
+            usbStudioForwardProc = null;
+          }
+          const fwdArgs = ["-X", "utf8", "-m", "pymobiledevice3", "usbmux", "forward"];
+          if (udid) fwdArgs.push("--udid", udid);
+          fwdArgs.push(String(usbLocalPort), String(httpPort));
+          usbStudioForwardProc = cp.spawn(py, fwdArgs, { cwd: root, env: buildUtf8PyEnv(), stdio: "ignore" });
+          usbStudioForwardProc.on("exit", () => { usbStudioForwardProc = null; });
+          for (let i = 0; i < 10; i++) {
+            await new Promise((res) => setTimeout(res, 250));
+            usbOk = await probeHttpStatus("127.0.0.1", usbLocalPort, tok, 500);
+            if (usbOk) break;
+          }
+        }
+        if (!usbOk) {
+          vscode.window.showErrorMessage("无法建立 USB 转发到手机 Web Studio (:8900)，请确认手机已打开 iAutoJS 并重试。");
           return;
         }
+        vscode.env.openExternal(vscode.Uri.parse(`http://127.0.0.1:${usbLocalPort}`));
+      } catch (_) {
+        vscode.window.showWarningMessage("尚未连通手机，请先点击『搜索局域网手机』或『搜索 USB 手机』连接一台设备！");
       }
-
-      let usbOk = await probeHttpStatus("127.0.0.1", usbLocalPort, tok, 600);
-      if (!usbOk) {
-        const { py } = getPythonAndCli(root);
-        const udid = await detectUsbUdid(root, py, preferredUdid);
-        if (usbStudioForwardProc) {
-          killProcessTree(usbStudioForwardProc);
-          usbStudioForwardProc = null;
-        }
-        const fwdArgs = ["-X", "utf8", "-m", "pymobiledevice3", "usbmux", "forward"];
-        if (udid) fwdArgs.push("--udid", udid);
-        fwdArgs.push(String(usbLocalPort), String(httpPort));
-        usbStudioForwardProc = cp.spawn(py, fwdArgs, { cwd: root, env: buildUtf8PyEnv(), stdio: "ignore" });
-        usbStudioForwardProc.on("exit", () => { usbStudioForwardProc = null; });
-        for (let i = 0; i < 10; i++) {
-          await new Promise((res) => setTimeout(res, 250));
-          usbOk = await probeHttpStatus("127.0.0.1", usbLocalPort, tok, 500);
-          if (usbOk) break;
-        }
-      }
-      vscode.env.openExternal(vscode.Uri.parse(`http://127.0.0.1:${usbLocalPort}`));
-    } catch (_) {
-      vscode.window.showWarningMessage("尚未连通手机，请先点击『搜索局域网手机』或『搜索 USB 手机』连接一台设备！");
-    }
   });
 
   // 10b. 同步找图小图
@@ -1219,7 +1256,7 @@ function activate(context) {
     outputChannel,
     statusItemDevice, statusItemProject, statusItemRun, statusItemPack, statusItemStop,
     cmdSearchLan, cmdSearchUsb, cmdConnectDisc, cmdManualWifi, cmdUsbActivate,
-    cmdLoadFolder, cmdRunProject, cmdRunSmart, cmdStop, cmdPack, cmdInstallPkg,
+    cmdLoadFolder, cmdRunProject, cmdRunSmart, cmdStop, cmdCheckProject, cmdPack, cmdInstallPkg,
     cmdStartServer, cmdCloudAdmin, cmdManual, cmdInspect, cmdWebStudio, cmdPullTemplates, cmdMenu,
     cmdOpenFile, cmdRevealDir, cmdRefresh
   );

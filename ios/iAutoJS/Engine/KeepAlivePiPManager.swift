@@ -108,6 +108,19 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         return fmt
     }()
 
+    private static let sharedMinuteFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm"
+        return fmt
+    }()
+
+    private static let sharedColorSpace = CGColorSpaceCreateDeviceRGB()
+    private static let sharedTitleFont: CTFont = CTFontCreateUIFontForLanguage(.emphasizedSystem, 16.5, nil) ?? CTFontCreateWithName("Helvetica-Bold" as CFString, 16.5, nil)
+    private static let sharedMonoFont: CTFont = CTFontCreateWithName("Menlo-Regular" as CFString, 14.0, nil)
+    private static let sharedWhiteCG = CGColor(colorSpace: sharedColorSpace, components: [1.0, 1.0, 1.0, 1.0])!
+    private static let sharedSubGrayCG = CGColor(colorSpace: sharedColorSpace, components: [0.78, 0.78, 0.78, 1.0])!
+    private static let sharedEmptyGrayCG = CGColor(colorSpace: sharedColorSpace, components: [0.58, 0.60, 0.65, 1.0])!
+
     override init() {
         super.init()
         let nc = NotificationCenter.default
@@ -136,11 +149,27 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             object: nil
         )
         setupVolumeEmergencyStopObserver()
+        MemoryAndDeviceMonitor.shared.registerCachePurgeHook { [weak self] in
+            self?.purgePiPRenderCaches()
+        }
+    }
+
+    private func purgePiPRenderCaches() {
+        renderQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pixelBufferPool = nil
+            self.lastRenderedSignature = ""
+            if let layer = self.displayLayer, !self.isPiPActive {
+                DispatchQueue.main.async {
+                    layer.flush()
+                }
+            }
+        }
     }
 
     deinit {
         volumeObservation?.invalidate()
-        renderTimer?.cancel()
+        stopRenderLoop()
         audioWatchdogTimer?.cancel()
         endTransientBackgroundShield()
         NotificationCenter.default.removeObserver(self)
@@ -373,21 +402,22 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         let startBlock = { [weak self] in
             guard let self = self else { return }
             self.endTransientBackgroundShield()
-            var createdId: UIBackgroundTaskIdentifier = .invalid
-            createdId = UIApplication.shared.beginBackgroundTask(withName: "iAutoJS-\(reason)") { [weak self] in
+            let box = BgTaskHolder()
+            let createdId = UIApplication.shared.beginBackgroundTask(withName: "iAutoJS-\(reason)") { [weak self] in
                 if let self = self {
                     self.endTransientBackgroundShield()
-                } else if createdId != .invalid {
-                    UIApplication.shared.endBackgroundTask(createdId)
+                } else {
+                    box.endIfValid()
                 }
             }
+            box.set(createdId)
             self.stateLock.lock()
             self.transientBgTask = createdId
             self.stateLock.unlock()
             if createdId != .invalid {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 22.0) { [weak self] in
                     guard let self = self else {
-                        UIApplication.shared.endBackgroundTask(createdId)
+                        box.endIfValid()
                         return
                     }
                     self.stateLock.lock()
@@ -395,7 +425,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
                     if match { self.transientBgTask = .invalid }
                     self.stateLock.unlock()
                     if match {
-                        UIApplication.shared.endBackgroundTask(createdId)
+                        box.endIfValid()
                     }
                 }
             }
@@ -566,7 +596,9 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         enqueueCurrentFrame(force: true)
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        _ = configureAudioSession()
+        audioQueue.async { [weak self] in
+            _ = self?.configureAudioSession()
+        }
         if autoStartPiPOnBackground && !isBackgroundAudioActive {
             setBackgroundAudioEnabled(true)
         }
@@ -592,7 +624,9 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     /// 预热画中画流并在驱动就绪或脚本启动前确保自动悬浮窗处于随时弹出状态
     func armAndTryAutoStartPiP(tryImmediateStart: Bool = true) {
         guard autoStartPiPOnBackground else { return }
-        _ = configureAudioSession()
+        audioQueue.async { [weak self] in
+            _ = self?.configureAudioSession()
+        }
         if !isBackgroundAudioActive {
             setBackgroundAudioEnabled(true)
         }
@@ -620,7 +654,9 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             self.stateLock.lock()
             let stillValid = (self.stashGeneration == gen)
             self.stateLock.unlock()
+            // 脚本运行期间禁止自动推窗手势，防止与自动化触控争锁或干扰前台画面
             guard stillValid, self.isPiPActive, self.autoStashPiPToRightMiddle else { return }
+            guard self.isScriptRunningProvider?() != true else { return }
 
             let res = SelfRunnerBridge.autoStashPictureInPictureToRightMiddle()
             let ok = (res["ok"] as? Bool) ?? false
@@ -636,6 +672,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
                     let validRetry = (self.stashGeneration == gen)
                     self.stateLock.unlock()
                     guard validRetry, self.isPiPActive, self.autoStashPiPToRightMiddle else { return }
+                    guard self.isScriptRunningProvider?() != true else { return }
                     let retryRes = SelfRunnerBridge.autoStashPictureInPictureToRightMiddle()
                     if (retryRes["ok"] as? Bool) == true && ((retryRes["alreadyStashed"] as? Bool) != true) {
                         LogStore.shared.info("📌 已自动将悬浮窗移至屏幕右侧中间并缩小贴边隐藏")
@@ -655,7 +692,9 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             LogStore.shared.warn("当前设备或窗口尚未就绪画中画控制器")
             return
         }
-        _ = configureAudioSession()
+        audioQueue.async { [weak self] in
+            _ = self?.configureAudioSession()
+        }
         if !isBackgroundAudioActive {
             setBackgroundAudioEnabled(true)
         }
@@ -670,19 +709,33 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     }
 
     private func startRenderLoop() {
-        renderTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: renderQueue)
-        timer.schedule(deadline: .now() + 0.1, repeating: 1.0)
+        timer.schedule(deadline: .now() + 0.1, repeating: 1.5)
         timer.setEventHandler { [weak self] in
             self?.renderAndEnqueueOnQueue(force: false)
         }
-        timer.resume()
+        stateLock.lock()
+        renderTimer?.cancel()
         renderTimer = timer
+        stateLock.unlock()
+        timer.resume()
     }
 
     private func stopRenderLoop() {
-        renderTimer?.cancel()
+        stateLock.lock()
+        let old = renderTimer
         renderTimer = nil
+        stateLock.unlock()
+        old?.cancel()
+        renderQueue.async { [weak self] in
+            self?.pixelBufferPool = nil
+            self?.lastRenderedSignature = ""
+            if let layer = self?.displayLayer {
+                DispatchQueue.main.async {
+                    layer.flush()
+                }
+            }
+        }
     }
 
     private func enqueueCurrentFrame(force: Bool) {
@@ -693,7 +746,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
 
     private func obtainReusablePixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
         if pixelBufferPool == nil {
-            let poolAttrs: [CFString: Any] = [kCVPixelBufferPoolMinimumBufferCountKey: 2]
+            let poolAttrs: [CFString: Any] = [kCVPixelBufferPoolMinimumBufferCountKey: 3]
             let pbAttrs: [CFString: Any] = [
                 kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
                 kCVPixelBufferWidthKey: width,
@@ -725,7 +778,9 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         let banner = bannerSnapshot
         stateLock.unlock()
         let recentLogs = LogStore.shared.snapshot(limit: 3)
-        let timeStr = Self.sharedTimeFormatter.string(from: Date())
+        // 待命态按分钟刷新避免 24h 空转狂推数万帧膨胀显存；脚本运行中每秒刷新实时秒级时钟
+        let nowDate = Date()
+        let timeStr = running ? Self.sharedTimeFormatter.string(from: nowDate) : Self.sharedMinuteFormatter.string(from: nowDate)
         let lastSeq = recentLogs.last?.seq ?? 0
         let sig = "\(running)|\(banner)|\(lastSeq)|\(timeStr)"
 
@@ -749,7 +804,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             }
 
             DispatchQueue.main.async {
-                if layer.status == .failed {
+                if layer.status == .failed || !running {
                     layer.flush()
                 }
                 layer.enqueue(sampleBuffer)
@@ -820,7 +875,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
 
         guard let baseAddr = CVPixelBufferGetBaseAddress(pb) else { return nil }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = sharedColorSpace
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
         guard let ctx = CGContext(
@@ -855,10 +910,10 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         }
         ctx.fillEllipse(in: CGRect(x: 14, y: ch - 28, width: 14, height: 14))
 
-        let titleFont = CTFontCreateUIFontForLanguage(.emphasizedSystem, 16.5, nil) ?? CTFontCreateWithName("Helvetica-Bold" as CFString, 16.5, nil)
-        let monoFont = CTFontCreateWithName("Menlo-Regular" as CFString, 14.0, nil)
-        let whiteCG = CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 1.0])!
-        let subGrayCG = CGColor(colorSpace: colorSpace, components: [0.78, 0.78, 0.78, 1.0])!
+        let titleFont = sharedTitleFont
+        let monoFont = sharedMonoFont
+        let whiteCG = sharedWhiteCG
+        let subGrayCG = sharedSubGrayCG
 
         let titleText = isRunning ? "iAutoJS 运行中 · \(banner)" : "iAutoJS 待命 · \(banner)"
         drawCoreTextLine(titleText, in: ctx, x: 36, topY: 11, maxWidth: cw - 142, canvasHeight: ch, font: titleFont, color: whiteCG)
@@ -866,7 +921,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
 
         var yOffset: CGFloat = 54
         if logs.isEmpty {
-            let emptyCG = CGColor(colorSpace: colorSpace, components: [0.58, 0.60, 0.65, 1.0])!
+            let emptyCG = sharedEmptyGrayCG
             drawCoreTextLine(
                 "等待脚本输出实时日志（点击暂停按钮可紧急停止脚本）",
                 in: ctx,
@@ -932,6 +987,33 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             )
         }
         return sb
+    }
+}
+
+/// 线程安全的 UIBackgroundTaskIdentifier 持有器（消除异步过期回调对可变局部变量的竞态）
+private final class BgTaskHolder {
+    private let lock = NSLock()
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    func set(_ newId: UIBackgroundTaskIdentifier) {
+        lock.lock()
+        id = newId
+        lock.unlock()
+    }
+
+    func endIfValid() {
+        lock.lock()
+        let current = id
+        id = .invalid
+        lock.unlock()
+        guard current != .invalid else { return }
+        if Thread.isMainThread {
+            UIApplication.shared.endBackgroundTask(current)
+        } else {
+            DispatchQueue.main.async {
+                UIApplication.shared.endBackgroundTask(current)
+            }
+        }
     }
 }
 

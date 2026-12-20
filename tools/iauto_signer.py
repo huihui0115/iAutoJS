@@ -613,6 +613,12 @@ def auto_sync_new_devices_via_apple_api(
             "新生成的描述文件缺少 get-task-allow 或 PacketTunnel 权限，已取消覆盖本地旧描述文件！"
         )
 
+    # 先写入新描述文件校验通过后再归档旧文件，防止中途写入失败掏空 certs/
+    main_tmp = CERTS_DIR / f".iauto_main_{ts}.tmp"
+    ext_tmp = CERTS_DIR / f".iauto_tunnel_{ts}.tmp"
+    main_tmp.write_bytes(new_main_bytes)
+    ext_tmp.write_bytes(new_ext_bytes)
+
     backup_dir = CERTS_DIR / "backup"
     backup_dir.mkdir(parents=True, exist_ok=True)
     for pf in list(CERTS_DIR.glob("*.mobileprovision")) + list(CERTS_DIR.glob("*.provisionprofile")):
@@ -623,10 +629,8 @@ def auto_sync_new_devices_via_apple_api(
         except Exception:
             continue
 
-    main_target = CERTS_DIR / "iauto_main.mobileprovision"
-    ext_target = CERTS_DIR / "iauto_tunnel.mobileprovision"
-    main_target.write_bytes(new_main_bytes)
-    ext_target.write_bytes(new_ext_bytes)
+    main_tmp.replace(CERTS_DIR / "iauto_main.mobileprovision")
+    ext_tmp.replace(CERTS_DIR / "iauto_tunnel.mobileprovision")
 
     asc.cleanup_old_auto_profiles("iauto_main_auto_", keep_id=main_prof_id)
     asc.cleanup_old_auto_profiles("iauto_tunnel_auto_", keep_id=ext_prof_id)
@@ -856,8 +860,9 @@ def sign_full_permission_ipa(
         raise RuntimeError(f"未找到待签名的原包: {unsigned_ipa}")
 
     output_ipa.parent.mkdir(parents=True, exist_ok=True)
-    if output_ipa.exists():
-        output_ipa.unlink()
+    tmp_out = output_ipa.with_name(f".{output_ipa.stem}.{os.getpid()}.tmp.ipa")
+    if tmp_out.exists():
+        tmp_out.unlink()
 
     cmd = [
         str(zsign_bin),
@@ -868,12 +873,15 @@ def sign_full_permission_ipa(
         "-b", main_prof["bundleId"],
         "-f",
         "-z", "6",
-        "-o", str(output_ipa),
+        "-o", str(tmp_out),
         str(unsigned_ipa),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if res.returncode != 0 or not output_ipa.is_file():
+    if res.returncode != 0 or not tmp_out.is_file():
+        if tmp_out.exists():
+            tmp_out.unlink()
         raise RuntimeError(f"zsign 签名失败:\n{res.stdout}\n{res.stderr}")
+    tmp_out.replace(output_ipa)
     return output_ipa
 
 
@@ -947,7 +955,7 @@ async def sign_install_and_activate(
     if not usb_devices:
         raise RuntimeError(f"未检测到 USB 连接的 iPhone！已生成签好名的 IPA: {signed_path}，请插线后重试。")
 
-    from oneclick_activator import activate_pipeline, pmd3_run
+    from oneclick_activator import activate_pipeline
 
     total = len(usb_devices)
     print(f"[3/4] 正在向 {total} 台 USB 连接的 iPhone 批量安装并写入永久脱机自激活凭证...")
@@ -957,34 +965,37 @@ async def sign_install_and_activate(
         udid = dev["udid"]
         title = f"{dev['name']} ({dev['model']} | {udid})"
         print(f"\n   ───▶ [{idx}/{total}] 正在处理: {title} ───")
-        # 覆盖安装前自动终止正在驻留保活的旧版 iAutoJS 主程序与 TunnelProv.appex 扩展进程，彻底消除 iOS 17-27 installd 等待锁死
-        try:
-            import oneclick_activator as _oa
-            from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
-            from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
-            from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
+        # 覆盖安装前仅对 iOS 17+ 设备经 RSD 终止残留主程序与 TunnelProv 扩展进程（iOS 15/16 老机型跳过避免无意义超时）
+        dev_ver_raw = str(dev.get("iosVersion") or "").split(".")[0]
+        is_ios17_plus = dev_ver_raw.isdigit() and int(dev_ver_raw) >= 17
+        if is_ios17_plus:
+            try:
+                import oneclick_activator as _oa
+                from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
+                from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+                from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
 
-            rsd = await _oa.userspace_tunnel.establish_userspace_rsd(serial=udid)
-            async with rsd:
-                async with DvtProvider(rsd) as dvt:
-                    async with DeviceInfo(dvt) as di:
-                        procs = await di.proclist()
-                        stale_targets = [
-                            p for p in procs
-                            if "iautojs" in str(p.get("name", "")).lower()
-                            or "tunnelprov" in str(p.get("name", "")).lower()
-                            or "iautojs.app" in str(p.get("realAppName", "")).lower()
-                        ]
-                    if stale_targets:
-                        async with ProcessControl(dvt) as pc:
-                            for st in stale_targets:
-                                try:
-                                    await pc.kill(int(st["pid"]))
-                                except Exception:
-                                    pass
-                        await asyncio.sleep(0.6)
-        except Exception:
-            pass
+                rsd = await _oa.userspace_tunnel.establish_userspace_rsd(serial=udid)
+                async with rsd:
+                    async with DvtProvider(rsd) as dvt:
+                        async with DeviceInfo(dvt) as di:
+                            procs = await di.proclist()
+                            stale_targets = [
+                                p for p in procs
+                                if "iautojs" in str(p.get("name", "")).lower()
+                                or "tunnelprov" in str(p.get("name", "")).lower()
+                                or "iautojs.app" in str(p.get("realAppName", "")).lower()
+                            ]
+                        if stale_targets:
+                            async with ProcessControl(dvt) as pc:
+                                for st in stale_targets:
+                                    try:
+                                        await pc.kill(int(st["pid"]))
+                                    except Exception:
+                                        pass
+                            await asyncio.sleep(0.6)
+            except Exception:
+                pass
 
         try:
             from pymobiledevice3.lockdown import create_using_usbmux

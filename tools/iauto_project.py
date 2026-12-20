@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v0.5.0 多文件脚本工程脚手架、局域网直发载荷组装与 IAPKG1 加密脚本包打包器
+iAutoJS v0.8.0 多文件脚本工程脚手架、打包前静态体检、局域网直发载荷组装与 IAPKG2 认证加密脚本包打包器
 打包后的脚本文件夹 build/<编号>/ 可直接放到任意 HTTP 服务器或本机 server_packages/<编号>/ 下，
 供手机端 iAutoJS 输入编号一键下载运行（手机端无明文 JS，且不可查看或编辑打包脚本源码）。
 """
@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -551,13 +552,15 @@ exports.runWarmupTask = function (cfg) {
   for (let i = 1; i <= total && !isStopped(); i++) {
     toast("正在刷第 " + i + "/" + total + " 条视频");
     tiktok.watch(6, 14);
-    if (chance(Number(cfg.likeRate ?? 0.15))) {
+    const likeProb = Number(cfg.likePercent ?? 15) / 100.0;
+    if (chance(Math.max(0, Math.min(1, likeProb)))) {
       tiktok.like();
     }
+    const beforeFp = capturePageFingerprint();
     tiktok.next();
 
-    // 检测 30 秒内页面是否有变化，防黑屏卡死
-    if (!waitPageChange(30000)) {
+    // 基于滑屏前指纹检测 30 秒内页面是否有变化，防黑屏卡死
+    if (!waitPageChangeSince(beforeFp, 30000)) {
       toast("页面 30 秒无变化，正在重启 TikTok！");
       restartApp("tiktok", 3500);
     }
@@ -762,20 +765,28 @@ def pack_project_folder(
         raise RuntimeError("bundle.iaenc 打包自校验未通过")
 
     target_root = Path(out_root).resolve() if out_root else (folder / "build")
+    target_root.mkdir(parents=True, exist_ok=True)
     pkg_out_dir = target_root / code
-    if pkg_out_dir.exists():
-        shutil.rmtree(pkg_out_dir)
-    pkg_out_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = target_root / f".{code}.staging.{os.getpid()}"
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+    staging_dir.mkdir(parents=True, exist_ok=True)
 
     file_list: List[str] = ["ui.json", "bundle.iaenc"]
-    (pkg_out_dir / "bundle.iaenc").write_bytes(encrypted_bytes)
-    (pkg_out_dir / "ui.json").write_text(json.dumps(ui_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    file_hashes: Dict[str, str] = {}
+    (staging_dir / "bundle.iaenc").write_bytes(encrypted_bytes)
+    file_hashes["bundle.iaenc"] = hashlib.sha256(encrypted_bytes).hexdigest()
+    ui_bytes = (json.dumps(ui_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    (staging_dir / "ui.json").write_bytes(ui_bytes)
+    file_hashes["ui.json"] = hashlib.sha256(ui_bytes).hexdigest()
 
     for rel_img, src_img_path in image_files.items():
-        dest_img = pkg_out_dir / rel_img
+        dest_img = staging_dir / rel_img
         dest_img.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_img_path, dest_img)
+        raw_img = src_img_path.read_bytes()
+        dest_img.write_bytes(raw_img)
         file_list.append(rel_img)
+        file_hashes[rel_img] = hashlib.sha256(raw_img).hexdigest()
 
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     manifest: Dict[str, Any] = {
@@ -783,6 +794,7 @@ def pack_project_folder(
         "code": code,
         "name": str(proj.get("name") or f"脚本 #{code}"),
         "version": str(proj.get("version") or "1.0.0"),
+        "fileHashes": file_hashes,
         "description": str(proj.get("description") or ""),
         "main": main_entry,
         "files": file_list,
@@ -791,18 +803,38 @@ def pack_project_folder(
     }
     if lic_server:
         manifest["licenseServer"] = lic_server
-    (pkg_out_dir / "manifest.json").write_text(
+    (staging_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+    # 原子替换输出目录：确保中途出错绝不破坏原有可下载的旧版包
+    backup_out = target_root / f".{code}.bak.{os.getpid()}"
+    if backup_out.exists():
+        shutil.rmtree(backup_out)
+    try:
+        if pkg_out_dir.exists():
+            pkg_out_dir.rename(backup_out)
+        staging_dir.rename(pkg_out_dir)
+        if backup_out.exists():
+            shutil.rmtree(backup_out)
+    except Exception:
+        if not pkg_out_dir.exists() and backup_out.exists():
+            backup_out.rename(pkg_out_dir)
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        raise
 
     server_copy_dir = ""
     if sync_to_local_server:
         DEFAULT_SERVER_PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
         srv_dest = DEFAULT_SERVER_PACKAGES_DIR / code
         if srv_dest.resolve() != pkg_out_dir.resolve():
+            srv_stage = DEFAULT_SERVER_PACKAGES_DIR / f".{code}.staging.{os.getpid()}"
+            if srv_stage.exists():
+                shutil.rmtree(srv_stage)
+            shutil.copytree(pkg_out_dir, srv_stage)
             if srv_dest.exists():
                 shutil.rmtree(srv_dest)
-            shutil.copytree(pkg_out_dir, srv_dest)
+            srv_stage.rename(srv_dest)
         server_copy_dir = str(srv_dest)
 
     return {
@@ -849,4 +881,119 @@ def build_install_payload_from_dir(folder_or_packed_dir: Path) -> Dict[str, Any]
         "uiJsonText": ui_text,
         "bundleBase64": bundle_b64,
         "imagesBase64": images_b64,
+    }
+
+
+def check_project_folder(folder_path: Path) -> Dict[str, Any]:
+    """
+    打包前静态工程体检器：
+    1. 校验 project.json / ui.json 格式与 JS 模块是否存在语法错误（若环境含 node）；
+    2. 校验代码中读取的 cfg.* / ui.get(...) 参数键是否已在 ui.json 中声明；
+    3. 校验 findImage / clickImage / humanTap / solveSlider 引用的小图是否存在于 images/；
+    4. 预警 require(...) 缺失模块与 threads.start() 疑似闭包捕获外部变量风险。
+    """
+    folder = Path(folder_path).resolve()
+    proj, ui_obj, modules, image_files = _collect_project_assets(folder)
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    ui_defaults = extract_default_ui_config(ui_obj)
+    ui_keys = set(ui_defaults.keys())
+    img_names_lower = {k.lower() for k in image_files.keys()}
+    img_basenames_lower = {Path(k).name.lower() for k in image_files.keys()}
+    mod_keys_lower = {k.lower() for k in modules.keys()}
+
+    cfg_read_re = re.compile(r"\bcfg\.([A-Za-z_][A-Za-z0-9_]*)\b")
+    ui_get_re = re.compile(r"""\bui\.get\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]""")
+    img_ref_re = re.compile(
+        r"""(?:findImage|findAllImages|existsImage|waitImage|clickImage|clickImageRandom|humanTap|solveSlider)\(\s*['"]([^'"]+\.(?:png|jpg|jpeg|webp))['"]""",
+        re.IGNORECASE,
+    )
+    req_re = re.compile(r"""\brequire\(\s*['"]((?:\./|\.\./)[^'"]+)['"]\s*\)""")
+    thread_fn_re = re.compile(r"\bthreads\.start\(\s*(?:async\s+)?(?:function\b[^(]*\(([^)]*)\)|\(([^)]*)\)\s*=>)")
+
+    node_bin = shutil.which("node")
+    for rel_js, content in modules.items():
+        if node_bin:
+            chk = subprocess.run(
+                [node_bin, "--check", str(folder / rel_js)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+            )
+            if chk.returncode != 0:
+                errors.append(f"[语法错误] {rel_js}: {(chk.stderr or chk.stdout).strip().splitlines()[0]}")
+
+        clean = strip_js_comments_safe(content)
+
+        # 检查 ui 参数键是否拼错
+        for k in sorted(set(cfg_read_re.findall(clean)) | set(ui_get_re.findall(clean))):
+            if ui_keys and k not in ui_keys:
+                warnings.append(f"[UI参数未声明] {rel_js} 读取了 '{k}'，但 ui.json 仅定义了: {', '.join(sorted(ui_keys))}")
+
+        # 检查图片引用是否存在
+        for img_ref in sorted(set(img_ref_re.findall(clean))):
+            norm_img = img_ref.replace("\\", "/").lstrip("./").lower()
+            base_img = Path(norm_img).name
+            if (
+                norm_img not in img_names_lower
+                and f"images/{norm_img}" not in img_names_lower
+                and base_img not in img_basenames_lower
+            ):
+                warnings.append(f"[缺少小图] {rel_js} 引用了 '{img_ref}'，但工程 images/ 目录下未找到该文件")
+
+        # 检查相对 require 是否能找到对应模块
+        caller_dir = Path(rel_js).parent
+        for req_target in sorted(set(req_re.findall(clean))):
+            cand_raw = (caller_dir / req_target).as_posix()
+            parts: List[str] = []
+            for p in cand_raw.split("/"):
+                if p in ("", "."):
+                    continue
+                if p == "..":
+                    if parts:
+                        parts.pop()
+                    continue
+                parts.append(p)
+            norm_mod = "/".join(parts)
+            cands = [norm_mod, f"{norm_mod}.js", f"{norm_mod}/index.js"]
+            if not any(c.lower() in mod_keys_lower for c in cands) and not any((folder / c).is_file() for c in cands):
+                errors.append(f"[缺少模块] {rel_js} 中 require('{req_target}') 找不到目标文件")
+
+        # 预警 threads.start 函数体内部疑似无参引用外部 cfg（仅检查对应函数体大括号范围，零误报）
+        for m in thread_fn_re.finditer(clean):
+            params_txt = (m.group(1) or m.group(2) or "").strip()
+            if params_txt:
+                continue
+            brace_pos = clean.find("{", m.end())
+            if brace_pos < 0 or brace_pos - m.end() > 16:
+                continue
+            depth = 0
+            end_pos = brace_pos
+            for idx in range(brace_pos, min(len(clean), brace_pos + 1200)):
+                ch = clean[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_pos = idx
+                        break
+            body_txt = clean[brace_pos : end_pos + 1]
+            if re.search(r"\bcfg\.", body_txt):
+                warnings.append(
+                    f"[多线程闭包提醒] {rel_js} 中 threads.start() 内部似乎直接使用了外部变量 cfg，请改用 threads.start((data) => {{ ... }}, cfg) 显式传参！"
+                )
+
+    return {
+        "ok": len(errors) == 0,
+        "code": proj["code"],
+        "name": proj.get("name", ""),
+        "moduleCount": len(modules),
+        "imageCount": len(image_files),
+        "uiKeyCount": len(ui_keys),
+        "errors": errors,
+        "warnings": warnings,
     }

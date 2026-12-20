@@ -808,8 +808,13 @@ final class SelfPairingController: ObservableObject {
                     self.phase = .activated(msg)
                 } else {
                     let msg = finalErr.isEmpty ? "Lockdown 自激活失败" : finalErr
-                    LogStore.shared.error(msg)
-                    self.phase = .failed(msg)
+                    if !silentAuto {
+                        LogStore.shared.error(msg)
+                        self.phase = .failed(msg)
+                    } else {
+                        LogStore.shared.warn("静默 Lockdown 自激活暂未就绪: \(msg)")
+                        self.phase = .idle
+                    }
                 }
             }
         }

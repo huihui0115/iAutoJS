@@ -27,6 +27,7 @@ from iauto_client import (
 from iauto_project import (
     build_debug_payload,
     build_install_payload_from_dir,
+    check_project_folder,
     init_project_folder,
     pack_project_folder,
 )
@@ -328,6 +329,22 @@ def _stream_logs_until_done(client: IAutoClient, seen_ids: set, wait_sec: int) -
 
 def cmd_project(args: argparse.Namespace) -> int:
     folder = Path(args.folder).resolve()
+    if args.sub == "check":
+        res = check_project_folder(folder)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res["ok"] else 1
+        print(
+            f"=== 🩺 iAutoJS 工程静态体检: #{res['code']} {res['name']} "
+            f"(模块 {res['moduleCount']} / 图片 {res['imageCount']} / UI参数 {res['uiKeyCount']}) ==="
+        )
+        for e in res["errors"]:
+            print(f"  ❌ {e}")
+        for w in res["warnings"]:
+            print(f"  ⚠️ {w}")
+        if not res["errors"] and not res["warnings"]:
+            print("  ✅ 全部检查通过，无语法错误、无缺失图片、无参数错配！")
+        return 0 if res["ok"] else 1
     if args.sub == "init":
         info = init_project_folder(folder, code=args.code, name=args.name or None)
         proj = info["project"]
@@ -467,6 +484,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_proj = sub.add_parser("project", help="v0.5.0 多文件脚本工程管理：初始化目录、局域网直发手机运行、加密打包与安装")
     proj_sub = sp_proj.add_subparsers(dest="sub", required=True)
+
+    sp_p_check = proj_sub.add_parser("check", help="打包前静态体检：检查 JS 语法、UI 参数键名匹配、缺失小图与多线程闭包陷阱")
+    sp_p_check.add_argument("folder", help="脚本工程文件夹路径")
+    sp_p_check.add_argument("--json", action="store_true", help="输出 JSON 体检报告")
 
     sp_p_init = proj_sub.add_parser("init", help="选择文件夹载入/初始化标准脚本工程 (src/ + images/ + ui/ + project.json)")
     sp_p_init.add_argument("folder", help="脚本工程文件夹路径")

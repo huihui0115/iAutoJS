@@ -406,12 +406,13 @@ final class MemoryAndDeviceMonitor: ObservableObject {
                 UIScreen.main.brightness = 0.02
                 LogStore.shared.info("已开启挂机省电防发热模式（屏幕亮度降至 2%，禁止自动息屏）")
             } else {
-                if let prev = self.savedBrightness {
+                // 若用户省电期间已手动调亮屏幕（> 5%），则尊重用户新亮度不强行拉回旧值
+                if let prev = self.savedBrightness, UIScreen.main.brightness <= 0.05 {
                     UIScreen.main.brightness = prev
-                    self.savedBrightness = nil
                 }
+                self.savedBrightness = nil
                 UserDefaults.standard.removeObject(forKey: Self.persistedBrightnessKey)
-                LogStore.shared.info("已恢复正常屏幕亮度")
+                LogStore.shared.info("已关闭省电模式并恢复屏幕亮度控制")
             }
         }
     }

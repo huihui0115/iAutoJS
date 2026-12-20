@@ -189,15 +189,20 @@ class IAutoClient:
         if self.base_url:
             return self.base_url
 
-        # 1. 显式指定了 host
-        if self.host_override and self.host_override.lower() != "usb":
-            port = self.port_override or int(self.cfg.get("port", 8900))
-            if not _http_status_reachable(self.host_override, port, timeout=1.8, api_token=self.api_token):
+        # 1. 显式指定了 host（完整兼容 IP、IP:port、http://IP:port、IPv6 与 usb[:udid]）
+        if self.host_override and not self.host_override.lower().startswith("usb"):
+            raw_h = self.host_override.strip()
+            normalized = raw_h if raw_h.startswith(("http://", "https://")) else f"http://{raw_h}"
+            parsed_h = urllib.parse.urlparse(normalized)
+            hostname = parsed_h.hostname or raw_h
+            disp_host = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+            port = self.port_override or parsed_h.port or int(self.cfg.get("port", 8900))
+            if not _http_status_reachable(disp_host, port, timeout=1.8, api_token=self.api_token):
                 raise RuntimeError(
-                    f"无法连接指定手机地址 http://{self.host_override}:{port}（请确认手机 iAutoJS 已打开且处于同一局域网）。"
+                    f"无法连接指定手机地址 http://{disp_host}:{port}（请确认手机 iAutoJS 已打开且处于同一局域网）。"
                 )
-            self.base_url = f"http://{self.host_override}:{port}"
-            self.channel = f"wifi({self.host_override}:{port})"
+            self.base_url = f"http://{disp_host}:{port}"
+            self.channel = f"wifi({disp_host}:{port})"
             return self.base_url
 
         mode = str(self.cfg.get("mode", "auto")).lower()
@@ -424,7 +429,7 @@ class IAutoClient:
 
         req_pattern = re.compile(r"""require\(\s*['"]((?:\./|\.\./)[^'"]+)['"]\s*\)""")
         img_pattern = re.compile(
-            r"""(?:findImage|findAllImages|existsImage|waitImage|clickImage|clickImageRandom)\(\s*['"]([^'"]+)['"]"""
+            r"""(?:findImage|findAllImages|existsImage|waitImage|clickImage|clickImageRandom|humanTap|solveSlider)\(\s*['"]([^'"]+)['"]"""
         )
 
         def _try_sync_template(img_ref: str, caller_dir: Path) -> None:
@@ -547,13 +552,17 @@ class IAutoClient:
         downloaded: List[str] = []
         skipped: List[str] = []
         for fname in remote_files:
-            raw = self.pull_binary_file(f"templates/{fname}")
-            dest = images_dir / fname
+            rel_norm = str(fname).replace("\\", "/").lstrip("/")
+            if ".." in rel_norm.split("/"):
+                continue
+            raw = self.pull_binary_file(f"templates/{rel_norm}")
+            dest = images_dir / rel_norm
+            dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.is_file() and dest.read_bytes() == raw:
-                skipped.append(fname)
+                skipped.append(rel_norm)
                 continue
             dest.write_bytes(raw)
-            downloaded.append(fname)
+            downloaded.append(rel_norm)
         return {
             "ok": True,
             "imagesDir": str(images_dir),
@@ -606,15 +615,18 @@ class IAutoClient:
                 if not st.get("jsRunning"):
                     break
 
-        dev_key = f"{st.get('bundleId', '')}:{st.get('pid', 0)}:{Path(project_folder).resolve()}"
-        cache_all: Dict[str, Dict[str, str]] = {}
+        dev_id_key = f"{st.get('bundleId', '')}:{st.get('pid', 0)}"
+        proj_resolved = str(Path(project_folder).resolve())
+        cache_all: Dict[str, Any] = {}
         if DEBUG_IMG_CACHE_FILE.is_file():
             try:
                 cache_all = json.loads(DEBUG_IMG_CACHE_FILE.read_text(encoding="utf-8-sig"))
             except Exception:
                 cache_all = {}
-        known_hashes = cache_all.get(dev_key)
-        # 仅对 Build 19+ 支持 incrementalImages 的新包启用增量免重传
+        # 仅当手机上一次运行的是同一个工程且同一 PID 时才启用增量免重传，杜绝 A->B->A 切工程漏图！
+        last_proj_on_dev = cache_all.get(f"__last_proj__:{dev_id_key}")
+        dev_key = f"{dev_id_key}:{proj_resolved}"
+        known_hashes = cache_all.get(dev_key) if last_proj_on_dev == proj_resolved else None
         supports_inc = int(str(st.get("buildNumber", "0")) or "0") >= 19 if str(st.get("buildNumber", "")).isdigit() else False
         payload, cur_hashes = build_debug_payload(
             project_folder,
@@ -624,7 +636,10 @@ class IAutoClient:
         if res.get("ok") and supports_inc:
             SNAP_DIR.mkdir(parents=True, exist_ok=True)
             cache_all[dev_key] = cur_hashes
-            DEBUG_IMG_CACHE_FILE.write_text(json.dumps(cache_all, ensure_ascii=False, indent=2), encoding="utf-8")
+            cache_all[f"__last_proj__:{dev_id_key}"] = proj_resolved
+            tmp_cache = DEBUG_IMG_CACHE_FILE.with_suffix(".json.tmp")
+            tmp_cache.write_text(json.dumps(cache_all, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_cache.replace(DEBUG_IMG_CACHE_FILE)
         return res, payload
 
     def install_package_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:

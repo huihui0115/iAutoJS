@@ -33,7 +33,7 @@ on:
 
 jobs:
   build-unsigned-ipa:
-    name: 编译 iAutoJS-unsigned.ipa v0.7.0 (Rust + Swift/ObjC arm64)
+    name: 编译 iAutoJS-unsigned.ipa v0.8.0 (Rust + Swift/ObjC arm64)
     runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 30
 

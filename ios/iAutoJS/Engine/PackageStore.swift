@@ -780,12 +780,15 @@ final class PackageStore: ObservableObject {
                 req.httpBody = bodyData
 
                 let sem = DispatchSemaphore(value: 0)
+                let respBox = NSLock()
                 var respDict: [String: Any]?
                 let task = URLSession.shared.dataTask(with: req) { data, _, err in
                     if err == nil,
                        let data = data,
                        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                        respBox.lock()
                         respDict = obj
+                        respBox.unlock()
                     }
                     sem.signal()
                 }
@@ -793,8 +796,11 @@ final class PackageStore: ObservableObject {
                 if sem.wait(timeout: .now() + 6.0) == .timedOut {
                     task.cancel()
                 }
+                respBox.lock()
+                let safeResp = respDict
+                respBox.unlock()
 
-                if let resp = respDict {
+                if let resp = safeResp {
                     let ok = (resp["ok"] as? Bool) ?? false
                     if ok {
                         let expTs = (resp["expiresAtTs"] as? NSNumber)?.int64Value ?? 0
@@ -815,6 +821,9 @@ final class PackageStore: ObservableObject {
                                 NSLocalizedDescriptionKey: "授权服务器响应签名校验未通过或卡密已过期"
                             ]))
                         }
+                        let prevMaxSeen = (state["maxSeenTs"] as? NSNumber)?.int64Value ?? 0
+                        let serverNowTs = (resp["serverTimeTs"] as? NSNumber)?.int64Value ?? nowSec
+                        let newMaxSeen = max(prevMaxSeen, max(serverNowTs, nowSec))
                         let newState: [String: Any] = [
                             "licenseKey": licKey,
                             "planName": plan,
@@ -822,7 +831,8 @@ final class PackageStore: ObservableObject {
                             "expiresAtTs": expTs,
                             "graceUntilTs": graceTs,
                             "ticketSig": sig,
-                            "verifiedAt": nowSec
+                            "verifiedAt": nowSec,
+                            "maxSeenTs": newMaxSeen
                         ]
                         saveLicenseState(forCode: safeCode, state: newState)
                         let remHours = max(0.0, round(Double(expTs - nowSec) / 360.0) / 10.0)
@@ -859,10 +869,22 @@ final class PackageStore: ObservableObject {
             graceUntilTs: graceTs,
             planName: plan
         )
+        // 单调时间水位线检测：拦截通过回拨系统时钟绕过离线票据过期的异常行为
+        let maxSeenTs = (state["maxSeenTs"] as? NSNumber)?.int64Value ?? 0
+        if maxSeenTs > 0 && nowSec + 300 < maxSeenTs {
+            return .failure(NSError(domain: "License", code: 403, userInfo: [
+                NSLocalizedDescriptionKey: "🔑 检测到系统时间异常回拨，请联网校准时间后重新校验卡密"
+            ]))
+        }
         if !savedSig.isEmpty,
            Self.constantTimeEquals(Data(savedSig.utf8), Data(expectedSig.utf8)),
            nowSec < expTs,
            nowSec < graceTs {
+            if nowSec > maxSeenTs {
+                var bumped = state
+                bumped["maxSeenTs"] = nowSec
+                saveLicenseState(forCode: safeCode, state: bumped)
+            }
             let remHours = max(0.0, round(Double(expTs - nowSec) / 360.0) / 10.0)
             return .success([
                 "licensed": true,
@@ -1033,11 +1055,22 @@ final class PackageStore: ObservableObject {
                 return
             }
 
-            // 下载所有包文件（保留已存在的 user_config.json 不被覆盖）
-            var downloadedFiles: [(URL, Data)] = []
+            // 流式写入临时 staging 目录再原子替换目标文件（避免 2GB 老机型同时把整个多图大包常驻内存数组）
+            let fm = FileManager.default
+            let stagingDir = fm.temporaryDirectory.appendingPathComponent("iauto_pkg_stage_\(safeCode)_\(UUID().uuidString.prefix(8))", isDirectory: true)
+            defer { try? fm.removeItem(at: stagingDir) }
+            do {
+                try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            } catch {
+                finish(false, "创建临时下载目录失败: \(error.localizedDescription)")
+                return
+            }
+
+            var stagedRelPaths: [String] = []
             for relFile in mf.files {
                 if relFile == "manifest.json" || relFile == "user_config.json" { continue }
-                guard let destURL = Self.resolveSafeFileInPackage(pkgDir: pkgDir, relativePath: relFile) else {
+                guard let stageDestURL = Self.resolveSafeFileInPackage(pkgDir: stagingDir, relativePath: relFile),
+                      Self.resolveSafeFileInPackage(pkgDir: pkgDir, relativePath: relFile) != nil else {
                     finish(false, "包清单包含非法路径: \(relFile)")
                     return
                 }
@@ -1053,7 +1086,9 @@ final class PackageStore: ObservableObject {
                 }
                 guard let fileData = Self.syncFetchData(url: fileURL, authToken: authToken, timeoutSec: 25) else {
                     if relFile == "ui.json" {
-                        downloadedFiles.append((destURL, Data("{}".utf8)))
+                        try? fm.createDirectory(at: stageDestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try? Data("{}".utf8).write(to: stageDestURL, options: .atomic)
+                        stagedRelPaths.append(relFile)
                         continue
                     }
                     finish(false, "下载组件失败: \(relFile)")
@@ -1064,7 +1099,6 @@ final class PackageStore: ObservableObject {
                         finish(false, "bundle.iaenc 校验或解密失败（包编号不匹配或文件损坏）")
                         return
                     }
-                    // 以加密包内防篡改的 requireLicense 标记为准对齐清单
                     if dec.requireLicense {
                         mf.requireLicense = true
                         if !dec.licenseServer.isEmpty {
@@ -1072,19 +1106,32 @@ final class PackageStore: ObservableObject {
                         }
                     }
                 }
-                downloadedFiles.append((destURL, fileData))
+                do {
+                    try fm.createDirectory(at: stageDestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try fileData.write(to: stageDestURL, options: .atomic)
+                    stagedRelPaths.append(relFile)
+                } catch {
+                    finish(false, "缓存组件失败 (\(relFile)): \(error.localizedDescription)")
+                    return
+                }
             }
 
             self.ioLock.lock()
             do {
-                try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
+                try fm.createDirectory(at: pkgDir, withIntermediateDirectories: true)
                 let oldImagesDir = pkgDir.appendingPathComponent("images", isDirectory: true)
-                if FileManager.default.fileExists(atPath: oldImagesDir.path) {
-                    try? FileManager.default.removeItem(at: oldImagesDir)
+                if fm.fileExists(atPath: oldImagesDir.path) {
+                    try? fm.removeItem(at: oldImagesDir)
                 }
-                for (destURL, data) in downloadedFiles {
-                    try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try data.write(to: destURL, options: .atomic)
+                for relFile in stagedRelPaths {
+                    if let srcURL = Self.resolveSafeFileInPackage(pkgDir: stagingDir, relativePath: relFile),
+                       let dstURL = Self.resolveSafeFileInPackage(pkgDir: pkgDir, relativePath: relFile) {
+                        try fm.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if fm.fileExists(atPath: dstURL.path) {
+                            try? fm.removeItem(at: dstURL)
+                        }
+                        try fm.moveItem(at: srcURL, to: dstURL)
+                    }
                 }
                 let savedMfData = try JSONEncoder().encode(mf)
                 try savedMfData.write(to: pkgDir.appendingPathComponent("manifest.json"), options: .atomic)
@@ -1108,13 +1155,16 @@ final class PackageStore: ObservableObject {
             req.setValue(tk, forHTTPHeaderField: "X-IAuto-Token")
         }
         let sem = DispatchSemaphore(value: 0)
+        let boxLock = NSLock()
         var outData: Data?
         let task = URLSession.shared.dataTask(with: req) { data, resp, err in
             if err == nil,
                let http = resp as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
                let data = data {
+                boxLock.lock()
                 outData = data
+                boxLock.unlock()
             }
             sem.signal()
         }
@@ -1122,6 +1172,8 @@ final class PackageStore: ObservableObject {
         if sem.wait(timeout: .now() + timeoutSec + 1.0) == .timedOut {
             task.cancel()
         }
+        boxLock.lock()
+        defer { boxLock.unlock() }
         return outData
     }
 

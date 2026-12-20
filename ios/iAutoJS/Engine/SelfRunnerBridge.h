@@ -61,6 +61,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 显式请求开启系统自动化模式 (enableAutomationModeWithError:)，必要时会弹出密码确认框
 + (NSDictionary<NSString *, id> *)enableAutomationMode;
 
+/// 重置无障碍子系统加载缓存（testmanagerd 重连或授权恢复后调用自愈）
++ (void)resetAXSubsystemState;
+
+/// 获取最近一次截屏失败的详细诊断原因（供 HTTP 503 返回清晰错误）
++ (NSString *)lastScreenshotErrorMessage;
+
 /// 通过 XCAXClient_iOS 直接拉取当前前台应用原生无障碍节点树（跳过空闲等待，含父子层级与 SpringBoard 合并）
 + (NSDictionary<NSString *, id> *)dumpForegroundNodesWithMaxDepth:(NSInteger)maxDepth
                                                        maxNodes:(NSInteger)maxNodes

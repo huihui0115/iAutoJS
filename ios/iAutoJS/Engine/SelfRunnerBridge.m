@@ -28,6 +28,8 @@ static NSMutableArray<NSString *> *sRecentAXElementOrder = nil;
 static uint64_t sNextNodeUIDCounter = 1000;
 static const NSUInteger kMaxCachedAXElements = 3200;
 static NSString *sLastForegroundSummary = @"";
+static NSString *sLastScreenshotError = @"";
+static BOOL sAXSubsystemLoaded = NO;
 static NSDictionary<NSString *, id> *sCachedForegroundInfo = nil;
 static CFAbsoluteTime sCachedForegroundInfoTime = 0;
 
@@ -1013,6 +1015,31 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     return nil;
 }
 
++ (void)resetAXSubsystemState {
+    [self ensureAXCacheInitialized];
+    [sAXElementCacheLock lock];
+    sAXSubsystemLoaded = NO;
+    sCachedForegroundInfo = nil;
+    sCachedForegroundInfoTime = 0;
+    sLastScreenshotError = @"";
+    [sAXElementCacheLock unlock];
+}
+
++ (NSString *)lastScreenshotErrorMessage {
+    [self ensureAXCacheInitialized];
+    [sAXElementCacheLock lock];
+    NSString *msg = sLastScreenshotError ?: @"";
+    [sAXElementCacheLock unlock];
+    return msg;
+}
+
++ (void)setLastScreenshotErrorMessage:(NSString *)msg {
+    [self ensureAXCacheInitialized];
+    [sAXElementCacheLock lock];
+    sLastScreenshotError = msg ?: @"";
+    [sAXElementCacheLock unlock];
+}
+
 + (NSDictionary<NSString *, id> *)dumpForegroundNodesWithMaxDepth:(NSInteger)maxDepth
                                                        maxNodes:(NSInteger)maxNodes
                                              includeSpringBoard:(BOOL)includeSpringBoard {
@@ -1020,6 +1047,31 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                                         maxNodes:maxNodes
                                      maxChildren:80
                               includeSpringBoard:includeSpringBoard];
+}
+
++ (void)resetAXSubsystemState {
+    [self ensureAXCacheInitialized];
+    [sAXElementCacheLock lock];
+    sAXSubsystemLoaded = NO;
+    sCachedForegroundInfo = nil;
+    sCachedForegroundInfoTime = 0;
+    sLastScreenshotError = @"";
+    [sAXElementCacheLock unlock];
+}
+
++ (NSString *)lastScreenshotErrorMessage {
+    [self ensureAXCacheInitialized];
+    [sAXElementCacheLock lock];
+    NSString *msg = sLastScreenshotError ?: @"";
+    [sAXElementCacheLock unlock];
+    return msg;
+}
+
++ (void)setLastScreenshotErrorMessage:(NSString *)msg {
+    [self ensureAXCacheInitialized];
+    [sAXElementCacheLock lock];
+    sLastScreenshotError = msg ?: @"";
+    [sAXElementCacheLock unlock];
 }
 
 + (NSDictionary<NSString *, id> *)dumpForegroundNodesWithMaxDepth:(NSInteger)maxDepth
@@ -1036,8 +1088,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             return @{ @"ok": @NO, @"message": @"无法获取 XCAXClient_iOS（请先加载 XCUIAutomation 并建立 DaemonSession）" };
         }
 
-        // 仅在首次成功加载无障碍子系统后缓存状态，并收紧 AX IPC 超时至 1.5s
-        static BOOL sAXSubsystemLoaded = NO;
+        // 仅在首次成功加载无障碍子系统后缓存状态，并收紧 AX IPC 超时至 1.5s（重连时可经 resetAXSubsystemState 重置）
         if (!sAXSubsystemLoaded) {
             BOOL loadOk = YES;
             SEL loadAXSel = NSSelectorFromString(@"loadAccessibility:");
@@ -1397,6 +1448,15 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 return YES;
             }
             *errorOut = err ? (err.localizedDescription ?: [err description]) : @"synthesizeWithError 返回 NO";
+            // 仅在明确未实现/无授权瞬态以外不重复派发事件，避免一次点击被双发
+            NSString *lowerErr = [*errorOut lowercaseString];
+            BOOL safeToRetryAlt = ([lowerErr containsString:@"unrecognized selector"] ||
+                                   [lowerErr containsString:@"not supported"] ||
+                                   [lowerErr containsString:@"not implemented"] ||
+                                   [lowerErr containsString:@"no event synthesizer"]);
+            if (!safeToRetryAlt) {
+                return NO;
+            }
         }
 
         NSTimeInterval waitTimeout = MAX(5.0, expectedDuration + 4.0);
@@ -1417,7 +1477,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                     dispatch_semaphore_signal(sem);
                 };
                 NSInteger argCnt = [self expectedCompletionBlockArgCountForTarget:evSynth selector:sessSynthSel];
-                if (argCnt == 1) {
+                if (argCnt == 2) {
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(evSynth, sessSynthSel, record, completion);
+                } else if (argCnt == 1) {
                     void (^completion1)(NSError * _Nullable) = ^(NSError * _Nullable err) {
                         cbOk = (err == nil);
                         cbErr = err ? (err.localizedDescription ?: [err description]) : @"";
@@ -1425,7 +1487,13 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                     };
                     ((void (*)(id, SEL, id, id))objc_msgSend)(evSynth, sessSynthSel, record, completion1);
                 } else {
-                    ((void (*)(id, SEL, id, id))objc_msgSend)(evSynth, sessSynthSel, record, completion);
+                    // 未知协议编码时仅读取单寄存器返回值，杜绝 ARM64 脏 x2 寄存器风险
+                    void (^completionSafe)(uintptr_t) = ^(uintptr_t a1) {
+                        cbOk = (a1 == 0 || a1 == 1);
+                        cbErr = cbOk ? @"" : @"eventSynthesizer 返回非成功状态";
+                        dispatch_semaphore_signal(sem);
+                    };
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(evSynth, sessSynthSel, record, completionSafe);
                 }
                 if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitTimeout * NSEC_PER_SEC))) == 0 && cbOk) {
                     *errorOut = @"";
@@ -1861,20 +1929,33 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     @autoreleasepool {
     @try {
         Class screenCls = NSClassFromString(@"XCUIScreen");
-        if (screenCls == Nil) { return nil; }
+        if (screenCls == Nil) {
+            [self setLastScreenshotErrorMessage:@"XCUIScreen 未加载（驱动未激活或尚未完成 DaemonSession 握手）"];
+            return nil;
+        }
         SEL mainSel = NSSelectorFromString(@"mainScreen");
         SEL shotSel = NSSelectorFromString(@"screenshot");
-        if (![screenCls respondsToSelector:mainSel]) { return nil; }
+        if (![screenCls respondsToSelector:mainSel]) {
+            [self setLastScreenshotErrorMessage:@"XCUIScreen 缺少 mainScreen 接口"];
+            return nil;
+        }
         id mainScreen = ((id (*)(id, SEL))objc_msgSend)(screenCls, mainSel);
-        if (mainScreen == nil || ![mainScreen respondsToSelector:shotSel]) { return nil; }
+        if (mainScreen == nil || ![mainScreen respondsToSelector:shotSel]) {
+            [self setLastScreenshotErrorMessage:@"XCUIScreen.mainScreen 不可用或缺少 screenshot 接口"];
+            return nil;
+        }
 
         id shot = ((id (*)(id, SEL))objc_msgSend)(mainScreen, shotSel);
-        if (shot == nil) { return nil; }
+        if (shot == nil) {
+            [self setLastScreenshotErrorMessage:@"截屏返回空（可能处于锁屏、息屏或系统授权失效状态）"];
+            return nil;
+        }
 
         SEL imgSel = NSSelectorFromString(@"image");
         if ([shot respondsToSelector:imgSel]) {
             id img = ((id (*)(id, SEL))objc_msgSend)(shot, imgSel);
             if ([img isKindOfClass:[UIImage class]]) {
+                [self setLastScreenshotErrorMessage:@""];
                 return (UIImage *)img;
             }
         }
@@ -1882,11 +1963,21 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         if ([shot respondsToSelector:pngSel]) {
             NSData *png = ((id (*)(id, SEL))objc_msgSend)(shot, pngSel);
             if ([png isKindOfClass:[NSData class]] && png.length > 0) {
-                return [UIImage imageWithData:png];
+                UIImage *decoded = [UIImage imageWithData:png];
+                [self setLastScreenshotErrorMessage:decoded ? @"" : @"截图 PNG 解码失败"];
+                return decoded;
             }
         }
+        [self setLastScreenshotErrorMessage:@"XCUIScreenshot 未返回图像数据（可能设备已锁屏）"];
         return nil;
-    } @catch (NSException *ignored) {
+    } @catch (NSException *exc) {
+        NSString *reason = exc.reason ?: exc.name ?: @"未知截屏异常";
+        [self setLastScreenshotErrorMessage:[NSString stringWithFormat:@"截屏异常: %@", reason]];
+        if ([[reason lowercaseString] containsString:@"not authorized"]) {
+            [sAXElementCacheLock lock];
+            sAXSubsystemLoaded = NO;
+            [sAXElementCacheLock unlock];
+        }
         return nil;
     } @finally {
         [sXCTestDriverLock unlock];
@@ -1901,8 +1992,11 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     @autoreleasepool {
         UIImage *img = [self captureScreenshotImage];
         if (img == nil) {
+            NSString *detail = [self lastScreenshotErrorMessage];
+            if (detail.length == 0) { detail = @"截屏失败（请确认手机已解锁且驱动已激活）"; }
             errOut = [NSError errorWithDomain:@"iAutoJS"
-                                         code:1
+                                         code:503
+                                     userInfo:@{ NSLocalizedDescriptionKey: detail }];
                                      userInfo:@{NSLocalizedDescriptionKey: @"无法获取屏幕画面（请确认驱动已激活）"}];
         } else {
             CGFloat q = (CGFloat)MAX(0.1, MIN(1.0, quality));
@@ -1975,7 +2069,14 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             __block BOOL ok = NO;
             __block NSString *errMsg = @"";
             NSInteger argCnt = [self expectedCompletionBlockArgCountForTarget:session selector:launchSel];
-            if (argCnt == 1) {
+            if (argCnt == 2) {
+                void (^completion2)(BOOL, NSError * _Nullable) = ^(BOOL launched, NSError * _Nullable err) {
+                    ok = launched && (err == nil);
+                    errMsg = err ? (err.localizedDescription ?: [err description]) : @"";
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, id, id, id, id))objc_msgSend)(session, launchSel, nil, bundleID, @[], @{}, completion2);
+            } else if (argCnt == 1) {
                 void (^completion1)(NSError * _Nullable) = ^(NSError * _Nullable err) {
                     ok = (err == nil);
                     errMsg = err ? (err.localizedDescription ?: [err description]) : @"";
@@ -1983,12 +2084,12 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 };
                 ((void (*)(id, SEL, id, id, id, id, id))objc_msgSend)(session, launchSel, nil, bundleID, @[], @{}, completion1);
             } else {
-                void (^completion2)(BOOL, NSError * _Nullable) = ^(BOOL launched, NSError * _Nullable err) {
-                    ok = launched && (err == nil);
-                    errMsg = err ? (err.localizedDescription ?: [err description]) : @"";
+                void (^completionSafe)(uintptr_t) = ^(uintptr_t a1) {
+                    ok = (a1 == 0 || a1 == 1);
+                    errMsg = ok ? @"" : @"launchApplication 返回非成功状态";
                     dispatch_semaphore_signal(sem);
                 };
-                ((void (*)(id, SEL, id, id, id, id, id))objc_msgSend)(session, launchSel, nil, bundleID, @[], @{}, completion2);
+                ((void (*)(id, SEL, id, id, id, id, id))objc_msgSend)(session, launchSel, nil, bundleID, @[], @{}, completionSafe);
             }
             long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)));
             if (waited != 0) {
@@ -2060,11 +2161,13 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             }
         }
 
-        // 2. 兜底使用 XCUIApplication.terminate（避免 dispatch_sync 死锁：后台线程走 dispatch_async + 3.5s 超时信号量）
+        // 2. 兜底使用 XCUIApplication.terminate（先解锁 sXCTestDriverLock 再切主线程，彻底消灭主线程互等死锁）
         Class xcAppCls = NSClassFromString(@"XCUIApplication");
         SEL initBidSel = NSSelectorFromString(@"initWithBundleIdentifier:");
         SEL termSel = NSSelectorFromString(@"terminate");
         if (xcAppCls != Nil && [xcAppCls instancesRespondToSelector:initBidSel] && [xcAppCls instancesRespondToSelector:termSel]) {
+            [sXCTestDriverLock unlock];
+            __block BOOL lockReacquired = NO;
             __block BOOL termDone = NO;
             void (^runOnMain)(void) = ^{
                 @try {
@@ -2085,6 +2188,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 });
                 dispatch_semaphore_wait(mainSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)));
             }
+            [sXCTestDriverLock lock];
+            lockReacquired = YES;
+            (void)lockReacquired;
             if (termDone) {
                 return @{ @"ok": @YES, @"bundleID": bundleID, @"via": @"XCUIApplication" };
             }
@@ -2163,7 +2269,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             }
         }
 
-        // 3. 兜底走 UIApplication.openURL（异步派发 + 超时保护，永不阻塞卡死）
+        // 3. 兜底走 UIApplication.openURL（先释放驱动锁再切主线程，彻底消灭死锁风险）
+        [sXCTestDriverLock unlock];
         __block BOOL uiOpened = NO;
         dispatch_semaphore_t uiSem = dispatch_semaphore_create(0);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2173,6 +2280,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             }];
         });
         dispatch_semaphore_wait(uiSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)));
+        [sXCTestDriverLock lock];
         return @{ @"ok": @(uiOpened), @"url": urlString, @"via": @"UIApplication" };
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
@@ -2529,15 +2637,12 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             NSArray<NSString *> *exactSubstrings = @[
                 @"picture in picture", @"pictureinpicture", @"picture-in-picture",
                 @"画中画", @"隐藏画中画", @"显示画中画", @"关闭画中画", @"恢复全屏幕",
-                @"pgcontrols", @"pgpicture", @"pghosted", @"sbpip", @"pegasus", @"stash"
+                @"pgcontrols", @"pgpicture", @"pghosted", @"sbpip"
             ];
             for (NSString *kw in exactSubstrings) {
                 if ([idLower containsString:kw] || [lblLower containsString:kw] || [ttlLower containsString:kw]) {
                     return YES;
                 }
-            }
-            if ([ident containsString:@"PIP"] || [idLower hasPrefix:@"pip"] || [idLower hasSuffix:@"pip"]) {
-                return YES;
             }
             return NO;
         };
@@ -2584,79 +2689,59 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             bestPiPRect = unionControlsRect;
         }
 
-        // 二级几何结构兜底：当前台不是 SpringBoard 桌面时，匹配 SpringBoard 层中含按钮子节点的唯一非全屏悬浮窗容器
-        if (CGRectIsNull(bestPiPRect) && primaryFgPid > 0 && primaryFgPid != sysAppPid) {
-            for (NSDictionary *nd in sbNodes) {
-                CGRect r = rectOfNode(nd);
-                if (CGRectIsNull(r)) { continue; }
-                if (r.origin.y >= 26.0 && (r.origin.y + r.size.height) <= (screenH - 18.0) &&
-                    r.size.width >= 85.0 && r.size.width <= (screenW - 12.0) &&
-                    r.size.height >= 42.0 && r.size.height <= 240.0) {
-                    NSArray *childIds = [nd[@"childUids"] isKindOfClass:[NSArray class]] ? nd[@"childUids"] : @[];
-                    BOOL hasBtn = NO;
-                    for (NSString *cid in childIds) {
-                        NSDictionary *ch = nodeByUid[cid];
-                        if ([ch[@"type"] isEqualToString:@"Button"]) {
-                            hasBtn = YES;
-                            break;
-                        }
-                    }
-                    if (hasBtn) {
-                        bestPiPRect = r;
-                        break;
-                    }
-                }
-            }
-        }
-
         if (CGRectIsNull(bestPiPRect)) {
             // iOS 17-27 下 PGHostedWindow 由系统合成器独立渲染，SpringBoard 无障碍树不暴露其屏幕坐标：
-            // 直接对进程内截屏的右边缘与四个标准停靠角落进行微网格特征底色采样（耗时 < 5ms），精准定位我们的深蓝黑画中画卡片！
+            // 先执行 1/4 低内存缩采样（<0.8MB，绝不冲击 2GB 老机型）并校验横竖屏方向一致，再匹配画中画顶部状态栏 + 深蓝黑画布双重特征！
             UIImage *shot = [self captureScreenshotImage];
             CGImageRef cgImg = shot.CGImage;
             if (cgImg != NULL) {
-                size_t imgW = CGImageGetWidth(cgImg);
-                size_t imgH = CGImageGetHeight(cgImg);
-                if (imgW >= 200 && imgH >= 200) {
-                    uint8_t *rawBuf = (uint8_t *)calloc(imgW * imgH * 4, sizeof(uint8_t));
+                size_t rawW = CGImageGetWidth(cgImg);
+                size_t rawH = CGImageGetHeight(cgImg);
+                BOOL imgPortrait = (rawH >= rawW);
+                BOOL scrPortrait = (screenH >= screenW);
+                if (rawW >= 200 && rawH >= 200 && imgPortrait == scrPortrait) {
+                    size_t sampleW = MAX((size_t)96, rawW / 4);
+                    size_t sampleH = MAX((size_t)96, rawH / 4);
+                    uint8_t *rawBuf = (uint8_t *)calloc(sampleW * sampleH * 4, sizeof(uint8_t));
                     if (rawBuf != NULL) {
                         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
                         CGContextRef bmp = CGBitmapContextCreate(
-                            rawBuf, imgW, imgH, 8, imgW * 4, cs,
+                            rawBuf, sampleW, sampleH, 8, sampleW * 4, cs,
                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
                         );
                         CGColorSpaceRelease(cs);
                         if (bmp != NULL) {
-                            CGContextDrawImage(bmp, CGRectMake(0, 0, imgW, imgH), cgImg);
+                            CGContextSetInterpolationQuality(bmp, kCGInterpolationLow);
+                            CGContextDrawImage(bmp, CGRectMake(0, 0, sampleW, sampleH), cgImg);
                             CGContextRelease(bmp);
 
                             void (^pixelAtPt)(CGFloat, CGFloat, int *, int *, int *) = ^(CGFloat pxPt, CGFloat pyPt, int *rOut, int *gOut, int *bOut) {
-                                NSInteger ix = (NSInteger)llround((pxPt / screenW) * (CGFloat)(imgW - 1));
-                                NSInteger iy = (NSInteger)llround((pyPt / screenH) * (CGFloat)(imgH - 1));
-                                ix = MAX(0, MIN((NSInteger)imgW - 1, ix));
-                                iy = MAX(0, MIN((NSInteger)imgH - 1, iy));
-                                size_t off = ((size_t)iy * imgW + (size_t)ix) * 4;
+                                NSInteger ix = (NSInteger)llround((pxPt / screenW) * (CGFloat)(sampleW - 1));
+                                NSInteger iy = (NSInteger)llround((pyPt / screenH) * (CGFloat)(sampleH - 1));
+                                ix = MAX(0, MIN((NSInteger)sampleW - 1, ix));
+                                iy = MAX(0, MIN((NSInteger)sampleH - 1, iy));
+                                size_t off = ((size_t)iy * sampleW + (size_t)ix) * 4;
                                 *rOut = rawBuf[off];
                                 *gOut = rawBuf[off + 1];
                                 *bOut = rawBuf[off + 2];
                             };
 
-                            // 1) 检测右侧中间是否已经存在贴边隐藏的深灰色小把手 (宽约 24pt, 高约 96pt)
+                            // 1) 检测右侧中间是否已经存在贴边隐藏的深灰色小把手
                             NSInteger tabHits = 0;
                             for (NSInteger dy = -36; dy <= 36; dy += 12) {
                                 int r1 = 0, g1 = 0, b1 = 0, r2 = 0, g2 = 0, b2 = 0;
                                 pixelAtPt(screenW - 8.0, targetMidY + (CGFloat)dy, &r1, &g1, &b1);
                                 pixelAtPt(screenW - 42.0, targetMidY + (CGFloat)dy, &r2, &g2, &b2);
-                                BOOL isDarkTab = (r1 >= 22 && r1 <= 78 && g1 >= 22 && g1 <= 78 && b1 >= 24 && b1 <= 82 && abs(r1 - g1) <= 12);
-                                BOOL outsideDiff = (abs(r2 - r1) + abs(g2 - g1) + abs(b2 - b1)) >= 45;
+                                BOOL isDarkTab = (r1 >= 22 && r1 <= 78 && g1 >= 22 && g1 <= 78 && b1 >= 24 && b1 <= 82 && abs(r1 - g1) <= 10);
+                                BOOL outsideDiff = (abs(r2 - r1) + abs(g2 - g1) + abs(b2 - b1)) >= 55;
                                 if (isDarkTab && outsideDiff) { tabHits++; }
                             }
-                            if (tabHits >= 5) {
+                            if (tabHits >= 6) {
                                 free(rawBuf);
                                 return @{ @"ok": @YES, @"alreadyStashed": @YES, @"via": @"vision_right_tab" };
                             }
 
-                            // 2) 检测四个标准画中画角落（匹配 KeepAlivePiPManager 独有的深蓝黑画布底色 R~13, G~18, B~26, B > R）
+                            // 2) 检测四个标准画中画角落（严格双特征：顶部状态栏灰/绿条带 + 主画布深蓝黑 R:8~22 G:12~30 B:20~42，避免误触暗色视频）
                             BOOL isNotch = (screenH / MAX(1.0, screenW)) > 1.90;
                             CGFloat safeTop = isNotch ? 62.0 : 28.0;
                             CGFloat safeBottom = isNotch ? 94.0 : 56.0;
@@ -2674,25 +2759,35 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                             NSInteger bestIdx = -1;
                             for (NSInteger ci = 0; ci < 4; ci++) {
                                 CGRect cr = candidates[ci];
-                                NSInteger score = 0;
+                                NSInteger bodyScore = 0;
+                                NSInteger headerScore = 0;
                                 for (NSInteger gx = 1; gx <= 5; gx++) {
+                                    // 顶部栏采样 (y ≈ 13%)
+                                    CGFloat hx = cr.origin.x + cr.size.width * ((CGFloat)gx / 6.0);
+                                    CGFloat hy = cr.origin.y + cr.size.height * 0.13;
+                                    int hr = 0, hg = 0, hb = 0;
+                                    pixelAtPt(hx, hy, &hr, &hg, &hb);
+                                    BOOL isHeaderGray = (hr >= 20 && hr <= 44 && hg >= 28 && hg <= 54 && hb >= 40 && hb <= 70 && hb > hr + 5);
+                                    BOOL isHeaderGreen = (hr >= 12 && hr <= 36 && hg >= 66 && hg <= 98 && hb >= 32 && hb <= 60 && hg > hr + 35);
+                                    if (isHeaderGray || isHeaderGreen) { headerScore++; }
+
                                     for (NSInteger gy = 1; gy <= 3; gy++) {
                                         CGFloat sx = cr.origin.x + cr.size.width * ((CGFloat)gx / 6.0);
-                                        CGFloat sy = cr.origin.y + cr.size.height * (0.28 + 0.62 * ((CGFloat)gy / 4.0));
+                                        CGFloat sy = cr.origin.y + cr.size.height * (0.35 + 0.55 * ((CGFloat)gy / 4.0));
                                         int pr = 0, pg = 0, pb = 0;
                                         pixelAtPt(sx, sy, &pr, &pg, &pb);
-                                        if (pr >= 5 && pr <= 36 && pg >= 9 && pg <= 46 && pb >= 15 && pb <= 64 && pb >= pr + 3) {
-                                            score++;
+                                        if (pr >= 7 && pr <= 25 && pg >= 11 && pg <= 33 && pb >= 18 && pb <= 46 && pb >= pr + 6) {
+                                            bodyScore++;
                                         }
                                     }
                                 }
-                                if (score > bestScore) {
-                                    bestScore = score;
+                                if (headerScore >= 3 && bodyScore >= 10 && (headerScore * 3 + bodyScore) > bestScore) {
+                                    bestScore = headerScore * 3 + bodyScore;
                                     bestIdx = ci;
                                 }
                             }
                             free(rawBuf);
-                            if (bestIdx >= 0 && bestScore >= 5) {
+                            if (bestIdx >= 0) {
                                 bestPiPRect = candidates[bestIdx];
                             }
                         } else {

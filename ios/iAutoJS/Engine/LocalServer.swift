@@ -16,9 +16,18 @@ final class LocalServer: ObservableObject {
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private let ioQueue = DispatchQueue(label: "com.iautojs.httpserver.io", qos: .userInitiated)
     private let workerQueue = DispatchQueue(label: "com.iautojs.httpserver.worker", qos: .userInitiated, attributes: .concurrent)
-    /// 限制慢耗时阻塞路由 (/api/eval, /api/packages/download, /api/ocr) 最大并发数，防止耗尽 GCD 64 线程池导致 /api/js/stop 饥饿
-    private let slowRouteSemaphore = DispatchSemaphore(value: 4)
+    /// 限制重计算/慢耗时路由最大并发数（覆盖截屏/节点树/OCR/找图/下载），防 2GB 老机型爆内存与 /api/js/stop 饥饿
+    private let slowRouteSemaphore = DispatchSemaphore(value: 3)
+    private let heavyVisionSemaphore = DispatchSemaphore(value: 2)
     private unowned let controller: AppController
+
+    private final class LockedResultBox<T> {
+        private let lock = NSLock()
+        private var value: T
+        init(_ initial: T) { self.value = initial }
+        func set(_ newValue: T) { lock.lock(); value = newValue; lock.unlock() }
+        func get() -> T { lock.lock(); defer { lock.unlock() }; return value }
+    }
 
     init(controller: AppController, port: UInt16 = 8900) {
         self.controller = controller
@@ -363,8 +372,8 @@ final class LocalServer: ObservableObject {
             } else {
                 fullOriginHostPort = originHost
             }
-            // 严格要求 Origin 与当前访问的 Host:Port 一致，阻止手机浏览器打开任意外部网页跨域请求 127.0.0.1:8900
-            if fullOriginHostPort == reqHostHeader || (originHost == reqHostOnly && originURL.port == 8900) {
+            // 严格要求 Origin 与当前访问的 Host:Port 完全一致，阻止跨站网页跨域操控本地自动化接口（直接打开 IP:8900 免口令直通）
+            if fullOriginHostPort == reqHostHeader || (originURL.port == nil && originHost == reqHostOnly) {
                 return true
             }
         }
@@ -462,6 +471,11 @@ final class LocalServer: ObservableObject {
 
         // 实时画面、节点树、OCR、取色、框选截小图模板与 Accelerate 找图测试
         case ("GET", "/api/nodes"):
+            guard heavyVisionSemaphore.wait(timeout: .now() + 2.5) == .success else {
+                sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "节点树查询繁忙，请稍候重试"])
+                return
+            }
+            defer { heavyVisionSemaphore.signal() }
             let maxDepth = Int(query["maxDepth"] ?? "28") ?? 28
             let maxNodes = Int(query["maxNodes"] ?? "600") ?? 600
             let maxChildren = Int(query["maxChildren"] ?? "80") ?? 80
@@ -474,6 +488,11 @@ final class LocalServer: ObservableObject {
             )
             sendJSON(connection: connection, object: res)
         case ("GET", "/api/screenshot"):
+            guard heavyVisionSemaphore.wait(timeout: .now() + 2.0) == .success else {
+                sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "截屏队列繁忙"])
+                return
+            }
+            defer { heavyVisionSemaphore.signal() }
             let q = Double(query["q"] ?? "0.62") ?? 0.62
             do {
                 let data = try SelfRunnerBridge.captureScreenshotJPEG(quality: q)
@@ -482,6 +501,11 @@ final class LocalServer: ObservableObject {
                 sendJSON(connection: connection, status: "503 Service Unavailable", object: ["ok": false, "error": error.localizedDescription])
             }
         case ("POST", "/api/ocr"):
+            guard heavyVisionSemaphore.wait(timeout: .now() + 4.0) == .success else {
+                sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "OCR 队列繁忙"])
+                return
+            }
+            defer { heavyVisionSemaphore.signal() }
             var region: NodeRect?
             if let arr = jsonBody?["region"] as? [NSNumber], arr.count >= 4 {
                 region = NodeRect(x: arr[0].doubleValue, y: arr[1].doubleValue, width: arr[2].doubleValue, height: arr[3].doubleValue)
@@ -509,6 +533,11 @@ final class LocalServer: ObservableObject {
             let res = VisionEngine.saveScreenshot(relativePath: relPath, regionPt: region, quality: 1.0)
             sendJSON(connection: connection, object: res)
         case ("POST", "/api/vision/find-image"):
+            guard heavyVisionSemaphore.wait(timeout: .now() + 3.0) == .success else {
+                sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "找图队列繁忙"])
+                return
+            }
+            defer { heavyVisionSemaphore.signal() }
             let tpl = (jsonBody?["template"] as? String) ?? ""
             let threshold = (jsonBody?["threshold"] as? NSNumber)?.doubleValue ?? 0.82
             let limit = (jsonBody?["limit"] as? NSNumber)?.intValue ?? 5
@@ -746,14 +775,15 @@ final class LocalServer: ObservableObject {
         // 后台保活、画中画、云控集群与免电脑自配对控制
         case ("POST", "/api/keepalive/toggle"):
             let next = (jsonBody?["enabled"] as? Bool) ?? !controller.keepAliveManager.isBackgroundAudioActive
+            let nextLoc = (jsonBody?["location"] as? Bool)
             controller.keepAliveManager.setBackgroundAudioEnabled(next)
-            if let loc = jsonBody?["location"] as? Bool {
+            if let loc = nextLoc {
                 controller.keepAliveManager.setLocationKeepAliveEnabled(loc)
             }
             sendJSON(connection: connection, object: [
                 "ok": true,
                 "keepAliveActive": next,
-                "locationKeepAliveActive": controller.keepAliveManager.isLocationKeepAliveActive
+                "locationKeepAliveActive": nextLoc ?? controller.keepAliveManager.isLocationKeepAliveActive
             ])
         case ("POST", "/api/pip/toggle"):
             DispatchQueue.main.async { self.controller.keepAliveManager.togglePiP() }
@@ -837,14 +867,13 @@ final class LocalServer: ObservableObject {
             let code = (jsonBody?["code"] as? String) ?? query["code"] ?? ""
             let srv = jsonBody?["serverURL"] as? String
             let sem = DispatchSemaphore(value: 0)
-            var dlOk = false
-            var dlMsg = ""
+            let box = LockedResultBox<(Bool, String)>((false, "下载超时 (>45s)"))
             controller.packageStore.downloadAndInstallPackage(byCode: code, serverBaseOverride: srv) { ok, msg in
-                dlOk = ok
-                dlMsg = msg
+                box.set((ok, msg))
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 45.0)
+            let (dlOk, dlMsg) = box.get()
             sendJSON(connection: connection, status: dlOk ? "200 OK" : "400 Bad Request", object: [
                 "ok": dlOk,
                 "code": code,
@@ -1645,8 +1674,19 @@ final class LocalServer: ObservableObject {
     function refreshScreenshotOnly() {
       return new Promise((resolve) => {
         const img = document.getElementById('screenImg');
-        img.onload = () => { onScreenImgLoaded(); resolve(); };
-        img.onerror = () => resolve();
+        img.onload = () => {
+          img.removeAttribute('title');
+          onScreenImgLoaded();
+          resolve();
+        };
+        img.onerror = () => {
+          img.title = '截屏失败 (503/429)：请确认手机已解锁且驱动已激活';
+          const badge = document.getElementById('nodeCount');
+          if (badge && !badge.textContent.includes('截屏受阻')) {
+            badge.textContent = (badge.textContent || '0') + ' · 截屏受阻';
+          }
+          resolve();
+        };
         img.src = '/api/screenshot?q=0.68&t=' + Date.now();
       });
     }

@@ -37,7 +37,10 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
     private var loopTimer: DispatchSourceTimer?
     private var dailyScheduleTimer: DispatchSourceTimer?
     private var lastTriggeredScheduleSlot: String = ""
+    private let stateLock = NSLock()
+    private let debugDirLock = NSLock()
     private var pendingReadyRunToken: UUID?
+    private var lastDebugProjectCode: String = ""
     private var toastDismissWorkItem: DispatchWorkItem?
     private var notificationAuthRequested = false
     private var cancellables = Set<AnyCancellable>()
@@ -332,11 +335,15 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         let uiCfg = (payload["uiConfig"] as? [String: Any]) ?? [:]
         let imagesMap = (payload["imagesBase64"] as? [String: String]) ?? [:]
 
-        // 支持图片哈希缓存免重传增量热推：若电脑端传入 expectedImages 列表，保留已存在且未重传的小图，清理已删除的小图
+        debugDirLock.lock()
+        defer { debugDirLock.unlock() }
+        // 支持图片哈希缓存免重传增量热推：跨工程切换 (A->B->A) 时强制清理旧工程图片防止漏图
         let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let debugPkgDir = cachesDir.appendingPathComponent("iauto_dev_debug", isDirectory: true)
         let debugImgDir = debugPkgDir.appendingPathComponent("images", isDirectory: true)
-        let incrementalImages = (payload["incrementalImages"] as? Bool) ?? false
+        let projectSwitched = (!lastDebugProjectCode.isEmpty && lastDebugProjectCode != codeId)
+        lastDebugProjectCode = codeId
+        let incrementalImages = ((payload["incrementalImages"] as? Bool) ?? false) && !projectSwitched
         let expectedRelList = payload["expectedImages"] as? [String]
 
         if !incrementalImages {
@@ -514,42 +521,39 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanCode.isEmpty else { return }
         let token = UUID()
+        stateLock.lock()
         pendingReadyRunToken = token
+        stateLock.unlock()
 
         if !jsRuntime.driver.isActive {
             attemptAutoSelfActivationOnLaunch()
         }
 
+        let isTokenValid: () -> Bool = { [weak self] in
+            guard let self = self else { return false }
+            self.stateLock.lock()
+            defer { self.stateLock.unlock() }
+            return self.pendingReadyRunToken == token
+        }
+
         let executeLaunch: () -> Void = { [weak self] in
-            guard let self = self, self.pendingReadyRunToken == token else { return }
-            let hasInstalled = self.packageStore.packagesSnapshot().contains { $0.code == cleanCode }
-            if forceUpdate || (!hasInstalled && allowDownloadIfMissing) {
-                LogStore.shared.info("正在从服务器自动拉取脚本包 #\(cleanCode)...")
-                self.packageStore.downloadAndInstallPackage(byCode: cleanCode) { [weak self] dlOk, dlMsg in
-                    guard let self = self, self.pendingReadyRunToken == token else { return }
-                    if dlOk {
-                        let (ok, err) = self.runInstalledPackage(code: cleanCode)
-                        if ok {
-                            self.showToast(message: "🚀 已自动下载并启动 #\(cleanCode)", banner: true)
-                        } else if let err = err {
-                            self.showToast(message: "启动 #\(cleanCode) 失败: \(err)", banner: true)
-                        }
-                    } else {
-                        if hasInstalled {
-                            _ = self.runInstalledPackage(code: cleanCode)
-                        } else {
-                            self.showToast(message: "下载 #\(cleanCode) 失败: \(dlMsg)", banner: true)
+            guard let self = self, isTokenValid() else { return }
+            // 若刚刚通过 URL Scheme 触发 stopAllExecution()，短暂等待旧线程退出释放 runningFlag，避免误报『已有任务正在运行』
+            if self.jsRuntime.isRunning {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let waitStop = Date().addingTimeInterval(1.8)
+                    while self.jsRuntime.isRunning && Date() < waitStop {
+                        Thread.sleep(forTimeInterval: 0.08)
+                    }
+                    DispatchQueue.main.async {
+                        if isTokenValid() {
+                            self.performPreparedLaunch(code: cleanCode, allowDownloadIfMissing: allowDownloadIfMissing, forceUpdate: forceUpdate, isTokenValid: isTokenValid)
                         }
                     }
                 }
-            } else {
-                let (ok, err) = self.runInstalledPackage(code: cleanCode)
-                if ok {
-                    self.showToast(message: "🚀 已自动启动脚本包 #\(cleanCode)", banner: true)
-                } else if let err = err {
-                    self.showToast(message: "启动 #\(cleanCode) 失败: \(err)", banner: true)
-                }
+                return
             }
+            self.performPreparedLaunch(code: cleanCode, allowDownloadIfMissing: allowDownloadIfMissing, forceUpdate: forceUpdate, isTokenValid: isTokenValid)
         }
 
         if jsRuntime.driver.isActive {
@@ -560,7 +564,7 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let deadline = Date().addingTimeInterval(22.0)
             while Date() < deadline {
-                guard let self = self, self.pendingReadyRunToken == token else { return }
+                guard let self = self, isTokenValid() else { return }
                 if self.jsRuntime.driver.isActive {
                     DispatchQueue.main.async { executeLaunch() }
                     return
@@ -568,9 +572,46 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
                 Thread.sleep(forTimeInterval: 0.35)
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.pendingReadyRunToken == token else { return }
+                guard let self = self, isTokenValid() else { return }
                 LogStore.shared.warn("等待驱动自激活超时，尝试直接启动脚本包 #\(cleanCode)")
                 executeLaunch()
+            }
+        }
+    }
+
+    private func performPreparedLaunch(
+        code cleanCode: String,
+        allowDownloadIfMissing: Bool,
+        forceUpdate: Bool,
+        isTokenValid: @escaping () -> Bool
+    ) {
+        guard isTokenValid() else { return }
+        let hasInstalled = packageStore.packagesSnapshot().contains { $0.code == cleanCode }
+        if forceUpdate || (!hasInstalled && allowDownloadIfMissing) {
+            LogStore.shared.info("正在从服务器自动拉取脚本包 #\(cleanCode)...")
+            packageStore.downloadAndInstallPackage(byCode: cleanCode) { [weak self] dlOk, dlMsg in
+                guard let self = self, isTokenValid() else { return }
+                if dlOk {
+                    let (ok, err) = self.runInstalledPackage(code: cleanCode)
+                    if ok {
+                        self.showToast(message: "🚀 已自动下载并启动 #\(cleanCode)", banner: true)
+                    } else if let err = err {
+                        self.showToast(message: "启动 #\(cleanCode) 失败: \(err)", banner: true)
+                    }
+                } else {
+                    if hasInstalled {
+                        _ = self.runInstalledPackage(code: cleanCode)
+                    } else {
+                        self.showToast(message: "下载 #\(cleanCode) 失败: \(dlMsg)", banner: true)
+                    }
+                }
+            }
+        } else {
+            let (ok, err) = runInstalledPackage(code: cleanCode)
+            if ok {
+                showToast(message: "🚀 已自动启动脚本包 #\(cleanCode)", banner: true)
+            } else if let err = err {
+                showToast(message: "启动 #\(cleanCode) 失败: \(err)", banner: true)
             }
         }
     }
@@ -632,12 +673,11 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         if let classes = result["classes"] as? [String: Bool] {
             let loadedClasses = classes.filter { $0.value }.map { $0.key }.sorted()
             LogStore.shared.info("就绪核心类 (\(loadedClasses.count)): \(loadedClasses.joined(separator: ", "))")
+            // 仅在加载成功时重置 AX 缓存，待 runDaemonSessionProbe() 握手成功后才切为『已激活』绿灯（消灭假绿灯）
             if classes["XCAXClient_iOS"] == true || classes["XCTRunnerDaemonSession"] == true {
-                let newDrv = SelfRunnerDriver()
-                jsRuntime.driver = newDrv
-                DispatchQueue.main.async { self.driverName = newDrv.name }
-                keepAliveManager.updateStatusBanner("驱动已激活")
-                LogStore.shared.info("已切换自动化驱动至: \(newDrv.name)")
+                SelfRunnerBridge.resetAXSubsystemState()
+                let pendingName = "SelfRunnerDriver (等待会话握手)"
+                DispatchQueue.main.async { self.driverName = pendingName }
             }
         }
         updateLastReport(["action": "xctest_probe", "result": result])
@@ -651,7 +691,12 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         let ok = (result["ok"] as? Bool) ?? false
         let msg = (result["message"] as? String) ?? ""
         if ok {
-            LogStore.shared.info("DaemonSession 握手就绪: \(msg)")
+            SelfRunnerBridge.resetAXSubsystemState()
+            let newDrv = SelfRunnerDriver()
+            jsRuntime.driver = newDrv
+            DispatchQueue.main.async { self.driverName = newDrv.name }
+            keepAliveManager.updateStatusBanner("驱动已激活")
+            LogStore.shared.info("DaemonSession 握手就绪并已激活驱动: \(msg)")
             _ = SelfRunnerBridge.enableAutomationMode()
             if keepAliveManager.autoStartPiPOnBackground {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in

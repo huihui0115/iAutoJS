@@ -81,6 +81,8 @@ class ConnectedAgent:
         self.waiting_human: bool = False
         self.human_reason: str = ""
         self.last_eval_result: str = ""
+        self.last_task_status: str = ""
+        self.last_task_id: str = ""
         self.send_lock = asyncio.Lock()
 
     def to_summary_dict(self) -> Dict[str, Any]:
@@ -91,7 +93,7 @@ class ConnectedAgent:
             "peer": self.peer,
             "model": hp.get("modelName") or self.info.get("machine") or self.info.get("model") or "iPhone",
             "systemVersion": self.info.get("systemVersion") or "",
-            "appVersion": self.info.get("appVersion") or "0.6.0",
+            "appVersion": self.info.get("appVersion") or "0.8.0",
             "wifiIP": self.info.get("wifiIP") or "",
             "widthPt": int(self.screen_w_pt or self.info.get("widthPt") or 375),
             "heightPt": int(self.screen_h_pt or self.info.get("heightPt") or 667),
@@ -102,6 +104,8 @@ class ConnectedAgent:
             "waitingHuman": bool(self.waiting_human),
             "humanReason": self.human_reason,
             "lastEvalResult": self.last_eval_result,
+            "lastTaskId": self.last_task_id,
+            "lastTaskStatus": self.last_task_status,
             "health": hp,
             "hasFrame": len(self.latest_jpeg) > 0,
             "lastFrameTs": int(self.latest_jpeg_ts * 1000),
@@ -128,6 +132,8 @@ AGENTS: Dict[str, ConnectedAgent] = {}
 GLOBAL_LOGS: "collections.deque[Dict[str, Any]]" = collections.deque(maxlen=400)
 DATA_STORE_LOCK = asyncio.Lock()
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+_LICENSE_RATE_BUCKETS: Dict[str, list[float]] = {}
+POOL_LEASE_TIMEOUT_SEC = 1800  # 号池租约 30 分钟超时自动回收，防止手机掉线丢号
 
 
 def _derive_license_ticket_mac_key() -> bytes:
@@ -162,9 +168,51 @@ def _sanitize_pool_name(raw: Any, default_name: str = "default") -> str:
     return s if _SAFE_NAME_RE.match(s) else default_name
 
 
+def _private_data_dir(packages_dir: Path) -> Path:
+    """将卡密库与中央号池隔离存放在 packages_dir 同级的 server_data/ 下，杜绝经由 /packages/ 静态下载路由外泄！"""
+    d = packages_dir.resolve().parent / "server_data"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _escape_csv_formula(val: Any) -> Any:
+    """防御 Excel/WPS CSV 公式注入（对 = / + / - / @ / \\t / \\r 开头的值前置单引号）"""
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + val
+    return val
+
+
+def _check_license_rate_limit(client_ip: str, limit: int = 20, window_sec: float = 60.0) -> bool:
+    now = time.time()
+    bucket = [t for t in _LICENSE_RATE_BUCKETS.get(client_ip, []) if now - t < window_sec]
+    if len(bucket) >= limit:
+        _LICENSE_RATE_BUCKETS[client_ip] = bucket
+        return False
+    bucket.append(now)
+    _LICENSE_RATE_BUCKETS[client_ip] = bucket
+    if len(_LICENSE_RATE_BUCKETS) > 1024:
+        stale = [k for k, v in _LICENSE_RATE_BUCKETS.items() if not v or now - v[-1] > window_sec]
+        for k in stale[:512]:
+            _LICENSE_RATE_BUCKETS.pop(k, None)
+    return True
+
+
 def _licenses_file(packages_dir: Path) -> Path:
-    packages_dir.mkdir(parents=True, exist_ok=True)
-    return packages_dir / "licenses.json"
+    target = _private_data_dir(packages_dir) / "licenses.json"
+    legacy = packages_dir / "licenses.json"
+    if not target.is_file() and legacy.is_file():
+        try:
+            target.write_bytes(legacy.read_bytes())
+            legacy.rename(legacy.with_suffix(".json.migrated"))
+        except Exception:
+            pass
+    return target
 
 
 def _load_licenses(packages_dir: Path) -> Dict[str, Dict[str, Any]]:
@@ -179,16 +227,65 @@ def _load_licenses(packages_dir: Path) -> Dict[str, Dict[str, Any]]:
 
 
 def _save_licenses(packages_dir: Path, data: Dict[str, Dict[str, Any]]) -> None:
-    fp = _licenses_file(packages_dir)
-    tmp = fp.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(fp)
+    _atomic_write_json(_licenses_file(packages_dir), data)
 
 
 def _pools_dir(packages_dir: Path) -> Path:
-    d = packages_dir / "pools"
+    d = _private_data_dir(packages_dir) / "pools"
     d.mkdir(parents=True, exist_ok=True)
+    legacy = packages_dir / "pools"
+    if legacy.is_dir():
+        try:
+            for item in list(legacy.iterdir()):
+                if item.is_file():
+                    dst = d / item.name
+                    if not dst.exists():
+                        item.rename(dst)
+        except Exception:
+            pass
     return d
+
+
+def _load_pool_leases(pdir: Path, pool_name: str) -> list[Dict[str, Any]]:
+    lfile = pdir / f"{pool_name}.leases.json"
+    if not lfile.is_file():
+        return []
+    try:
+        arr = json.loads(lfile.read_text(encoding="utf-8"))
+        return arr if isinstance(arr, list) else []
+    except Exception:
+        return []
+
+
+def _reclaim_expired_leases(pdir: Path, pool_name: str) -> int:
+    """回收超过 30 分钟未完成的租约条目回队列，防手机掉线丢号"""
+    lfile = pdir / f"{pool_name}.leases.json"
+    qfile = pdir / f"{pool_name}.queue.json"
+    leases = _load_pool_leases(pdir, pool_name)
+    if not leases:
+        return 0
+    now_ts = int(time.time())
+    alive = []
+    reclaimed = []
+    for entry in leases:
+        if now_ts - int(entry.get("leasedAtTs") or 0) >= POOL_LEASE_TIMEOUT_SEC:
+            reclaimed.append(entry.get("item"))
+        else:
+            alive.append(entry)
+    if not reclaimed:
+        return 0
+    arr: list[Any] = []
+    if qfile.is_file():
+        try:
+            loaded = json.loads(qfile.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                arr = loaded
+        except Exception:
+            arr = []
+    arr.extend(reclaimed)
+    _atomic_write_json(qfile, arr)
+    _atomic_write_json(lfile, alive)
+    return len(reclaimed)
 
 
 def _list_pools_summary(packages_dir: Path) -> Dict[str, Any]:
@@ -280,6 +377,10 @@ async def send_http_response(
     writer.write(hdr + body)
     await writer.drain()
     writer.close()
+    try:
+        await writer.wait_closed()
+    except Exception:
+        pass
 
 
 def list_hosted_packages(packages_dir: Path) -> list[Dict[str, Any]]:
@@ -557,7 +658,11 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
   function getTargetIds() {
     const onlineIds = devices.map(d => d.deviceId);
     const picked = onlineIds.filter(id => selectedIds.has(id));
-    return picked.length ? picked : onlineIds;
+    if (!picked.length) {
+      alert('请先勾选至少 1 台目标手机（或点击“全选”按钮），已阻止空勾选误触全场设备！');
+      return [];
+    }
+    return picked;
   }
 
   function toggleSelectAll(on) {
@@ -958,8 +1063,14 @@ async def handle_plain_http(
         await send_http_response(writer, "200 OK", "application/json; charset=utf-8", body)
         return
 
-    # 客户手机端商业卡密激活与防伪离线宽限票据签发接口（以卡密本身为凭证，无需管理员后台 Token）
+    # 客户手机端商业卡密激活与防伪离线宽限票据签发接口（带 IP 防爆破限流 + 返回服务器时间戳）
     if method == "POST" and parsed_path == "/api/license/verify":
+        peer_info = writer.get_extra_info("peername")
+        client_ip = str(peer_info[0]) if isinstance(peer_info, tuple) and peer_info else "unknown"
+        if not _check_license_rate_limit(client_ip, limit=24, window_sec=60.0):
+            resp = json.dumps({"ok": False, "error": "校验请求过于频繁，请 1 分钟后再试"}, ensure_ascii=False).encode("utf-8")
+            await send_http_response(writer, "429 Too Many Requests", "application/json; charset=utf-8", resp)
+            return
         try:
             req = json.loads(body_bytes.decode("utf-8") or "{}")
         except Exception:
@@ -1024,6 +1135,7 @@ async def handle_plain_http(
             "expiresAt": exp_str,
             "expiresAtTs": exp_ts,
             "graceUntilTs": grace_ts,
+            "serverTimeTs": now_ts,
             "remainingHours": rem_hours,
             "ticketSig": sig,
         }
@@ -1046,8 +1158,10 @@ async def handle_plain_http(
         alias = _sanitize_log_str(req.get("alias"), 64)
         qfile = _pools_dir(packages_dir) / f"{pool_name}.queue.json"
         hfile = _pools_dir(packages_dir) / f"{pool_name}.history.jsonl"
+        lfile = _pools_dir(packages_dir) / f"{pool_name}.leases.json"
 
         async with DATA_STORE_LOCK:
+            _reclaim_expired_leases(_pools_dir(packages_dir), pool_name)
             arr: list[Any] = []
             if qfile.is_file():
                 try:
@@ -1062,13 +1176,16 @@ async def handle_plain_http(
             else:
                 raw_item = arr.pop(0)
                 rem = len(arr)
-                qfile.write_text(json.dumps(arr, ensure_ascii=False, indent=2), encoding="utf-8")
+                _atomic_write_json(qfile, arr)
                 item = raw_item
                 if isinstance(raw_item, str) and raw_item.startswith("{") and raw_item.endswith("}"):
                     try:
                         item = json.loads(raw_item)
                     except Exception:
                         pass
+                leases = _load_pool_leases(_pools_dir(packages_dir), pool_name)
+                leases.append({"item": raw_item, "deviceId": dev_id, "leasedAtTs": int(time.time())})
+                _atomic_write_json(lfile, leases)
                 rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "deviceId": dev_id, "alias": alias, "item": item}
                 with hfile.open("a", encoding="utf-8") as hf:
                     hf.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -1101,6 +1218,21 @@ async def handle_plain_http(
         async with DATA_STORE_LOCK:
             with rfile.open("a", encoding="utf-8") as rf:
                 rf.write(json.dumps(record, ensure_ascii=False) + "\n")
+            # 若回传的是任务完结结果（支持传入 sourcePool 或默认同名池），自动注销该设备的待处理租约防误回收
+            ack_pool = _sanitize_pool_name(req.get("sourcePool") or req.get("pool"), "")
+            if ack_pool:
+                lfile = _pools_dir(packages_dir) / f"{ack_pool}.leases.json"
+                if lfile.is_file():
+                    leases = _load_pool_leases(_pools_dir(packages_dir), ack_pool)
+                    rem_leases = []
+                    removed_one = False
+                    for le in leases:
+                        if not removed_one and str(le.get("deviceId") or "") == dev_id:
+                            removed_one = True
+                            continue
+                        rem_leases.append(le)
+                    if removed_one:
+                        _atomic_write_json(lfile, rem_leases)
 
         out = {"ok": True, "pool": pool_name}
         await send_http_response(writer, "200 OK", "application/json; charset=utf-8", json.dumps(out, ensure_ascii=False).encode("utf-8"))
@@ -1132,7 +1264,7 @@ async def handle_plain_http(
             })
         payload = {
             "ok": True,
-            "serverVersion": "0.7.0",
+            "serverVersion": "0.8.0",
             "devices": devs,
             "packages": pkgs,
             "pools": pools_info,
@@ -1165,7 +1297,22 @@ async def handle_plain_http(
                     except Exception:
                         pass
                 dedup = bool(req.get("dedup", True))
-                seen = set(existing) if dedup else set()
+                seen = {str(x) for x in existing} if dedup else set()
+                # 同时对已领取历史去重，避免重复导入已跑过的账号
+                hfile = pdir / f"{pool_name}.history.jsonl"
+                if dedup and hfile.is_file():
+                    try:
+                        for hline in hfile.read_text(encoding="utf-8").splitlines():
+                            if not hline.strip():
+                                continue
+                            hobj = json.loads(hline)
+                            hi = hobj.get("item")
+                            if isinstance(hi, (dict, list)):
+                                seen.add(json.dumps(hi, ensure_ascii=False))
+                            elif hi is not None:
+                                seen.add(str(hi))
+                    except Exception:
+                        pass
                 added = 0
                 for line in req.get("lines") or []:
                     s = str(line).strip()
@@ -1176,7 +1323,7 @@ async def handle_plain_http(
                     existing.append(s)
                     seen.add(s)
                     added += 1
-                qfile.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+                _atomic_write_json(qfile, existing)
                 out = {"ok": True, "added": added, "remaining": len(existing)}
             elif act == "clear_queue":
                 qfile = pdir / f"{pool_name}.queue.json"
@@ -1217,7 +1364,7 @@ async def handle_plain_http(
             writer_csv = csv.DictWriter(sio, fieldnames=fieldnames)
             writer_csv.writeheader()
             for r in rows:
-                writer_csv.writerow({k: r.get(k, "") for k in fieldnames})
+                writer_csv.writerow({k: _escape_csv_formula(r.get(k, "")) for k in fieldnames})
         csv_bytes = b"\xef\xbb\xbf" + sio.getvalue().encode("utf-8")
         await send_http_response(
             writer,
@@ -1376,6 +1523,17 @@ async def handle_plain_http(
         if not rel or "\x00" in rel:
             err = json.dumps({"ok": False, "error": "非法路径请求"}, ensure_ascii=False).encode("utf-8")
             await send_http_response(writer, "400 Bad Request", "application/json; charset=utf-8", err)
+            return
+        # 显式拦截敏感文件、隐藏文件、卡密库与号池目录，彻底封堵静态路由泄漏风险
+        rel_parts = [p.lower() for p in rel.replace("\\", "/").split("/") if p]
+        if any(
+            p.startswith(".")
+            or p in ("pools", "licenses.json", "licenses.json.migrated", "server_data")
+            or p.endswith((".jsonl", ".tmp", ".key", ".p12", ".p8"))
+            for p in rel_parts
+        ):
+            err = json.dumps({"ok": False, "error": "禁止访问受保护文件"}, ensure_ascii=False).encode("utf-8")
+            await send_http_response(writer, "403 Forbidden", "application/json; charset=utf-8", err)
             return
         root_resolved = packages_dir.resolve()
         candidate = (root_resolved / rel).resolve()
@@ -1561,6 +1719,21 @@ async def handle_client(
                             pass
                     _push_global_log(agent.device_id, agent.alias, "WARN", "", f"⚠️ 请求人工过验证: {reason_str}")
                     print(f"⚠️ [人工接管请求] {agent.alias}: 原因={reason_str} (打开 http://127.0.0.1:9100/admin 网页远程代滑，或输入 `resume` 放行)")
+                elif mtype == "task.ack":
+                    t_id = _sanitize_log_str(payload.get("taskId") or msg.get("id"), 64)
+                    t_ok = bool(payload.get("ok"))
+                    t_act = _sanitize_log_str(payload.get("action") or "start", 24)
+                    agent.last_task_id = t_id
+                    agent.last_task_status = f"已受理({t_act})" if t_ok else f"启动被拒({payload.get('error', '')})"
+                    _push_global_log(agent.device_id, agent.alias, "INFO" if t_ok else "WARN", "", f"任务回执 #{t_id[:8]}: {agent.last_task_status}")
+                elif mtype == "task.finished":
+                    t_id = _sanitize_log_str(payload.get("taskId") or msg.get("id"), 64)
+                    t_ok = bool(payload.get("ok"))
+                    t_err = _sanitize_log_str(payload.get("error") or "", 160)
+                    agent.last_task_id = t_id
+                    agent.last_task_status = "已完成" if t_ok else f"失败: {t_err}"
+                    _push_global_log(agent.device_id, agent.alias, "INFO" if t_ok else "ERROR", "", f"任务结束 #{t_id[:8]}: {agent.last_task_status}")
+                    print(f"🏁 [{agent.alias}] 任务结束 #{t_id[:8]}: {agent.last_task_status}")
                 elif mtype == "cmd.result":
                     ok_flag = payload.get("ok")
                     res_txt = str(payload.get("result") if ok_flag else payload.get("error") or "")
@@ -1578,6 +1751,10 @@ async def handle_client(
             del AGENTS[agent.device_id]
             print(f"❌ [设备离线] {agent.alias} ({agent.device_id})")
         writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
 
 
 async def interactive_console(packages_dir: Path) -> None:
@@ -1683,6 +1860,7 @@ async def _pipe_tcp_stream(reader: asyncio.StreamReader, writer: asyncio.StreamW
     finally:
         try:
             writer.close()
+            await writer.wait_closed()
         except Exception:
             pass
 
@@ -1784,6 +1962,7 @@ async def handle_self_activate_relay_client(
                 pass
         try:
             writer.close()
+            await writer.wait_closed()
         except Exception:
             pass
 
