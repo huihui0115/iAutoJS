@@ -1049,31 +1049,6 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                               includeSpringBoard:includeSpringBoard];
 }
 
-+ (void)resetAXSubsystemState {
-    [self ensureAXCacheInitialized];
-    [sAXElementCacheLock lock];
-    sAXSubsystemLoaded = NO;
-    sCachedForegroundInfo = nil;
-    sCachedForegroundInfoTime = 0;
-    sLastScreenshotError = @"";
-    [sAXElementCacheLock unlock];
-}
-
-+ (NSString *)lastScreenshotErrorMessage {
-    [self ensureAXCacheInitialized];
-    [sAXElementCacheLock lock];
-    NSString *msg = sLastScreenshotError ?: @"";
-    [sAXElementCacheLock unlock];
-    return msg;
-}
-
-+ (void)setLastScreenshotErrorMessage:(NSString *)msg {
-    [self ensureAXCacheInitialized];
-    [sAXElementCacheLock lock];
-    sLastScreenshotError = msg ?: @"";
-    [sAXElementCacheLock unlock];
-}
-
 + (NSDictionary<NSString *, id> *)dumpForegroundNodesWithMaxDepth:(NSInteger)maxDepth
                                                        maxNodes:(NSInteger)maxNodes
                                                     maxChildren:(NSInteger)maxChildren
@@ -1997,7 +1972,6 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             errOut = [NSError errorWithDomain:@"iAutoJS"
                                          code:503
                                      userInfo:@{ NSLocalizedDescriptionKey: detail }];
-                                     userInfo:@{NSLocalizedDescriptionKey: @"无法获取屏幕画面（请确认驱动已激活）"}];
         } else {
             CGFloat q = (CGFloat)MAX(0.1, MIN(1.0, quality));
             jpegOut = UIImageJPEGRepresentation(img, q);
