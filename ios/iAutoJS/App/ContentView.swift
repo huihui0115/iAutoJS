@@ -21,10 +21,6 @@ struct ContentView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            // 隐藏挂载的 AVSampleBufferDisplayLayer（未开启 PiP 时零空转开销）
-            PiPLayerHostRepresentable(manager: controller.keepAliveManager)
-                .frame(width: 1, height: 1)
-
             TabView {
                 PackageCenterTabView(
                     controller: controller,
@@ -65,6 +61,12 @@ struct ContentView: View {
                     Label("云控与日志", systemImage: "terminal.fill")
                 }
             }
+
+            // 画中画隐形宿主层（严格匹配 440x160=11:4 比例并位于可见视图树顶层，避免 1x1 或被 TabView 遮挡导致系统拒绝启动 PiP）
+            PiPLayerHostRepresentable(manager: controller.keepAliveManager)
+                .frame(width: 44, height: 16)
+                .opacity(0.02)
+                .allowsHitTesting(false)
 
             // 应用内底部安卓风半透明 Toast 弹窗胶囊（跨 App 后台运行时自动切换为 iOS 顶部通知横幅）
             if let toastText = controller.inAppToastText, !toastText.isEmpty {

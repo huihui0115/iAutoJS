@@ -32,9 +32,9 @@ struct PiPLayerHostRepresentable: UIViewRepresentable {
     let manager: KeepAlivePiPManager
 
     func makeUIView(context: Context) -> PiPSampleBufferView {
-        let view = PiPSampleBufferView(frame: CGRect(x: 0, y: 0, width: 4, height: 4))
+        let view = PiPSampleBufferView(frame: CGRect(x: 0, y: 0, width: 44, height: 16))
         view.backgroundColor = .clear
-        view.alpha = 0.05
+        view.alpha = 0.02
         view.isUserInteractionEnabled = false
         manager.attachSampleBufferLayer(view.sampleBufferLayer)
         return view
@@ -98,6 +98,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     private var pipController: AVPictureInPictureController?
     private var pipPossibleObservation: NSKeyValueObservation?
     private var pendingAutoStartPiP: Bool = false
+    private var lastPiPStartAttemptUptime: TimeInterval = 0
     private var renderTimer: DispatchSourceTimer?
     private let renderQueue = DispatchQueue(label: "com.iautojs.pip.render", qos: .utility)
     private var lastRenderedSignature: String = ""
@@ -652,8 +653,12 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard observedCtrl.isPictureInPicturePossible,
                       self.pendingAutoStartPiP,
-                      !observedCtrl.isPictureInPictureActive else { return }
+                      !observedCtrl.isPictureInPictureActive,
+                      UIApplication.shared.applicationState == .active else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now - self.lastPiPStartAttemptUptime >= 1.2 else { return }
                 self.pendingAutoStartPiP = false
+                self.lastPiPStartAttemptUptime = now
                 _ = self.configureAudioSession()
                 self.enqueueCurrentFrameSyncOnMain(force: true)
                 observedCtrl.invalidatePlaybackState()
@@ -681,14 +686,27 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             ctrl.canStartPictureInPictureAutomaticallyFromInline = self.autoStartPiPOnBackground
             self.enqueueCurrentFrameSyncOnMain(force: true)
             ctrl.invalidatePlaybackState()
-            if tryImmediateStart && !ctrl.isPictureInPictureActive {
+            if tryImmediateStart && !ctrl.isPictureInPictureActive && UIApplication.shared.applicationState == .active {
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now - self.lastPiPStartAttemptUptime >= 1.2 else { return }
                 if ctrl.isPictureInPicturePossible {
                     self.pendingAutoStartPiP = false
-                    ctrl.startPictureInPicture()
+                    self.lastPiPStartAttemptUptime = now
+                    // 留 0.35s 让视图窗口层级与音频会话彻底进入稳态，杜绝冷启激活瞬间弹 PiP 报 -1002
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                        guard let self = self,
+                              let c = self.pipController,
+                              !c.isPictureInPictureActive,
+                              c.isPictureInPicturePossible,
+                              UIApplication.shared.applicationState == .active else { return }
+                        self.enqueueCurrentFrameSyncOnMain(force: true)
+                        c.invalidatePlaybackState()
+                        c.startPictureInPicture()
+                    }
                 } else {
-                    // 等待 KVO isPictureInPicturePossible 变为 true 时自动启动（1.5s 内有效）
+                    // 等待 KVO isPictureInPicturePossible 变为 true 时自动启动（2.5s 内有效）
                     self.pendingAutoStartPiP = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                         self?.pendingAutoStartPiP = false
                     }
                 }
@@ -1168,7 +1186,9 @@ extension KeepAlivePiPManager: AVPictureInPictureControllerDelegate {
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         stopRenderLoop()
-        LogStore.shared.warn("画中画启动失败: \(error.localizedDescription)")
+        let nsErr = error as NSError
+        let boundsDesc = displayLayer.map { "\(Int($0.bounds.width))x\(Int($0.bounds.height))" } ?? "nil"
+        LogStore.shared.warn("画中画启动失败 [\(nsErr.domain):\(nsErr.code) layer=\(boundsDesc) possible=\(pictureInPictureController.isPictureInPicturePossible)]: \(error.localizedDescription)")
     }
 }
 

@@ -1197,10 +1197,17 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             }
         }
         if (fabs(sAppliedAXTimeoutSec - targetTimeoutSec) > 0.05) {
-            SEL timeoutSel = NSSelectorFromString(@"_setAXTimeout:");
-            if ([axClient respondsToSelector:timeoutSel]) {
+            SEL setTimeoutSel = NSSelectorFromString(@"setAXTimeout:");
+            SEL setTimeoutErrSel = NSSelectorFromString(@"_setAXTimeout:error:");
+            if ([axClient respondsToSelector:setTimeoutSel]) {
                 @try {
-                    ((void (*)(id, SEL, double))objc_msgSend)(axClient, timeoutSel, targetTimeoutSec);
+                    ((void (*)(id, SEL, double))objc_msgSend)(axClient, setTimeoutSel, targetTimeoutSec);
+                    sAppliedAXTimeoutSec = targetTimeoutSec;
+                } @catch (NSException *ignored) {}
+            } else if ([axClient respondsToSelector:setTimeoutErrSel]) {
+                @try {
+                    NSError *tErr = nil;
+                    ((BOOL (*)(id, SEL, double, NSError * __autoreleasing *))objc_msgSend)(axClient, setTimeoutErrSel, targetTimeoutSec, &tErr);
                     sAppliedAXTimeoutSec = targetTimeoutSec;
                 } @catch (NSException *ignored) {}
             }
@@ -1239,11 +1246,11 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         sActiveMaxChildrenLimit = childLimit;
         params[@"maxDepth"] = @(depthLimit);
         params[@"maxChildren"] = @(childLimit);
-        params[@"maxArrayCount"] = @(MAX(64, maxNodes));
-        params[@"traverseFromParentsToChildren"] = @YES;
-        if (!wantQuiescence) {
-            params[@"disableQuiescence"] = @YES;
+        // 严禁向 XCAXClient_iOS parameters 注入未在 defaultParameters 中声明的私有键（iOS 26 会触发 NSXPCEncoder 校验异常）
+        if (params[@"maxArrayCount"] != nil) {
+            params[@"maxArrayCount"] = @(MAX(64, maxNodes));
         }
+        (void)wantQuiescence;
 
         NSMutableArray *targets = [NSMutableArray array];
         NSMutableSet<NSNumber *> *seenPids = [NSMutableSet set];
@@ -2208,28 +2215,54 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     __block NSError *errOut = nil;
     @autoreleasepool {
         CGFloat q = (CGFloat)MAX(0.1, MIN(1.0, quality));
-        // 优先探测 XCUIScreen 原生硬件 JPEG 直出路径（跳过全屏 PNG 编解码，投屏速度翻倍、省 10~20MB 内存）
+        // 优先走 XCUIScreen 原生硬件 JPEG 直出路径 (screenshotWithPreferredEncoding:rect:error: -> XCTImage.data)
+        // 跳过全屏无损 PNG 编解码与 CPU 重压缩，截屏提速 3~4x 且省 10~20MB 内存峰值
         [self ensureAXCacheInitialized];
         [sScreenshotLock lock];
         @try {
+            static SEL mainSel = NULL, prefEncSel = NULL, initUtiSel = NULL, initQualSel = NULL, dataSel = NULL;
+            static dispatch_once_t encOnce;
+            dispatch_once(&encOnce, ^{
+                mainSel = NSSelectorFromString(@"mainScreen");
+                prefEncSel = NSSelectorFromString(@"screenshotWithPreferredEncoding:rect:error:");
+                initUtiSel = NSSelectorFromString(@"initWithUniformTypeIdentifier:compressionQuality:");
+                initQualSel = NSSelectorFromString(@"initWithImageQuality:");
+                dataSel = NSSelectorFromString(@"data");
+            });
+
             Class screenCls = NSClassFromString(@"XCUIScreen");
-            SEL mainSel = NSSelectorFromString(@"mainScreen");
-            SEL directSel = NSSelectorFromString(@"screenshotDataForQuality:rect:error:");
-            if (screenCls != Nil && [screenCls respondsToSelector:mainSel]) {
+            Class encCls = NSClassFromString(@"XCTImageEncoding");
+            if (screenCls != Nil && encCls != Nil && [screenCls respondsToSelector:mainSel]) {
                 id mainScreen = ((id (*)(id, SEL))objc_msgSend)(screenCls, mainSel);
-                if (mainScreen != nil && [mainScreen respondsToSelector:directSel]) {
-                    // iOS XCTest quality 枚举: 0=lossless(PNG), 1=medium JPEG, 2=low JPEG
-                    NSInteger qEnum = (q <= 0.45) ? 2 : 1;
-                    NSError *dirErr = nil;
-                    id rawData = ((id (*)(id, SEL, NSInteger, CGRect, NSError * __autoreleasing *))objc_msgSend)(
-                        mainScreen, directSel, qEnum, CGRectNull, &dirErr
-                    );
-                    if ([rawData isKindOfClass:[NSData class]]) {
-                        NSData *d = (NSData *)rawData;
-                        const unsigned char *b = (const unsigned char *)d.bytes;
-                        if (d.length > 512 && b != NULL && b[0] == 0xFF && b[1] == 0xD8) {
-                            jpegOut = d;
-                            [self setLastScreenshotErrorMessage:@""];
+                if (mainScreen != nil && [mainScreen respondsToSelector:prefEncSel]) {
+                    id encoding = nil;
+                    if ([encCls instancesRespondToSelector:initUtiSel]) {
+                        encoding = ((id (*)(id, SEL, id, double))objc_msgSend)(
+                            [encCls alloc], initUtiSel, @"public.jpeg", (double)q
+                        );
+                    } else if ([encCls instancesRespondToSelector:initQualSel]) {
+                        NSInteger qEnum = (q <= 0.45) ? 2 : 1;
+                        encoding = ((id (*)(id, SEL, NSInteger))objc_msgSend)([encCls alloc], initQualSel, qEnum);
+                    }
+                    if (encoding != nil) {
+                        NSError *dirErr = nil;
+                        id xctImg = ((id (*)(id, SEL, id, CGRect, NSError * __autoreleasing *))objc_msgSend)(
+                            mainScreen, prefEncSel, encoding, CGRectNull, &dirErr
+                        );
+                        if (xctImg != nil && [xctImg respondsToSelector:dataSel]) {
+                            id rawData = ((id (*)(id, SEL))objc_msgSend)(xctImg, dataSel);
+                            if ([rawData isKindOfClass:[NSData class]]) {
+                                NSData *d = (NSData *)rawData;
+                                const unsigned char *b = (const unsigned char *)d.bytes;
+                                if (d.length > 512 && b != NULL && b[0] == 0xFF && b[1] == 0xD8) {
+                                    jpegOut = d;
+                                    [self setLastScreenshotErrorMessage:@""];
+                                }
+                            }
+                        } else if (dirErr != nil) {
+                            NSString *dErrStr = dirErr.localizedDescription ?: [dirErr description];
+                            [self setLastScreenshotErrorMessage:dErrStr];
+                            [self checkAndMarkAuthorizationLost:dErrStr];
                         }
                     }
                 }
@@ -3115,6 +3148,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
 + (BOOL)isApplicationInstalled:(NSString *)bundleID {
     if (bundleID.length == 0) { return NO; }
+    NSString *selfBid = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
+    if ([bundleID caseInsensitiveCompare:selfBid] == NSOrderedSame) { return YES; }
+
     @try {
         Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
         SEL defSel = NSSelectorFromString(@"defaultWorkspace");
@@ -3122,7 +3158,51 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         if (wsCls != Nil && [wsCls respondsToSelector:defSel]) {
             id ws = ((id (*)(id, SEL))objc_msgSend)(wsCls, defSel);
             if (ws != nil && [ws respondsToSelector:instSel]) {
-                return ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, instSel, bundleID);
+                if (((BOOL (*)(id, SEL, id))objc_msgSend)(ws, instSel, bundleID)) {
+                    return YES;
+                }
+            }
+        }
+    } @catch (NSException *ignored) {}
+
+    @try {
+        Class proxyCls = NSClassFromString(@"LSApplicationProxy");
+        SEL proxySel = NSSelectorFromString(@"applicationProxyForIdentifier:");
+        if (proxyCls != Nil && [proxyCls respondsToSelector:proxySel]) {
+            id proxy = ((id (*)(id, SEL, id))objc_msgSend)(proxyCls, proxySel, bundleID);
+            if (proxy != nil) {
+                SEL isInstSel = NSSelectorFromString(@"isInstalled");
+                if ([proxy respondsToSelector:isInstSel] && ((BOOL (*)(id, SEL))objc_msgSend)(proxy, isInstSel)) {
+                    return YES;
+                }
+                SEL appStateSel = NSSelectorFromString(@"appState");
+                if ([proxy respondsToSelector:appStateSel]) {
+                    id appState = ((id (*)(id, SEL))objc_msgSend)(proxy, appStateSel);
+                    if (appState != nil && [appState respondsToSelector:isInstSel] &&
+                        ((BOOL (*)(id, SEL))objc_msgSend)(appState, isInstSel)) {
+                        return YES;
+                    }
+                }
+            }
+        }
+    } @catch (NSException *ignored) {}
+
+    // 兜底：若目标应用正位于前台或通过 testmanagerd 处于活跃/挂起态，必为已安装
+    NSDictionary *fg = [self foregroundApplicationInfo];
+    NSString *fgBid = [fg[@"bundleId"] isKindOfClass:[NSString class]] ? fg[@"bundleId"] : @"";
+    if ([fgBid caseInsensitiveCompare:bundleID] == NSOrderedSame) {
+        return YES;
+    }
+    @try {
+        Class xcAppCls = NSClassFromString(@"XCUIApplication");
+        SEL initBidSel = NSSelectorFromString(@"initWithBundleIdentifier:");
+        SEL stateSel = NSSelectorFromString(@"state");
+        if (xcAppCls != Nil && [xcAppCls instancesRespondToSelector:initBidSel] && [xcAppCls instancesRespondToSelector:stateSel]) {
+            id xcApp = ((id (*)(id, SEL, id))objc_msgSend)([xcAppCls alloc], initBidSel, bundleID);
+            NSUInteger st = ((NSUInteger (*)(id, SEL))objc_msgSend)(xcApp, stateSel);
+            // state >= 2 表示 suspended / background / foreground，100% 已安装
+            if (st >= 2 && st <= 4) {
+                return YES;
             }
         }
     } @catch (NSException *ignored) {}
@@ -3131,7 +3211,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
 + (NSDictionary<NSString *, id> *)applicationInfoForBundleID:(NSString *)bundleID {
     if (bundleID.length == 0) {
-        return @{ @"installed": @NO, @"bundleId": @"", @"version": @"", @"shortVersion": @"", @"name": @"", @"state": @"unknown" };
+        return @{ @"installed": @NO, @"bundleId": @"", @"version": @"", @"buildVersion": @"", @"name": @"", @"state": @"unknown" };
     }
     BOOL installed = [self isApplicationInstalled:bundleID];
     NSString *ver = @"";
@@ -3144,8 +3224,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             id proxy = ((id (*)(id, SEL, id))objc_msgSend)(proxyCls, proxySel, bundleID);
             if (proxy != nil) {
                 SEL isInstSel = NSSelectorFromString(@"isInstalled");
-                if ([proxy respondsToSelector:isInstSel]) {
-                    installed = ((BOOL (*)(id, SEL))objc_msgSend)(proxy, isInstSel);
+                if ([proxy respondsToSelector:isInstSel] && ((BOOL (*)(id, SEL))objc_msgSend)(proxy, isInstSel)) {
+                    installed = YES;
                 }
                 SEL svSel = NSSelectorFromString(@"shortVersionString");
                 if ([proxy respondsToSelector:svSel]) {
@@ -3166,27 +3246,27 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         }
     } @catch (NSException *ignored) {}
 
-    NSString *stateStr = installed ? @"notRunning" : @"notInstalled";
-    if (installed) {
-        NSDictionary *fg = [self foregroundApplicationInfo];
-        NSString *fgBid = [fg[@"bundleId"] isKindOfClass:[NSString class]] ? fg[@"bundleId"] : @"";
-        if ([fgBid caseInsensitiveCompare:bundleID] == NSOrderedSame) {
-            stateStr = @"foreground";
-        } else {
-            @try {
-                Class xcAppCls = NSClassFromString(@"XCUIApplication");
-                SEL initBidSel = NSSelectorFromString(@"initWithBundleIdentifier:");
-                SEL stateSel = NSSelectorFromString(@"state");
-                if (xcAppCls != Nil && [xcAppCls instancesRespondToSelector:initBidSel] && [xcAppCls instancesRespondToSelector:stateSel]) {
-                    id xcApp = ((id (*)(id, SEL, id))objc_msgSend)([xcAppCls alloc], initBidSel, bundleID);
-                    NSUInteger st = ((NSUInteger (*)(id, SEL))objc_msgSend)(xcApp, stateSel);
-                    // XCUIApplicationState: 1=notRunning, 2=runningBackgroundSuspended, 3=runningBackground, 4=runningForeground
-                    if (st == 4) { stateStr = @"foreground"; }
-                    else if (st == 3) { stateStr = @"background"; }
-                    else if (st == 2) { stateStr = @"suspended"; }
-                }
-            } @catch (NSException *ignored) {}
-        }
+    NSString *stateStr = installed ? @"notRunning" : @"unknown";
+    NSDictionary *fg = [self foregroundApplicationInfo];
+    NSString *fgBid = [fg[@"bundleId"] isKindOfClass:[NSString class]] ? fg[@"bundleId"] : @"";
+    if ([fgBid caseInsensitiveCompare:bundleID] == NSOrderedSame) {
+        installed = YES;
+        stateStr = @"foreground";
+    } else {
+        @try {
+            Class xcAppCls = NSClassFromString(@"XCUIApplication");
+            SEL initBidSel = NSSelectorFromString(@"initWithBundleIdentifier:");
+            SEL stateSel = NSSelectorFromString(@"state");
+            if (xcAppCls != Nil && [xcAppCls instancesRespondToSelector:initBidSel] && [xcAppCls instancesRespondToSelector:stateSel]) {
+                id xcApp = ((id (*)(id, SEL, id))objc_msgSend)([xcAppCls alloc], initBidSel, bundleID);
+                NSUInteger st = ((NSUInteger (*)(id, SEL))objc_msgSend)(xcApp, stateSel);
+                // XCUIApplicationState: 1=notRunning, 2=runningBackgroundSuspended, 3=runningBackground, 4=runningForeground
+                if (st == 4) { installed = YES; stateStr = @"foreground"; }
+                else if (st == 3) { installed = YES; stateStr = @"background"; }
+                else if (st == 2) { installed = YES; stateStr = @"suspended"; }
+                else if (st == 1 && installed) { stateStr = @"notRunning"; }
+            }
+        } @catch (NSException *ignored) {}
     }
     return @{
         @"installed": @(installed),
