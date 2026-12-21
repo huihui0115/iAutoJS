@@ -503,6 +503,9 @@ final class SelfPairingController: ObservableObject {
     func startOnDeviceSelfActivation(silentAuto: Bool = false) {
         guard !isBusy else { return }
         if appController?.jsRuntime.driver.isActive == true { return }
+        probeResultLock.lock()
+        currentActivationIsSilentAuto = silentAuto
+        probeResultLock.unlock()
         refreshPairingFileStatus()
 
         if FileManager.default.fileExists(atPath: Self.rpPairingFilePath) {
@@ -521,6 +524,10 @@ final class SelfPairingController: ObservableObject {
             resolver.discover(preferLocalIPv4: wifiIP, timeout: 2.2) { [weak self] ep in
                 guard let self = self else { return }
                 self.bonjourResolver = nil
+                if silentAuto, self.appController?.jsRuntime.driver.isActive == true {
+                    self.releaseBusy()
+                    return
+                }
 
                 let ifaceInfo = SelfRunnerBridge.localNetworkInterfaceAddresses()
                 let en0V6 = (ifaceInfo["en0IPv6"] as? String) ?? ""
@@ -892,9 +899,22 @@ final class SelfPairingController: ObservableObject {
     private let probeResultLock = NSLock()
     private var lastAuthorizedProbeOK = false
     private var lastAuthorizedProbeErr = ""
+    private var currentActivationIsSilentAuto = false
 
     /// 在 Rust testmanagerd DTX 会话存活期间同步执行进程内 dlopen 与 DaemonSession 握手，并记录真实成败
     fileprivate func handleAuthorizedInProcess(sessionUUID: String) {
+        probeResultLock.lock()
+        let isSilent = currentActivationIsSilentAuto
+        probeResultLock.unlock()
+        // 若静默冷启自激活期间外部电脑 USB 激活器已率先激活驱动，则直接让步避免 150ms 内并发覆盖会话 UUID 撞车
+        if isSilent, appController?.jsRuntime.driver.isActive == true {
+            LogStore.shared.info("检测到驱动已由外部通道率先激活，静默自激活已自动让步防撞车。")
+            probeResultLock.lock()
+            lastAuthorizedProbeOK = true
+            lastAuthorizedProbeErr = ""
+            probeResultLock.unlock()
+            return
+        }
         LogStore.shared.info("testmanagerd 已授权本机 PID！立即在进程内执行 XCTest 加载与握手 (UUID=\(sessionUUID))...")
         let loadRes = appController?.runXCTestLoadProbe(sessionUUID: sessionUUID) ?? [:]
         let loadOk = (loadRes["ok"] as? Bool) ?? false

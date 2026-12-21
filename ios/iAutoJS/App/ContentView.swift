@@ -62,10 +62,10 @@ struct ContentView: View {
                 }
             }
 
-            // 画中画隐形宿主层（严格匹配 440x160=11:4 比例并位于可见视图树顶层，避免 1x1 或被 TabView 遮挡导致系统拒绝启动 PiP）
+            // 画中画隐形宿主层（严格匹配 440x160=11:4 比例并位于可见视图树顶层，单层 0.05 透明度确保系统识别可见且不拦截点击）
             PiPLayerHostRepresentable(manager: controller.keepAliveManager)
                 .frame(width: 44, height: 16)
-                .opacity(0.02)
+                .opacity(0.05)
                 .allowsHitTesting(false)
 
             // 应用内底部安卓风半透明 Toast 弹窗胶囊（跨 App 后台运行时自动切换为 iOS 顶部通知横幅）

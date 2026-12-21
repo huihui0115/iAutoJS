@@ -36,9 +36,6 @@ static BOOL sWaitForQuiescence = NO;
 static double sSnapshotTimeoutSec = 1.5;
 static double sAppliedAXTimeoutSec = -1.0;
 static NSInteger sActiveMaxChildrenLimit = 80;
-static id sCachedDaemonSession = nil;
-static id sCachedXCUIDevice = nil;
-static id sCachedAXClient = nil;
 static NSDictionary<NSString *, id> *sCachedForegroundInfo = nil;
 static CFAbsoluteTime sCachedForegroundInfoTime = 0;
 
@@ -624,56 +621,26 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 }
 
 + (nullable id)sharedDaemonSession {
-    [self ensureAXCacheInitialized];
-    [sAXElementCacheLock lock];
-    id cached = sCachedDaemonSession;
-    [sAXElementCacheLock unlock];
-    if (cached != nil) { return cached; }
-
     Class sessionCls = NSClassFromString(@"XCTRunnerDaemonSession");
     if (sessionCls == Nil) { return nil; }
     static SEL sharedSel = NULL;
     if (sharedSel == NULL) { sharedSel = NSSelectorFromString(@"sharedSession"); }
     if (![sessionCls respondsToSelector:sharedSel]) { return nil; }
-    id sess = ((id (*)(id, SEL))objc_msgSend)(sessionCls, sharedSel);
-    if (sess != nil) {
-        [sAXElementCacheLock lock];
-        sCachedDaemonSession = sess;
-        [sAXElementCacheLock unlock];
-    }
-    return sess;
+    return ((id (*)(id, SEL))objc_msgSend)(sessionCls, sharedSel);
 }
 
 + (nullable id)sharedXCUIDevice {
-    [self ensureAXCacheInitialized];
-    [sAXElementCacheLock lock];
-    id cached = sCachedXCUIDevice;
-    [sAXElementCacheLock unlock];
-    if (cached != nil) { return cached; }
-
     Class devCls = NSClassFromString(@"XCUIDevice");
     if (devCls == Nil) { return nil; }
     static SEL sharedSel = NULL;
     if (sharedSel == NULL) { sharedSel = NSSelectorFromString(@"sharedDevice"); }
     if ([devCls respondsToSelector:sharedSel]) {
-        id dev = ((id (*)(id, SEL))objc_msgSend)(devCls, sharedSel);
-        if (dev != nil) {
-            [sAXElementCacheLock lock];
-            sCachedXCUIDevice = dev;
-            [sAXElementCacheLock unlock];
-        }
-        return dev;
+        return ((id (*)(id, SEL))objc_msgSend)(devCls, sharedSel);
     }
     return nil;
 }
 
 + (nullable id)sharedAXClient {
-    [self ensureAXCacheInitialized];
-    [sAXElementCacheLock lock];
-    id cached = sCachedAXClient;
-    [sAXElementCacheLock unlock];
-    if (cached != nil) { return cached; }
-
     // 1. iOS 17 - 27 标准路径：[[XCUIDevice sharedDevice] accessibilityInterface]
     id dev = [self sharedXCUIDevice];
     if (dev != nil) {
@@ -682,9 +649,6 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         if ([dev respondsToSelector:axSel]) {
             id client = ((id (*)(id, SEL))objc_msgSend)(dev, axSel);
             if (client != nil) {
-                [sAXElementCacheLock lock];
-                sCachedAXClient = client;
-                [sAXElementCacheLock unlock];
                 return client;
             }
         }
@@ -695,13 +659,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         static SEL sharedSel = NULL;
         if (sharedSel == NULL) { sharedSel = NSSelectorFromString(@"sharedClient"); }
         if ([axCls respondsToSelector:sharedSel]) {
-            id client = ((id (*)(id, SEL))objc_msgSend)(axCls, sharedSel);
-            if (client != nil) {
-                [sAXElementCacheLock lock];
-                sCachedAXClient = client;
-                [sAXElementCacheLock unlock];
-            }
-            return client;
+            return ((id (*)(id, SEL))objc_msgSend)(axCls, sharedSel);
         }
     }
     return nil;
@@ -1099,9 +1057,6 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     sAppliedAXTimeoutSec = -1.0;
     [sXCTestDriverLock unlock];
     [sAXElementCacheLock lock];
-    sCachedDaemonSession = nil;
-    sCachedXCUIDevice = nil;
-    sCachedAXClient = nil;
     sCachedForegroundInfo = nil;
     sCachedForegroundInfoTime = 0;
     sLastScreenshotError = @"";
@@ -1232,13 +1187,18 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
         NSArray *attrs = [self cachedSnapshotAttributesForClient:axClient];
 
-        // 构造默认参数并限定 maxDepth 与 maxChildren，显著加速 TikTok 超长列表页面快照
+        // 构造默认参数并清洗过滤非 NSSecureCoding 基础值（严防 iOS 26 将非安全编码对象混入 XPC 参数导致 NSXPCEncoder 抛异常）
         NSMutableDictionary *params = [NSMutableDictionary dictionary];
         SEL paramsSel = NSSelectorFromString(@"defaultParameters");
         if ([axClient respondsToSelector:paramsSel]) {
             id defParams = ((id (*)(id, SEL))objc_msgSend)(axClient, paramsSel);
             if ([defParams isKindOfClass:[NSDictionary class]]) {
-                [params addEntriesFromDictionary:(NSDictionary *)defParams];
+                [(NSDictionary *)defParams enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
+                    if ([key isKindOfClass:[NSString class]] &&
+                        ([obj isKindOfClass:[NSNumber class]] || [obj isKindOfClass:[NSString class]])) {
+                        params[key] = obj;
+                    }
+                }];
             }
         }
         NSInteger depthLimit = MAX(1, maxDepth);
@@ -1246,17 +1206,26 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         sActiveMaxChildrenLimit = childLimit;
         params[@"maxDepth"] = @(depthLimit);
         params[@"maxChildren"] = @(childLimit);
-        // 严禁向 XCAXClient_iOS parameters 注入未在 defaultParameters 中声明的私有键（iOS 26 会触发 NSXPCEncoder 校验异常）
-        if (params[@"maxArrayCount"] != nil) {
-            params[@"maxArrayCount"] = @(MAX(64, maxNodes));
-        }
         (void)wantQuiescence;
 
         NSMutableArray *targets = [NSMutableArray array];
         NSMutableSet<NSNumber *> *seenPids = [NSMutableSet set];
         SEL pidSel = NSSelectorFromString(@"processIdentifier");
-        void (^appendUniqueTarget)(id) = ^(id elem) {
-            if (elem == nil) { return; }
+        SEL unwrapAxSel = NSSelectorFromString(@"accessibilityElement");
+        Class axElemClass = NSClassFromString(@"XCAccessibilityElement");
+        void (^appendUniqueTarget)(id) = ^(id rawElem) {
+            if (rawElem == nil) { return; }
+            id elem = rawElem;
+            // 若返回的是 XCUIApplication 等包装对象而非 XCAccessibilityElement，自动解包其 accessibilityElement，彻底杜绝 NSXPCEncoder 报错
+            if (axElemClass != Nil && ![elem isKindOfClass:axElemClass] && [elem respondsToSelector:unwrapAxSel]) {
+                id unwrapped = ((id (*)(id, SEL))objc_msgSend)(elem, unwrapAxSel);
+                if (unwrapped != nil) {
+                    elem = unwrapped;
+                }
+            }
+            if (axElemClass != Nil && ![elem isKindOfClass:axElemClass]) {
+                return;
+            }
             if ([elem respondsToSelector:pidSel]) {
                 int pid = ((int (*)(id, SEL))objc_msgSend)(elem, pidSel);
                 if (pid > 0) {
@@ -1378,6 +1347,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             @"nodes": @[]
         };
     } @catch (NSException *exception) {
+        NSArray<NSString *> *stack = exception.callStackSymbols ?: @[];
+        NSArray<NSString *> *topStack = (stack.count > 6) ? [stack subarrayWithRange:NSMakeRange(0, 6)] : stack;
         // 若 XCAXClient_iOS 抛异常，自动降级走路线 A：XCTRunnerDaemonSession XPC 直连抓树
         NSDictionary *fallback = [self dumpNodesViaDaemonSessionWithMaxDepth:MAX(1, maxDepth) maxNodes:MAX(10, maxNodes)];
         if ([fallback[@"ok"] boolValue]) {
@@ -1386,6 +1357,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         return @{
             @"ok": @NO,
             @"message": [NSString stringWithFormat:@"XCAXClient 异常 %@: %@", exception.name, exception.reason ?: @""],
+            @"stack": topStack,
             @"fallback": fallback
         };
     } @finally {

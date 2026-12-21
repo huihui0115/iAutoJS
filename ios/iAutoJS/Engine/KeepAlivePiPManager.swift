@@ -34,7 +34,8 @@ struct PiPLayerHostRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> PiPSampleBufferView {
         let view = PiPSampleBufferView(frame: CGRect(x: 0, y: 0, width: 44, height: 16))
         view.backgroundColor = .clear
-        view.alpha = 0.02
+        // 内部保持 alpha=1.0，透明度仅由 SwiftUI 外层单层控制，彻底杜绝 0.02x0.02 叠乘被系统判不可见导致 AVKit -1001
+        view.alpha = 1.0
         view.isUserInteractionEnabled = false
         manager.attachSampleBufferLayer(view.sampleBufferLayer)
         return view
@@ -288,13 +289,19 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     }
 
     @discardableResult
-    private func configureAudioSession() -> Bool {
+    private func configureAudioSession(forPiP: Bool = false) -> Bool {
         let session = AVAudioSession.sharedInstance()
         do {
             stateLock.lock()
             ignoreVolumeUntilUptime = max(ignoreVolumeUntilUptime, ProcessInfo.processInfo.systemUptime + 0.8)
             stateLock.unlock()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            // 苹果 AVKit 铁律：带 .mixWithOthers 会导致 startPictureInPicture 直接报 AVKitErrorDomain -1001；
+            // 开启或准备画中画时必须使用 .playback + .moviePlayback + 空 options！
+            if forPiP || autoStartPiPOnBackground || isPiPActive {
+                try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            } else {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
             try session.setActive(true)
             return true
         } catch {
@@ -624,8 +631,8 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         }
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        // 启动 PiP 管线前先同步配置音频会话并确保保活开启，消除音频未就绪导致的启动失败
-        _ = configureAudioSession()
+        // 启动 PiP 管线前先同步配置为无 .mixWithOthers 的 moviePlayback 会话并确保保活开启
+        _ = configureAudioSession(forPiP: true)
         if autoStartPiPOnBackground && !isBackgroundAudioActive {
             setBackgroundAudioEnabled(true)
         }
@@ -659,7 +666,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
                 guard now - self.lastPiPStartAttemptUptime >= 1.2 else { return }
                 self.pendingAutoStartPiP = false
                 self.lastPiPStartAttemptUptime = now
-                _ = self.configureAudioSession()
+                _ = self.configureAudioSession(forPiP: true)
                 self.enqueueCurrentFrameSyncOnMain(force: true)
                 observedCtrl.invalidatePlaybackState()
                 observedCtrl.startPictureInPicture()
@@ -682,7 +689,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         }
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let ctrl = self.pipController else { return }
-            _ = self.configureAudioSession()
+            _ = self.configureAudioSession(forPiP: true)
             ctrl.canStartPictureInPictureAutomaticallyFromInline = self.autoStartPiPOnBackground
             self.enqueueCurrentFrameSyncOnMain(force: true)
             ctrl.invalidatePlaybackState()
@@ -771,7 +778,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
                 ctrl.stopPictureInPicture()
                 return
             }
-            _ = self.configureAudioSession()
+            _ = self.configureAudioSession(forPiP: true)
             if !self.isBackgroundAudioActive {
                 self.setBackgroundAudioEnabled(true)
             }
