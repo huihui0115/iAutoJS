@@ -752,6 +752,7 @@ final class LocalServer: ObservableObject {
             let res = controller.runDDIScan()
             sendJSON(connection: connection, object: ["ok": true, "items": res])
         case ("POST", "/api/probe/xctest"):
+            controller.pairingController.markExternalActivationInProgress()
             let uuid = jsonBody?["sessionUUID"] as? String
             let res = controller.runXCTestLoadProbe(sessionUUID: uuid)
             sendJSON(connection: connection, object: res)

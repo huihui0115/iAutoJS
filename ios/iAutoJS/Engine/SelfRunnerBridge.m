@@ -1111,6 +1111,50 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     [sAXElementCacheLock unlock];
 }
 
+/// 递归清洗 XPC 参数字典：保留全部合法 NSSecureCoding 基础类型与集合，精准剔除 XCUIApplication 等非法非安全编码对象
++ (nullable id)sanitizeSecureCodingValue:(nullable id)obj depth:(NSInteger)depth {
+    if (obj == nil || depth > 8) { return nil; }
+    if ([obj isKindOfClass:[NSNumber class]] ||
+        [obj isKindOfClass:[NSString class]] ||
+        [obj isKindOfClass:[NSData class]] ||
+        [obj isKindOfClass:[NSNull class]] ||
+        [obj isKindOfClass:[NSDate class]]) {
+        return obj;
+    }
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSMutableArray *arr = [NSMutableArray arrayWithCapacity:[(NSArray *)obj count]];
+        for (id item in (NSArray *)obj) {
+            id clean = [self sanitizeSecureCodingValue:item depth:depth + 1];
+            if (clean != nil) { [arr addObject:clean]; }
+        }
+        return arr;
+    }
+    if ([obj isKindOfClass:[NSSet class]]) {
+        NSMutableSet *set = [NSMutableSet setWithCapacity:[(NSSet *)obj count]];
+        for (id item in (NSSet *)obj) {
+            id clean = [self sanitizeSecureCodingValue:item depth:depth + 1];
+            if (clean != nil) { [set addObject:clean]; }
+        }
+        return set;
+    }
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithCapacity:[(NSDictionary *)obj count]];
+        [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+            id ck = [self sanitizeSecureCodingValue:k depth:depth + 1];
+            id cv = [self sanitizeSecureCodingValue:v depth:depth + 1];
+            if (ck != nil && cv != nil) {
+                dict[ck] = cv;
+            }
+        }];
+        return dict;
+    }
+    // 其他系统类型若遵循 NSSecureCoding 也放行，否则剔除防 NSXPCEncoder 抛异常
+    if ([obj conformsToProtocol:@protocol(NSSecureCoding)]) {
+        return obj;
+    }
+    return nil;
+}
+
 + (NSDictionary<NSString *, id> *)dumpForegroundNodesWithMaxDepth:(NSInteger)maxDepth
                                                        maxNodes:(NSInteger)maxNodes
                                              includeSpringBoard:(BOOL)includeSpringBoard {
@@ -1187,18 +1231,14 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
         NSArray *attrs = [self cachedSnapshotAttributesForClient:axClient];
 
-        // 构造默认参数并清洗过滤非 NSSecureCoding 基础值（严防 iOS 26 将非安全编码对象混入 XPC 参数导致 NSXPCEncoder 抛异常）
+        // 构造默认参数并递归清洗非 NSSecureCoding 对象（保留全部原生 NSArray/NSDictionary/NSSet/NSNumber 合法参数）
         NSMutableDictionary *params = [NSMutableDictionary dictionary];
         SEL paramsSel = NSSelectorFromString(@"defaultParameters");
         if ([axClient respondsToSelector:paramsSel]) {
             id defParams = ((id (*)(id, SEL))objc_msgSend)(axClient, paramsSel);
-            if ([defParams isKindOfClass:[NSDictionary class]]) {
-                [(NSDictionary *)defParams enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
-                    if ([key isKindOfClass:[NSString class]] &&
-                        ([obj isKindOfClass:[NSNumber class]] || [obj isKindOfClass:[NSString class]])) {
-                        params[key] = obj;
-                    }
-                }];
+            id cleaned = [self sanitizeSecureCodingValue:defParams depth:0];
+            if ([cleaned isKindOfClass:[NSDictionary class]]) {
+                [params addEntriesFromDictionary:(NSDictionary *)cleaned];
             }
         }
         NSInteger depthLimit = MAX(1, maxDepth);
@@ -1213,17 +1253,28 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         SEL pidSel = NSSelectorFromString(@"processIdentifier");
         SEL unwrapAxSel = NSSelectorFromString(@"accessibilityElement");
         Class axElemClass = NSClassFromString(@"XCAccessibilityElement");
+        SEL byPidSel = NSSelectorFromString(@"elementWithProcessIdentifier:");
         void (^appendUniqueTarget)(id) = ^(id rawElem) {
             if (rawElem == nil) { return; }
             id elem = rawElem;
-            // 若返回的是 XCUIApplication 等包装对象而非 XCAccessibilityElement，自动解包其 accessibilityElement，彻底杜绝 NSXPCEncoder 报错
-            if (axElemClass != Nil && ![elem isKindOfClass:axElemClass] && [elem respondsToSelector:unwrapAxSel]) {
-                id unwrapped = ((id (*)(id, SEL))objc_msgSend)(elem, unwrapAxSel);
-                if (unwrapped != nil) {
-                    elem = unwrapped;
+            // 若目标对象未遵循 NSSecureCoding（如 XCUIApplication），优先解包 accessibilityElement 或按 PID 构造 XCAccessibilityElement
+            if (![elem conformsToProtocol:@protocol(NSSecureCoding)]) {
+                if ([elem respondsToSelector:unwrapAxSel]) {
+                    id unwrapped = ((id (*)(id, SEL))objc_msgSend)(elem, unwrapAxSel);
+                    if (unwrapped != nil && [unwrapped conformsToProtocol:@protocol(NSSecureCoding)]) {
+                        elem = unwrapped;
+                    }
+                }
+                if (![elem conformsToProtocol:@protocol(NSSecureCoding)] && [elem respondsToSelector:pidSel] &&
+                    axElemClass != Nil && [axElemClass respondsToSelector:byPidSel]) {
+                    int p = ((int (*)(id, SEL))objc_msgSend)(elem, pidSel);
+                    if (p > 0) {
+                        id byPid = ((id (*)(id, SEL, int))objc_msgSend)(axElemClass, byPidSel, p);
+                        if (byPid != nil) { elem = byPid; }
+                    }
                 }
             }
-            if (axElemClass != Nil && ![elem isKindOfClass:axElemClass]) {
+            if (![elem conformsToProtocol:@protocol(NSSecureCoding)]) {
                 return;
             }
             if ([elem respondsToSelector:pidSel]) {

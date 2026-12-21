@@ -524,7 +524,7 @@ final class SelfPairingController: ObservableObject {
             resolver.discover(preferLocalIPv4: wifiIP, timeout: 2.2) { [weak self] ep in
                 guard let self = self else { return }
                 self.bonjourResolver = nil
-                if silentAuto, self.appController?.jsRuntime.driver.isActive == true {
+                if silentAuto, (self.appController?.jsRuntime.driver.isActive == true || self.isExternalActivationRecent) {
                     self.releaseBusy()
                     return
                 }
@@ -900,15 +900,30 @@ final class SelfPairingController: ObservableObject {
     private var lastAuthorizedProbeOK = false
     private var lastAuthorizedProbeErr = ""
     private var currentActivationIsSilentAuto = false
+    private var lastExternalActivationUptime: TimeInterval = 0
+
+    /// 当外部电脑激活器通过 /api/probe/xctest 接管激活时调用，15 秒内抑制冷启静默自激活以杜绝毫秒级并发撞车
+    func markExternalActivationInProgress() {
+        probeResultLock.lock()
+        lastExternalActivationUptime = ProcessInfo.processInfo.systemUptime
+        probeResultLock.unlock()
+    }
+
+    private var isExternalActivationRecent: Bool {
+        probeResultLock.lock()
+        let ts = lastExternalActivationUptime
+        probeResultLock.unlock()
+        return ts > 0 && (ProcessInfo.processInfo.systemUptime - ts) < 15.0
+    }
 
     /// 在 Rust testmanagerd DTX 会话存活期间同步执行进程内 dlopen 与 DaemonSession 握手，并记录真实成败
     fileprivate func handleAuthorizedInProcess(sessionUUID: String) {
         probeResultLock.lock()
         let isSilent = currentActivationIsSilentAuto
         probeResultLock.unlock()
-        // 若静默冷启自激活期间外部电脑 USB 激活器已率先激活驱动，则直接让步避免 150ms 内并发覆盖会话 UUID 撞车
-        if isSilent, appController?.jsRuntime.driver.isActive == true {
-            LogStore.shared.info("检测到驱动已由外部通道率先激活，静默自激活已自动让步防撞车。")
+        // 若静默冷启自激活期间外部电脑 USB 激活器已接管或率先完成激活，立即让步杜绝毫秒级 UUID 覆盖撞车
+        if isSilent, (appController?.jsRuntime.driver.isActive == true || isExternalActivationRecent) {
+            LogStore.shared.info("检测到驱动正由外部通道激活或已就绪，静默自激活已自动让步防撞车。")
             probeResultLock.lock()
             lastAuthorizedProbeOK = true
             lastAuthorizedProbeErr = ""
@@ -920,6 +935,10 @@ final class SelfPairingController: ObservableObject {
         let loadOk = (loadRes["ok"] as? Bool) ?? false
         let sessRes = loadOk ? (appController?.runDaemonSessionProbe() ?? [:]) : [:]
         let sessOk = (sessRes["ok"] as? Bool) ?? false
+        if loadOk && sessOk {
+            // 同步补发系统自动化模式授权，确保拔线冷启单包自激活后无需插线即可 100% 触控与抓全树
+            _ = appController?.runEnableAutomationMode()
+        }
         let errMsg: String
         if !loadOk {
             errMsg = (loadRes["message"] as? String) ?? "XCTest 框架加载失败"
