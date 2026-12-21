@@ -1200,13 +1200,29 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             SEL setTimeoutErrSel = NSSelectorFromString(@"_setAXTimeout:error:");
             if ([axClient respondsToSelector:setTimeoutSel]) {
                 @try {
-                    ((void (*)(id, SEL, double))objc_msgSend)(axClient, setTimeoutSel, targetTimeoutSec);
+                    Method tm = class_getInstanceMethod([axClient class], setTimeoutSel);
+                    char argType[32] = {0};
+                    if (tm != NULL) { method_getArgumentType(tm, 2, argType, sizeof(argType)); }
+                    if (argType[0] == 'f') {
+                        ((void (*)(id, SEL, float))objc_msgSend)(axClient, setTimeoutSel, (float)targetTimeoutSec);
+                    } else if (argType[0] == 'd') {
+                        ((void (*)(id, SEL, double))objc_msgSend)(axClient, setTimeoutSel, targetTimeoutSec);
+                    } else if (argType[0] == 'q' || argType[0] == 'l' || argType[0] == 'i') {
+                        ((void (*)(id, SEL, NSInteger))objc_msgSend)(axClient, setTimeoutSel, (NSInteger)llround(targetTimeoutSec));
+                    }
                     sAppliedAXTimeoutSec = targetTimeoutSec;
                 } @catch (NSException *ignored) {}
             } else if ([axClient respondsToSelector:setTimeoutErrSel]) {
                 @try {
+                    Method tm = class_getInstanceMethod([axClient class], setTimeoutErrSel);
+                    char argType[32] = {0};
+                    if (tm != NULL) { method_getArgumentType(tm, 2, argType, sizeof(argType)); }
                     NSError *tErr = nil;
-                    ((BOOL (*)(id, SEL, double, NSError * __autoreleasing *))objc_msgSend)(axClient, setTimeoutErrSel, targetTimeoutSec, &tErr);
+                    if (argType[0] == 'f') {
+                        ((BOOL (*)(id, SEL, float, NSError * __autoreleasing *))objc_msgSend)(axClient, setTimeoutErrSel, (float)targetTimeoutSec, &tErr);
+                    } else if (argType[0] == 'd') {
+                        ((BOOL (*)(id, SEL, double, NSError * __autoreleasing *))objc_msgSend)(axClient, setTimeoutErrSel, targetTimeoutSec, &tErr);
+                    }
                     sAppliedAXTimeoutSec = targetTimeoutSec;
                 } @catch (NSException *ignored) {}
             }
