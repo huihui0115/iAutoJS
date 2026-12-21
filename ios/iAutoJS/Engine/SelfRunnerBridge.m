@@ -1114,6 +1114,141 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     [sAXElementCacheLock unlock];
 }
 
+/// 递归清洗 XPC 参数字典：保留全部合法 NSSecureCoding 基础类型与集合，剔除非安全编码对象
++ (nullable id)sanitizeSecureCodingValue:(nullable id)obj depth:(NSInteger)depth {
+    if (obj == nil || depth > 8) { return nil; }
+    if ([obj isKindOfClass:[NSNumber class]] ||
+        [obj isKindOfClass:[NSString class]] ||
+        [obj isKindOfClass:[NSData class]] ||
+        [obj isKindOfClass:[NSNull class]] ||
+        [obj isKindOfClass:[NSDate class]]) {
+        return obj;
+    }
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSMutableArray *arr = [NSMutableArray arrayWithCapacity:[(NSArray *)obj count]];
+        for (id item in (NSArray *)obj) {
+            id clean = [self sanitizeSecureCodingValue:item depth:depth + 1];
+            if (clean != nil) { [arr addObject:clean]; }
+        }
+        return arr;
+    }
+    if ([obj isKindOfClass:[NSSet class]]) {
+        NSMutableSet *set = [NSMutableSet setWithCapacity:[(NSSet *)obj count]];
+        for (id item in (NSSet *)obj) {
+            id clean = [self sanitizeSecureCodingValue:item depth:depth + 1];
+            if (clean != nil) { [set addObject:clean]; }
+        }
+        return set;
+    }
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithCapacity:[(NSDictionary *)obj count]];
+        [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+            id ck = [self sanitizeSecureCodingValue:k depth:depth + 1];
+            id cv = [self sanitizeSecureCodingValue:v depth:depth + 1];
+            if (ck != nil && cv != nil) {
+                dict[ck] = cv;
+            }
+        }];
+        return dict;
+    }
+    if ([obj conformsToProtocol:@protocol(NSSecureCoding)]) {
+        return obj;
+    }
+    return nil;
+}
+
+/// 兼容从 XCAccessibilityElement / XCUIApplication / XCUIApplicationProcess 提取真实 PID
++ (int)extractProcessIDFromObject:(nullable id)obj {
+    if (obj == nil) { return 0; }
+    static SEL sPidIdentSel = NULL, sProcIDSel = NULL, sAppProcSel = NULL, sBidSel = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sPidIdentSel = NSSelectorFromString(@"processIdentifier");
+        sProcIDSel = NSSelectorFromString(@"processID");
+        sAppProcSel = NSSelectorFromString(@"applicationProcess");
+        sBidSel = NSSelectorFromString(@"bundleIdentifier");
+    });
+    @try {
+        if ([obj respondsToSelector:sPidIdentSel]) {
+            int p = ((int (*)(id, SEL))objc_msgSend)(obj, sPidIdentSel);
+            if (p > 0) { return p; }
+        }
+        if ([obj respondsToSelector:sProcIDSel]) {
+            int p = ((int (*)(id, SEL))objc_msgSend)(obj, sProcIDSel);
+            if (p > 0) { return p; }
+        }
+        if ([obj respondsToSelector:sAppProcSel]) {
+            id proc = ((id (*)(id, SEL))objc_msgSend)(obj, sAppProcSel);
+            if (proc != nil) {
+                if ([proc respondsToSelector:sProcIDSel]) {
+                    int p = ((int (*)(id, SEL))objc_msgSend)(proc, sProcIDSel);
+                    if (p > 0) { return p; }
+                }
+                if ([proc respondsToSelector:sPidIdentSel]) {
+                    int p = ((int (*)(id, SEL))objc_msgSend)(proc, sPidIdentSel);
+                    if (p > 0) { return p; }
+                }
+            }
+        }
+        if ([obj respondsToSelector:sBidSel]) {
+            id bid = ((id (*)(id, SEL))objc_msgSend)(obj, sBidSel);
+            NSString *selfBid = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
+            if ([bid isKindOfClass:[NSString class]] && selfBid.length > 0 &&
+                [(NSString *)bid caseInsensitiveCompare:selfBid] == NSOrderedSame) {
+                return [self currentProcessID];
+            }
+        }
+    } @catch (NSException *ignored) {}
+    return 0;
+}
+
+/// 将任意系统前台应用对象（含 iOS 26 activeForegroundApplications 返回的 XCUIApplication）安全转换为纯正 XCAccessibilityElement
++ (nullable id)resolveAccessibilityElementFromObject:(nullable id)rawObj {
+    if (rawObj == nil) { return nil; }
+    Class axElemClass = NSClassFromString(@"XCAccessibilityElement");
+    if (axElemClass != Nil && [rawObj isKindOfClass:axElemClass]) {
+        return rawObj;
+    }
+    static SEL sAxElemSel = NULL, sAppProcSel = NULL, sByPidSel = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sAxElemSel = NSSelectorFromString(@"accessibilityElement");
+        sAppProcSel = NSSelectorFromString(@"applicationProcess");
+        sByPidSel = NSSelectorFromString(@"elementWithProcessIdentifier:");
+    });
+    @try {
+        // 1. 直接读取 accessibilityElement
+        if ([rawObj respondsToSelector:sAxElemSel]) {
+            id unwrapped = ((id (*)(id, SEL))objc_msgSend)(rawObj, sAxElemSel);
+            if (unwrapped != nil && (axElemClass == Nil || [unwrapped isKindOfClass:axElemClass] || [unwrapped conformsToProtocol:@protocol(NSSecureCoding)])) {
+                return unwrapped;
+            }
+        }
+        // 2. 读取 XCUIApplication.applicationProcess.accessibilityElement
+        if ([rawObj respondsToSelector:sAppProcSel]) {
+            id proc = ((id (*)(id, SEL))objc_msgSend)(rawObj, sAppProcSel);
+            if (proc != nil && [proc respondsToSelector:sAxElemSel]) {
+                id unwrapped = ((id (*)(id, SEL))objc_msgSend)(proc, sAxElemSel);
+                if (unwrapped != nil && (axElemClass == Nil || [unwrapped isKindOfClass:axElemClass] || [unwrapped conformsToProtocol:@protocol(NSSecureCoding)])) {
+                    return unwrapped;
+                }
+            }
+        }
+        // 3. 通过 processID / processIdentifier 构造纯正的 XCAccessibilityElement
+        int pid = [self extractProcessIDFromObject:rawObj];
+        if (pid > 0 && axElemClass != Nil && [axElemClass respondsToSelector:sByPidSel]) {
+            id byPid = ((id (*)(id, SEL, int))objc_msgSend)(axElemClass, sByPidSel, pid);
+            if (byPid != nil) {
+                return byPid;
+            }
+        }
+    } @catch (NSException *ignored) {}
+    if ([rawObj conformsToProtocol:@protocol(NSSecureCoding)]) {
+        return rawObj;
+    }
+    return nil;
+}
+
 + (NSDictionary<NSString *, id> *)dumpForegroundNodesWithMaxDepth:(NSInteger)maxDepth
                                                        maxNodes:(NSInteger)maxNodes
                                              includeSpringBoard:(BOOL)includeSpringBoard {
@@ -1191,14 +1326,17 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
         NSArray *attrs = [self cachedSnapshotAttributesForClient:axClient];
 
-        // 严格对齐 Build 28 实测 85ms 稳出全树的纯净参数路径
+        // 构造默认参数并递归清洗非 NSSecureCoding 对象，防止 iOS 26 NSXPCEncoder 抛异常
         NSMutableDictionary *params = [NSMutableDictionary dictionary];
         SEL paramsSel = NSSelectorFromString(@"defaultParameters");
         if ([axClient respondsToSelector:paramsSel]) {
-            id defParams = ((id (*)(id, SEL))objc_msgSend)(axClient, paramsSel);
-            if ([defParams isKindOfClass:[NSDictionary class]]) {
-                [params addEntriesFromDictionary:(NSDictionary *)defParams];
-            }
+            @try {
+                id defParams = ((id (*)(id, SEL))objc_msgSend)(axClient, paramsSel);
+                id cleaned = [self sanitizeSecureCodingValue:defParams depth:0];
+                if ([cleaned isKindOfClass:[NSDictionary class]]) {
+                    [params addEntriesFromDictionary:(NSDictionary *)cleaned];
+                }
+            } @catch (NSException *ignored) {}
         }
         NSInteger depthLimit = MAX(1, maxDepth);
         NSInteger childLimit = (maxChildren > 0) ? MAX(8, maxChildren) : 80;
@@ -1207,50 +1345,77 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         if (maxChildren > 0) {
             params[@"maxChildren"] = @(childLimit);
         }
+        NSDictionary *minimalParams = @{ @"maxDepth": @(depthLimit), @"maxChildren": @(childLimit) };
         (void)wantQuiescence;
 
         NSMutableArray *targets = [NSMutableArray array];
         NSMutableSet<NSNumber *> *seenPids = [NSMutableSet set];
-        SEL pidSel = NSSelectorFromString(@"processIdentifier");
-        void (^appendUniqueTarget)(id) = ^(id elem) {
+        NSMutableArray<NSString *> *rawTargetClasses = [NSMutableArray array];
+        void (^appendUniqueTarget)(id) = ^(id rawItem) {
+            if (rawItem == nil) { return; }
+            NSString *rawClsName = NSStringFromClass([rawItem class]) ?: @"?";
+            id elem = [self resolveAccessibilityElementFromObject:rawItem];
+            int pid = [self extractProcessIDFromObject:elem ?: rawItem];
+            if (rawTargetClasses.count < 8) {
+                [rawTargetClasses addObject:[NSString stringWithFormat:@"%@->%@(pid=%d)",
+                    rawClsName,
+                    elem ? (NSStringFromClass([elem class]) ?: @"?") : @"nil",
+                    pid]];
+            }
             if (elem == nil) { return; }
-            if ([elem respondsToSelector:pidSel]) {
-                int pid = ((int (*)(id, SEL))objc_msgSend)(elem, pidSel);
-                if (pid > 0) {
-                    if ([seenPids containsObject:@(pid)]) { return; }
-                    [seenPids addObject:@(pid)];
-                }
+            if (pid > 0) {
+                if ([seenPids containsObject:@(pid)]) { return; }
+                [seenPids addObject:@(pid)];
             } else if ([targets containsObject:elem]) {
                 return;
             }
             [targets addObject:elem];
         };
 
-        id activeApps = ((id (*)(id, SEL))objc_msgSend)(axClient, activeSel);
-        if ([activeApps isKindOfClass:[NSArray class]]) {
-            for (id item in (NSArray *)activeApps) { appendUniqueTarget(item); }
-        }
-        if (targets.count == 0) {
-            SEL fallbackActive = NSSelectorFromString(@"activeApplications");
-            if ([axClient respondsToSelector:fallbackActive]) {
-                id fallback = ((id (*)(id, SEL))objc_msgSend)(axClient, fallbackActive);
-                if ([fallback isKindOfClass:[NSArray class]]) {
-                    for (id item in (NSArray *)fallback) { appendUniqueTarget(item); }
+        // 优先收集 activeApplications（原生 XCAccessibilityElement），再补充 activeForegroundApplications（经 XCUIApplication->PID 安全转换）
+        SEL allActiveSel = NSSelectorFromString(@"activeApplications");
+        if ([axClient respondsToSelector:allActiveSel]) {
+            @try {
+                id allApps = ((id (*)(id, SEL))objc_msgSend)(axClient, allActiveSel);
+                if ([allApps isKindOfClass:[NSArray class]]) {
+                    for (id item in (NSArray *)allApps) { appendUniqueTarget(item); }
                 }
-            }
+            } @catch (NSException *ignored) {}
+        }
+        SEL fgActiveSel = NSSelectorFromString(@"activeForegroundApplications");
+        if ([axClient respondsToSelector:fgActiveSel]) {
+            @try {
+                id fgApps = ((id (*)(id, SEL))objc_msgSend)(axClient, fgActiveSel);
+                if ([fgApps isKindOfClass:[NSArray class]]) {
+                    for (id item in (NSArray *)fgApps) { appendUniqueTarget(item); }
+                }
+            } @catch (NSException *ignored) {}
         }
 
         id sysApp = nil;
         int sysAppPid = -1;
         SEL sysSel = NSSelectorFromString(@"systemApplication");
         if ([axClient respondsToSelector:sysSel]) {
-            sysApp = ((id (*)(id, SEL))objc_msgSend)(axClient, sysSel);
-            if (sysApp != nil && [sysApp respondsToSelector:pidSel]) {
-                sysAppPid = ((int (*)(id, SEL))objc_msgSend)(sysApp, pidSel);
-            }
+            @try {
+                id rawSys = ((id (*)(id, SEL))objc_msgSend)(axClient, sysSel);
+                sysApp = [self resolveAccessibilityElementFromObject:rawSys];
+                if (sysApp != nil) {
+                    sysAppPid = [self extractProcessIDFromObject:sysApp];
+                }
+            } @catch (NSException *ignored) {}
         }
         if (includeSpringBoard && sysApp != nil) {
             appendUniqueTarget(sysApp);
+        }
+
+        // 若前台目标列表仍为空（极端瞬态），使用当前进程 PID 构造 XCAccessibilityElement 保底
+        if (targets.count == 0) {
+            Class axElemClass = NSClassFromString(@"XCAccessibilityElement");
+            SEL byPidSel = NSSelectorFromString(@"elementWithProcessIdentifier:");
+            if (axElemClass != Nil && [axElemClass respondsToSelector:byPidSel]) {
+                id selfElem = ((id (*)(id, SEL, int))objc_msgSend)(axElemClass, byPidSel, [self currentProcessID]);
+                appendUniqueTarget(selfElem);
+            }
         }
 
         NSMutableDictionary<NSString *, id> *localAXMap = [NSMutableDictionary dictionary];
@@ -1260,13 +1425,30 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
         for (NSUInteger idx = 0; idx < targets.count; idx++) {
             id axElem = targets[idx];
-            int elemPid = ([axElem respondsToSelector:pidSel]) ? ((int (*)(id, SEL))objc_msgSend)(axElem, pidSel) : 0;
+            int elemPid = [self extractProcessIDFromObject:axElem];
             BOOL isSpringBoardElem = (sysApp != nil && (axElem == sysApp || [axElem isEqual:sysApp] || (sysAppPid > 0 && elemPid == sysAppPid)));
 
+            id snapshot = nil;
             NSError *err = nil;
-            id snapshot = ((id (*)(id, SEL, id, id, id, NSError * __autoreleasing *))objc_msgSend)(
-                axClient, snapSel, axElem, attrs, params, &err
-            );
+            @try {
+                snapshot = ((id (*)(id, SEL, id, id, id, NSError * __autoreleasing *))objc_msgSend)(
+                    axClient, snapSel, axElem, attrs, params, &err
+                );
+            } @catch (NSException *snapEx) {
+                [errors addObject:[NSString stringWithFormat:@"target[%lu] %@: %@", (unsigned long)idx, snapEx.name, snapEx.reason ?: @""]];
+                snapshot = nil;
+            }
+            // 若默认参数集报错或抛异常，自动降级用极简参数重试一次
+            if (snapshot == nil) {
+                err = nil;
+                @try {
+                    snapshot = ((id (*)(id, SEL, id, id, id, NSError * __autoreleasing *))objc_msgSend)(
+                        axClient, snapSel, axElem, attrs, minimalParams, &err
+                    );
+                } @catch (NSException *snapEx2) {
+                    [errors addObject:[NSString stringWithFormat:@"retry[%lu] %@: %@", (unsigned long)idx, snapEx2.name, snapEx2.reason ?: @""]];
+                }
+            }
             if (err != nil) {
                 NSString *errDesc = err.localizedDescription ?: [err description];
                 [errors addObject:errDesc];
@@ -1309,7 +1491,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
         NSInteger costMs = (NSInteger)([[NSDate date] timeIntervalSinceDate:start] * 1000.0);
         if (nodes.count > 0) {
-            return @{
+            NSMutableDictionary<NSString *, id> *okRes = [@{
                 @"ok": @YES,
                 @"source": @"XCAXClient_iOS",
                 @"costMs": @(costMs),
@@ -1317,7 +1499,11 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 @"nodeCount": @(nodes.count),
                 @"errors": errors,
                 @"nodes": nodes
-            };
+            } mutableCopy];
+            if (nodes.count <= 3) {
+                okRes[@"targetClasses"] = rawTargetClasses;
+            }
+            return okRes;
         }
         // 若 XCAXClient_iOS 返回空，继续尝试路线 A：直接经 XCTRunnerDaemonSession XPC 抓树
         NSDictionary *fallback = [self dumpNodesViaDaemonSessionWithMaxDepth:depthLimit maxNodes:nodeLimit];
@@ -1329,6 +1515,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             @"source": @"XCAXClient_iOS+DaemonSession",
             @"costMs": @(costMs),
             @"targetCount": @(targets.count),
+            @"targetClasses": rawTargetClasses,
             @"nodeCount": @0,
             @"errors": errors,
             @"fallback": fallback,
@@ -1364,6 +1551,15 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             return @{ @"ok": @NO, @"message": @"DaemonSession 不可用" };
         }
 
+        // 辅助派发器：XCTRunnerDaemonSession XPC 在 iOS 26 要求主线程发起异步请求，后台线程通过信号量等待绝不阻塞主线程
+        void (^dispatchToMain)(dispatch_block_t) = ^(dispatch_block_t blk) {
+            if ([NSThread isMainThread]) {
+                blk();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), blk);
+            }
+        };
+
         // 1. 请求加载系统无障碍服务
         SEL loadAXSel = NSSelectorFromString(@"loadAccessibilityWithTimeout:reply:");
         if ([session respondsToSelector:loadAXSel]) {
@@ -1371,7 +1567,13 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             void (^loadReply)(BOOL, NSError * _Nullable) = ^(BOOL loaded, NSError * _Nullable err) {
                 dispatch_semaphore_signal(semLoad);
             };
-            ((void (*)(id, SEL, NSTimeInterval, id))objc_msgSend)(session, loadAXSel, 5.0, loadReply);
+            dispatchToMain(^{
+                @try {
+                    ((void (*)(id, SEL, NSTimeInterval, id))objc_msgSend)(session, loadAXSel, 5.0, loadReply);
+                } @catch (NSException *ignored) {
+                    dispatch_semaphore_signal(semLoad);
+                }
+            });
             dispatch_semaphore_wait(semLoad, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)));
         }
 
@@ -1388,20 +1590,23 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             };
             CGSize screenSize = [self currentCachedScreenSizePt];
             CGPoint center = CGPointMake(screenSize.width * 0.5, screenSize.height * 0.5);
-            ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(session, elemAtPtSel, center, ptReply);
+            dispatchToMain(^{
+                @try {
+                    ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(session, elemAtPtSel, center, ptReply);
+                } @catch (NSException *ignored) {
+                    dispatch_semaphore_signal(semPt);
+                }
+            });
             dispatch_semaphore_wait(semPt, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)));
             if (hitElem != nil) {
-                SEL pidSel = NSSelectorFromString(@"processIdentifier");
-                int targetPid = 0;
-                if ([hitElem respondsToSelector:pidSel]) {
-                    targetPid = ((int (*)(id, SEL))objc_msgSend)(hitElem, pidSel);
-                }
+                int targetPid = [self extractProcessIDFromObject:hitElem];
                 SEL byPidSel = NSSelectorFromString(@"elementWithProcessIdentifier:");
                 if (targetPid > 0 && axElemCls != Nil && [axElemCls respondsToSelector:byPidSel]) {
                     id appElem = ((id (*)(id, SEL, int))objc_msgSend)(axElemCls, byPidSel, targetPid);
                     if (appElem != nil) { [rootElems addObject:appElem]; }
                 } else {
-                    [rootElems addObject:hitElem];
+                    id resolved = [self resolveAccessibilityElementFromObject:hitElem];
+                    if (resolved != nil) { [rootElems addObject:resolved]; }
                 }
             }
         }
@@ -1465,7 +1670,13 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 snapErr = err;
                 dispatch_semaphore_signal(semSnap);
             };
-            ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(session, reqSnapSel, elem, attrs, params, snapReply);
+            dispatchToMain(^{
+                @try {
+                    ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(session, reqSnapSel, elem, attrs, params, snapReply);
+                } @catch (NSException *ignored) {
+                    dispatch_semaphore_signal(semSnap);
+                }
+            });
             dispatch_semaphore_wait(semSnap, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)));
             if (snapErr != nil) {
                 [errors addObject:snapErr.localizedDescription ?: [snapErr description]];
@@ -2618,11 +2829,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                     return sbInfo;
                 }
                 id firstElem = arr.firstObject;
-                int pid = 0;
-                SEL pidSel = NSSelectorFromString(@"processIdentifier");
-                if ([firstElem respondsToSelector:pidSel]) {
-                    pid = ((int (*)(id, SEL))objc_msgSend)(firstElem, pidSel);
-                }
+                int pid = [self extractProcessIDFromObject:firstElem];
                 if (pid == [self currentProcessID]) {
                     NSDictionary *selfInfo = @{ @"bundleId": selfBid, @"name": @"iAutoJS", @"pid": @(pid) };
                     [sAXElementCacheLock lock];
@@ -2632,7 +2839,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                     return selfInfo;
                 }
 
-                // 1. 尝试直接从 XCAccessibilityElement 或极浅 1 层快照读取 identifier / label
+                // 1. 尝试直接从 XCAccessibilityElement / XCUIApplication 或极浅 1 层快照读取 identifier / label
                 NSString *foundBid = @"";
                 NSString *foundLabel = @"";
                 SEL bidSel = NSSelectorFromString(@"bundleIdentifier");
@@ -2644,16 +2851,17 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 }
 
                 if (foundBid.length == 0) {
+                    id resolvedFirst = [self resolveAccessibilityElementFromObject:firstElem];
                     SEL snapSel = NSSelectorFromString(@"requestSnapshotForElement:attributes:parameters:error:");
                     if (![axClient respondsToSelector:snapSel]) {
                         snapSel = NSSelectorFromString(@"snapshotForElement:attributes:parameters:error:");
                     }
-                    if ([axClient respondsToSelector:snapSel]) {
+                    if (resolvedFirst != nil && [axClient respondsToSelector:snapSel]) {
                         NSArray *attrs = [self cachedSnapshotAttributesForClient:axClient];
                         NSDictionary *params = @{ @"maxDepth": @1, @"maxChildren": @1 };
                         NSError *err = nil;
                         id rootSnap = ((id (*)(id, SEL, id, id, id, NSError * __autoreleasing *))objc_msgSend)(
-                            axClient, snapSel, firstElem, attrs, params, &err
+                            axClient, snapSel, resolvedFirst, attrs, params, &err
                         );
                         if (rootSnap != nil) {
                             SEL idSel = NSSelectorFromString(@"identifier");
@@ -2795,10 +3003,13 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         NSMutableDictionary *params = [NSMutableDictionary dictionary];
         SEL paramsSel = NSSelectorFromString(@"defaultParameters");
         if ([axClient respondsToSelector:paramsSel]) {
-            id defParams = ((id (*)(id, SEL))objc_msgSend)(axClient, paramsSel);
-            if ([defParams isKindOfClass:[NSDictionary class]]) {
-                [params addEntriesFromDictionary:(NSDictionary *)defParams];
-            }
+            @try {
+                id defParams = ((id (*)(id, SEL))objc_msgSend)(axClient, paramsSel);
+                id cleaned = [self sanitizeSecureCodingValue:defParams depth:0];
+                if ([cleaned isKindOfClass:[NSDictionary class]]) {
+                    [params addEntriesFromDictionary:(NSDictionary *)cleaned];
+                }
+            } @catch (NSException *ignored) {}
         }
         params[@"maxDepth"] = @(12);
         params[@"maxChildren"] = @(40);
@@ -2806,50 +3017,53 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         // 收集 SpringBoard 与系统浮层宿主 (如 Pegasus / PGHostedWindow)，不写入业务 App 的 sAXElementCache
         NSMutableArray *overlayTargets = [NSMutableArray array];
         NSMutableSet<NSNumber *> *seenPids = [NSMutableSet set];
-        SEL pidSel = NSSelectorFromString(@"processIdentifier");
 
         id sysApp = nil;
         int sysAppPid = -1;
         SEL sysSel = NSSelectorFromString(@"systemApplication");
         if ([axClient respondsToSelector:sysSel]) {
-            sysApp = ((id (*)(id, SEL))objc_msgSend)(axClient, sysSel);
-            if (sysApp != nil) {
-                if ([sysApp respondsToSelector:pidSel]) {
-                    sysAppPid = ((int (*)(id, SEL))objc_msgSend)(sysApp, pidSel);
+            @try {
+                id rawSys = ((id (*)(id, SEL))objc_msgSend)(axClient, sysSel);
+                sysApp = [self resolveAccessibilityElementFromObject:rawSys];
+                if (sysApp != nil) {
+                    sysAppPid = [self extractProcessIDFromObject:sysApp];
                     if (sysAppPid > 0) { [seenPids addObject:@(sysAppPid)]; }
+                    [overlayTargets addObject:sysApp];
                 }
-                [overlayTargets addObject:sysApp];
-            }
+            } @catch (NSException *ignored) {}
         }
 
         int primaryFgPid = -1;
         SEL fgSel = NSSelectorFromString(@"activeForegroundApplications");
         if ([axClient respondsToSelector:fgSel]) {
-            id fgApps = ((id (*)(id, SEL))objc_msgSend)(axClient, fgSel);
-            if ([fgApps isKindOfClass:[NSArray class]] && [(NSArray *)fgApps count] > 0) {
-                id firstFg = [(NSArray *)fgApps firstObject];
-                if ([firstFg respondsToSelector:pidSel]) {
-                    primaryFgPid = ((int (*)(id, SEL))objc_msgSend)(firstFg, pidSel);
+            @try {
+                id fgApps = ((id (*)(id, SEL))objc_msgSend)(axClient, fgSel);
+                if ([fgApps isKindOfClass:[NSArray class]] && [(NSArray *)fgApps count] > 0) {
+                    primaryFgPid = [self extractProcessIDFromObject:[(NSArray *)fgApps firstObject]];
                 }
-            }
+            } @catch (NSException *ignored) {}
         }
 
         SEL allActiveSel = NSSelectorFromString(@"activeApplications");
         if ([axClient respondsToSelector:allActiveSel]) {
-            id allApps = ((id (*)(id, SEL))objc_msgSend)(axClient, allActiveSel);
-            if ([allApps isKindOfClass:[NSArray class]]) {
-                for (id appElem in (NSArray *)allApps) {
-                    int pid = ([appElem respondsToSelector:pidSel]) ? ((int (*)(id, SEL))objc_msgSend)(appElem, pidSel) : 0;
-                    if (pid > 0 && pid == primaryFgPid && pid != sysAppPid) {
-                        continue;
+            @try {
+                id allApps = ((id (*)(id, SEL))objc_msgSend)(axClient, allActiveSel);
+                if ([allApps isKindOfClass:[NSArray class]]) {
+                    for (id rawApp in (NSArray *)allApps) {
+                        id appElem = [self resolveAccessibilityElementFromObject:rawApp];
+                        if (appElem == nil) { continue; }
+                        int pid = [self extractProcessIDFromObject:appElem];
+                        if (pid > 0 && pid == primaryFgPid && pid != sysAppPid) {
+                            continue;
+                        }
+                        if (pid > 0) {
+                            if ([seenPids containsObject:@(pid)]) { continue; }
+                            [seenPids addObject:@(pid)];
+                        }
+                        [overlayTargets addObject:appElem];
                     }
-                    if (pid > 0) {
-                        if ([seenPids containsObject:@(pid)]) { continue; }
-                        [seenPids addObject:@(pid)];
-                    }
-                    [overlayTargets addObject:appElem];
                 }
-            }
+            } @catch (NSException *ignored) {}
         }
 
         NSMutableDictionary<NSString *, id> *tempAXMap = [NSMutableDictionary dictionary];

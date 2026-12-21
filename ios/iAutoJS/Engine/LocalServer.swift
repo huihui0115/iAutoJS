@@ -1139,10 +1139,12 @@ final class LocalServer: ObservableObject {
             controller.pairingController.startOnDeviceSelfActivation()
             sendJSON(connection: connection, object: ["ok": true])
         case ("POST", "/api/pair/import"):
+            controller.pairingController.markExternalActivationInProgress()
             let kind = query["kind"] ?? "rp"
             let ok = controller.pairingController.importPairingFile(data: bodyData, kind: kind)
             sendJSON(connection: connection, object: ["ok": ok])
         case ("POST", "/api/pair/relay-config"):
+            controller.pairingController.markExternalActivationInProgress()
             let hostIP = (jsonBody?["relayHostIP"] as? String) ?? ""
             let port = (jsonBody?["relayPort"] as? Int) ?? 9101
             controller.pairingController.updateRelayConfig(hostIP: hostIP, port: port)

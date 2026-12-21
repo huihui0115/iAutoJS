@@ -395,8 +395,16 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
         _sync_pc_connection_config(wifi_ip, api_token)
         sync_pairing_record_to_phone(udid, local_port, wifi_ip, pair_record, rp_plist_bytes)
 
+        # 写入凭证耗时约 1~2 秒，期间手机端冷启单包自激活可能已率先完成；复查最新状态，已就绪则绝不覆写 testmanagerd 会话！
+        try:
+            fresh_status = http_json(local_port, "GET", "/api/status", timeout=5)
+            if isinstance(fresh_status, dict) and fresh_status.get("pid") == pid:
+                status = fresh_status
+        except Exception:
+            pass
+
         if status.get("driverActive"):
-            print("      ⚡ 检测到当前进程已完成激活，正在执行脱机原生节点树校验...")
+            print("      ⚡ 检测到本机单包自激活已率先就绪，跳过重复 DTX 授权并直接执行脱机验收...")
         else:
             sid = NSUUID.uuid4()
             sid_str = str(sid).upper()
