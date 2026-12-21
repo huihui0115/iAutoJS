@@ -176,5 +176,102 @@
       "const qr = generateQRCode(\"${1:https://example.com}\", \"${2:qr/out.png}\", 320);",
       "const text = scanQRCode();"
     ]
+  },
+  "iAutoJS XPath Query & Click": {
+    "prefix": "iaxpath",
+    "description": "使用 XPath 查询原生节点并安全点击",
+    "body": [
+      "const el = xpathOne('//${1:Button}[@${2:label}=\"${3:Follow}\"]', ${4:3000});",
+      "if (el && isVisible(el)) {",
+      "  clickCenter(el);",
+      "}"
+    ]
+  },
+  "iAutoJS Multi-Point Match Colors": {
+    "prefix": "iacolors",
+    "description": "单帧像素复用多点联合比色（支持 | 多色与 -DRDGDB 偏色）",
+    "body": [
+      "const matched = matchColors([",
+      "  [${1:120}, ${2:300}, \"${3:#FE2C55-151515}\"],",
+      "  [${4:200}, ${5:300}, \"${6:#FFFFFF}\"]",
+      "]);"
+    ]
+  },
+  "iAutoJS Wait Screen Region Change": {
+    "prefix": "iascreenchg",
+    "description": "监控局部屏幕像素变动百分比（防直播/加载卡顿）",
+    "body": [
+      "const chg = waitScreenChange({",
+      "  region: [${1:40}, ${2:200}, ${3:300}, ${4:300}],",
+      "  minChangePercent: ${5:3.0},",
+      "  timeoutMs: ${6:10000}",
+      "});"
+    ]
+  },
+  "iAutoJS Rapid Tap Live Like": {
+    "prefix": "iarapid",
+    "description": "可控频率防风控直播连赞",
+    "body": [
+      "rapidTap([${1:195}, ${2:420}], ${3:15}, { cps: ${4:6}, jitter: ${5:8} });"
+    ]
+  },
+  "iAutoJS Download & Save To Album": {
+    "prefix": "iadlalbum",
+    "description": "流式下载素材自动改 MD5 入相册并清理缓存",
+    "body": [
+      "const saved = downloadAndSaveToAlbum(\"${1:https://example.com/video.mp4}\", { modifyMD5: true });"
+    ]
+  },
+  "iAutoJS HTTP Upload & Batch": {
+    "prefix": "iahttp",
+    "description": "全功能 HTTP 上传验证码图或并发批量请求",
+    "body": [
+      "const res = http.uploadFile(\"${1:https://api.example.com/solve}\", \"file\", \"${2:captcha.png}\", {",
+      "  fields: { token: \"${3:YOUR_KEY}\" }",
+      "});"
+    ]
+  },
+  "iAutoJS CSV Append Lead": {
+    "prefix": "iacsv",
+    "description": "社媒线索抽取并追加写入带 BOM 防公式注入的 CSV",
+    "body": [
+      "csvAppendRow(\"${1:leads.csv}\", {",
+      "  time: dateFormat(),",
+      "  fans: parseCount(${2:rawText}),",
+      "  email: extractEmails(${2:rawText})[0] || \"\"",
+      "});"
+    ]
+  },
+  "iAutoJS Checkpoint Resume": {
+    "prefix": "iackpt",
+    "description": "持久化断点续跑管理器（重启自动跳过已完成步骤）",
+    "body": [
+      "const ck = checkpoint(\"${1:daily_job}\", { cursor: 0 });",
+      "ck.step(\"${2:step_1}\", () => {",
+      "  ${3:// 仅首次执行}",
+      "});"
+    ]
+  },
+  "iAutoJS Local Pool & Queue": {
+    "prefix": "iapool",
+    "description": "离线单机循环号池与带 ack 持久化任务队列",
+    "body": [
+      "const accPool = pool.create(\"${1:accs}\", [\"acc1\", \"acc2\"]);",
+      "const acc = accPool.next();",
+      "const q = queue.open(\"${2:jobs}\");",
+      "const job = q.pop(60000);",
+      "if (job) { q.ack(job.id); }"
+    ]
+  },
+  "iAutoJS SMS Wait Code": {
+    "prefix": "iasms",
+    "description": "通用 HTTP 接码平台自动轮询提取验证码",
+    "body": [
+      "const code = sms.waitCode({",
+      "  url: \"${1:https://sms.example.com/get?id=123}\",",
+      "  timeoutMs: ${2:60000},",
+      "  intervalMs: ${3:3000}",
+      "});"
+    ]
   }
 }

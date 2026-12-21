@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v0.9.9 自建服务器参考实现（纯 Python 标准库 asyncio，零第三方依赖！单端口同时承载两项核心服务）：
+iAutoJS v1.0.0 自建服务器参考实现（纯 Python 标准库 asyncio，零第三方依赖！单端口同时承载两项核心服务）：
 1. 【按编号下载加密脚本包 HTTP 服务】
    - 将打包好的脚本文件夹放入 `server_packages/<编号_如1001>/`
    - 手机端在 iAutoJS『脚本中心』填入服务器地址 `http://<电脑或服务器IP>:9100` 并输入编号 `1001`，即可一键下载安装！
@@ -93,7 +93,7 @@ class ConnectedAgent:
             "peer": self.peer,
             "model": hp.get("modelName") or self.info.get("machine") or self.info.get("model") or "iPhone",
             "systemVersion": self.info.get("systemVersion") or "",
-            "appVersion": self.info.get("appVersion") or "0.9.9",
+            "appVersion": self.info.get("appVersion") or "1.0.0",
             "wifiIP": self.info.get("wifiIP") or "",
             "widthPt": int(self.screen_w_pt or self.info.get("widthPt") or 375),
             "heightPt": int(self.screen_h_pt or self.info.get("heightPt") or 667),
@@ -422,7 +422,7 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>iAutoJS v0.9.9 云控群控矩阵 · 中央号池 · 商业卡密发卡中心</title>
+<title>iAutoJS v1.0.0 云控群控矩阵 · 中央号池 · 商业卡密发卡中心</title>
 <style>
   :root { --bg:#0b0f17; --panel:#141b26; --card:#192231; --bd:#283448; --txt:#e6edf3; --sub:#8b949e; --pri:#2f81f7; --ok:#2ea043; --warn:#d29922; --err:#f85149; }
   * { box-sizing:border-box; }
@@ -472,7 +472,7 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
 <body>
   <header>
     <div class="brand">
-      <span>☁️ iAutoJS v0.9.9 云控矩阵</span>
+      <span>☁️ iAutoJS v1.0.0 云控矩阵</span>
       <span class="pill ok" id="statOnline">在线 0 台</span>
       <span class="pill" id="statRunning">运行中 0 台</span>
       <span class="pill" id="statPkgs">托管包 0 个</span>
@@ -1287,7 +1287,7 @@ async def handle_plain_http(
             })
         payload = {
             "ok": True,
-            "serverVersion": "0.9.9",
+            "serverVersion": "1.0.0",
             "devices": devs,
             "packages": pkgs,
             "pools": pools_info,
@@ -1650,7 +1650,7 @@ async def handle_client(
         writer.write(handshake.encode("ascii"))
         await writer.drain()
 
-        await agent.send_json("server.welcome", {"serverVersion": "0.9.9"})
+        await agent.send_json("server.welcome", {"serverVersion": "1.0.0"})
 
         # 支持 RFC 6455 分片帧重组 (URLSessionWebSocketTask 发送 >16KB 验证码大截图时会自动拆为 FIN=0 + opcode=0x0 延续帧)
         frag_opcode: Optional[int] = None
@@ -2096,7 +2096,7 @@ async def main_async(
     pkgs = list_hosted_packages(packages_dir)
     auth_desc = "已启用 Token 鉴权保护" if auth_token else "开放模式 (公网部署建议加 --token <口令>)"
     print("==========================================================================")
-    print(f" ☁️ iAutoJS v0.9.9 脚本包下载 · 群控大屏 · 中央号池 · 商业卡密服务器已启动！")
+    print(f" ☁️ iAutoJS v1.0.0 脚本包下载 · 群控大屏 · 中央号池 · 商业卡密服务器已启动！")
     print(f" 🖥️ 网页可视化群控后台 : http://127.0.0.1:{port}/admin  (投屏墙 / 中央号池 / 在线发卡)")
     print(f" 📦 手机输编号下载地址 : http://<服务器IP>:{port}  (托管目录: {packages_dir}, 现有 {len(pkgs)} 个包)")
     print(f" 🔗 手机群控 WebSocket : ws://<服务器IP>:{port}/ws/v1/agent")
@@ -2114,7 +2114,7 @@ async def main_async(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="iAutoJS v0.9.9 脚本包编号下载、云控群控与无线自激活反射服务器")
+    ap = argparse.ArgumentParser(description="iAutoJS v1.0.0 脚本包编号下载、云控群控与无线自激活反射服务器")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=9100)
     ap.add_argument("--relay-port", type=int, default=9101, help="iOS 17.4~27 无线重开自激活单端口 SOCKS5 反射端口")

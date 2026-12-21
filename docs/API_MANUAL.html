@@ -205,7 +205,7 @@
   <header class="navbar">
     <div class="brand-box">
       <span class="brand-logo">iA</span>
-      <span>iAutoJS v0.7.0 开发函数手册</span>
+      <span>iAutoJS v1.0.0 开发函数手册</span>
       <span class="ver-pill">iOS 15 - 27 免越狱 · 拟人防风控 · 云控商业版</span>
     </div>
     <div class="search-box">
@@ -1165,6 +1165,88 @@
             ],
             ret: "参见 types/iauto.d.ts 获取每个重载的精确中文签名提示",
             code: `// 打开 API_MANUAL.html 支持 / 或 Ctrl+K 极速搜索，并支持 #函数id 深链直达\nlog("当前设备方向:", device.orientation, "宽高:", device.width, device.height);\nconst c = defineConfig({ maxLoops: 30 }, "studio_task");\nsaveConfig(c, "studio_task");`
+          }
+        ]
+      },
+      {
+        catId: "v100_studio_suite",
+        catName: "十四、v1.0.0 工作室实战全套扩展（50+ 高频函数）",
+        open: true,
+        funcs: [
+          {
+            id: "v100_xpath_nodes",
+            fn: "xpath / xpathOne / node.child / siblings / dumpNodesJSON",
+            cn: "原生 XPath 查询、节点邻域导航与可视滚动套件",
+            tag: "v1.0.0 新增",
+            desc: "支持标准 XPath 语法（//Button[@label=\"Follow\"]、//Table/Cell[1]//Button、[contains(@text,\"...\")]、[last()]、and/or/not、..），并新增 isVisible、findAllById、findAllExact、waitNotExists、clickTextIf、clickCenter、clickOffset、scrollToTop、scrollToBottom、swipeUntil、node.child(i)、node.siblings()、dumpNodesJSON()。",
+            proto: "xpath(expr, timeoutMs?) | xpathOne(expr, timeoutMs?) | isVisible(target) | swipeUntil(targetOrFn, opts?)",
+            params: [
+              ["expr", "string", "必填", "XPath 表达式，如 //Table/Cell[1]//Button[@enabled=\"true\"]"],
+              ["timeoutMs", "number", "可选 (默认 0)", "等待命中超时毫秒数"],
+              ["node.child(i)", "method", "原生导出", "支持负下标（如 child(-1) 取末节点）；siblings() 返回全部同级兄弟"]
+            ],
+            ret: "UINodeObject[] / UINodeObject | null / boolean",
+            code: `const btn = xpathOne('//Button[@label="Follow" and @enabled="true"]', 3000);\nif (btn && isVisible(btn)) {\n  clickCenter(btn);\n  waitNotExists(btn, 4000);\n}\n\n// 条件滚动查找并 0 等待安全点击\nconst hit = swipeUntil(() => xpathOne('//StaticText[contains(@text,"粉丝")]'), { maxSwipes: 8 });\nif (hit) clickOffset(hit, 120, 0);\nclickTextIf("以后再说", { exact: true });\nscrollToBottom(10);\ndumpNodesJSON({ savePath: "debug/tree.json" });`
+          },
+          {
+            id: "v100_color_vision_ocr",
+            fn: "matchColors / findAllColors / waitScreenChange / ocrNumbers / downloadAndSaveToAlbum",
+            cn: "单帧多点图色、局部变动监控、OCR 精搜与下载入相册一条龙",
+            tag: "v1.0.0 新增",
+            desc: "底层单帧像素指针复用与 2D 积分图滑块加持：新增 clickImageIf、waitImageGone、matchColors（支持 | 多色联合与 -DRDGDB 偏色）、findAllColors（聚类去重）、getColorRGB、hexToRGB、colorDiff（含 redmean 感知色差）、compareRegionChange、waitScreenChange、ocrRegion、ocrNumbers、ocrFindAll、ocrClickExact、getImageSize、imageToBase64、saveBase64Image、resizeImage、downloadAndSaveToAlbum。",
+            proto: "matchColors(pts, opts?) | waitScreenChange(regionOrOpts?, timeoutMs?) | downloadAndSaveToAlbum(url, opts?)",
+            params: [
+              ["pts", "Array", "必填", "[[x, y, \"#FF0000-101010|#00FF00\"], ...] 批量同帧校验"],
+              ["regionOrOpts", "Region | Object", "可选", "{ region: [x,y,w,h], minChangePercent: 3.0, timeoutMs: 10000 }"],
+              ["downloadAndSaveToAlbum", "function", "搬运神器", "流式下载 -> 自动改 MD5 去重 -> 存相册 -> 自动清临时文件"]
+            ],
+            ret: "boolean / object / number[]",
+            code: `if (matchColors([[120, 300, "#FE2C55-151515"], [200, 300, "#FFFFFF"]])) {\n  log("命中红心页，当前 RGB:", getColorRGB(120, 300));\n}\n\n// 监控直播画面局部是否卡顿，10s 内变动 >= 3% 立刻返回\nconst chg = waitScreenChange({ region: [40, 200, 300, 300], minChangePercent: 3.0, timeoutMs: 10000 });\nlog("画面变动:", chg.changedPercent, "%");\n\n// 快捷区域 OCR 与视频搬运入相册一条龙\nconst followers = ocrNumbers([0, 120, 390, 120], { parseSocial: true });\nocrClickExact("Follow", 3000);\ndownloadAndSaveToAlbum("https://cdn.example.com/demo.mp4", { modifyMD5: true });`
+          },
+          {
+            id: "v100_touch_sys_app",
+            fn: "tapPercent / rapidTap / openSettings / isAppInstalled / setVolume / getNetworkType",
+            cn: "分辨率无关百分比手势、直播连击与系统设置直达套件",
+            tag: "v1.0.0 新增",
+            desc: "全机型自适应触控与底层系统桥接：tapPercent、swipePercent、multiTap、rapidTap（直播间可控频率防风控连赞）、dragNodeTo、longPressDrag、openSettings（直达 wifi/cellular/airplane/vpn/privacy/bluetooth/location/battery/display/app）、isAppInstalled、getAppVersion、appState、getBattery、isCharging、getVolume、setVolume（自动防音量急停误触）、getNetworkType、isWifiConnected、isLocked、playSound、stopSound、setOrientation。",
+            proto: "rapidTap(target, count, { cps?, jitter? }) | openSettings(section) | setVolume(0~1)",
+            params: [
+              ["px, py", "number", "0~1 或 0~100", "自动按当前横竖屏分辨率缩放，适配 iPhone 7 ~ 16 Pro Max"],
+              ["section", "string", "可选", "wifi | cellular | airplane | vpn | privacy | location | bluetooth | battery | display | app"],
+              ["setVolume", "number", "0.0 ~ 1.0", "静默调系统媒体音量，内部自动抑制双击音量键急停"]
+            ],
+            ret: "boolean / number / string",
+            code: `tapPercent(0.5, 0.45);\nrapidTap([195, 420], 15, { cps: 6, jitter: 8 });\n\nlog("电量:", getBattery(), "% 充电:", isCharging(), "网络:", getNetworkType());\nsetVolume(0.0);\nif (isAppInstalled("tiktok")) {\n  log("TikTok 状态:", appState("tiktok"), "版本:", getAppVersion("tiktok"));\n}\nopenSettings("wifi");`
+          },
+          {
+            id: "v100_http_parse_csv",
+            fn: "http.request / uploadFile / batch / parseCount / extract* / csvRead / csvWrite / pinyin",
+            cn: "全功能 HTTP 并发、社媒线索正则六件套、CSV 与原生拼音",
+            tag: "v1.0.0 新增",
+            desc: "底层升级独立 Cookie/禁重定向 URLSession，新增 http.request/put/delete/patch/head/postForm/uploadFile/batch（并发上限 4）；新增 parseCount（\"1.2K\"/\"3.4万\"/\"2.1M\"）、extractEmails/Urls/Phones/Hashtags/Mentions/Numbers、dateFormat、timestamp、sleepUntil、uuid、crypto.sha1/sha512/hash、csvRead/csvWrite/csvAppendRow（UTF-8 BOM + 公式防护）、emojiStrip、normalizeText、pinyin（iOS 原生 CFStringTransform）。",
+            proto: "http.request(opts) | http.uploadFile(url, field, path, opts?) | http.batch(reqs) | parseCount(str) | csvRead(path)",
+            params: [
+              ["opts", "HttpRequestOptions", "必填", "{ url, method, headers, json/body/form, cookies, followRedirects, timeoutMs }"],
+              ["csvWrite", "function", "对象数组直写", "自动推断表头、带 UTF-8 BOM 并防 =+-@ Excel 公式注入"],
+              ["pinyin", "string, boolean?", "零包体原生", "基于 CoreFoundation CFStringTransform，无任何外置字库开销"]
+            ],
+            ret: "HttpResponse / HttpResponse[] / Array / string",
+            code: `// 上传截好的验证码图到第三方打码平台\nconst cap = http.uploadFile("https://api.example.com/solve", "file", "captcha.png", { fields: { token: "KEY" } });\n\n// 并发批请求\nconst resList = http.batch([\n  { url: "https://httpbin.org/get?a=1" },\n  { url: "https://httpbin.org/get?a=2" }\n]);\n\n// 社媒 Bio 线索抽取 + CSV 汇总\nconst bio = "🔥 粉丝 3.4万 | 合作 hi@brand.com @boss #fyp";\ncsvAppendRow("leads.csv", {\n  time: dateFormat(Date.now(), "YYYY-MM-DD HH:mm:ss"),\n  fans: parseCount(bio),\n  email: extractEmails(bio)[0] || "",\n  clean: normalizeText(emojiStrip(bio)),\n  py: pinyin("跨境出海")\n});`
+          },
+          {
+            id: "v100_flow_ckpt_pool_sms",
+            fn: "rateLimit / checkpoint / pool.create / queue.open / sms.waitCode / storage.flush",
+            cn: "防封限频、断点续跑、离线持久化号池队列与通用接码轮询",
+            tag: "v1.0.0 新增",
+            desc: "专为工作室无人值守挂机打造：tryCatch、withTimeout、debounce、throttle、rateLimit（滑动窗口自动等待限频防风控）、checkpoint（断点续跑 .step 自动跳过已完成步骤）、pool.create（离线单机循环号池 + markBad 剔除死号）、queue.open（带租约超时自动回收与 ack/fail/requeue 的任务队列）、sms.waitCode（通用 HTTP 接码轮询自动提验证码）以及 storage.flush()（200ms 后台防抖刷盘，200 次 incr 仅 1ms）。",
+            proto: "rateLimit(maxPerMin, fn) | checkpoint(name, defs?) | pool.create(name, items?) | queue.open(name) | sms.waitCode(cfg)",
+            params: [
+              ["rateLimit", "maxPerMin, fn", "防封利器", "过去 60s 达上限自动可中断等待释放额度，支持 .remaining()/.reset()"],
+              ["checkpoint", "name, defaults?", "断点续跑", "ckpt.step(\"login\", () => ...) 重启后自动跳过已成功步骤"],
+              ["sms.waitCode", "cfg", "接码轮询", "{ url/fetch, headers, pattern?, extract?, timeoutMs?, intervalMs? }"]
+            ],
+            ret: "WrappedFunction / CheckpointHandle / LocalPoolHandle / LocalQueueHandle / string | null",
+            code: `// 1. 每分钟最多点赞 12 次防风控限频\nconst safeLike = rateLimit(12, () => tiktok.like());\nsafeLike();\n\n// 2. 断点续跑状态管理\nconst ck = checkpoint("daily_task", { cursor: 0 });\nck.step("warmup", () => { tiktok.open(); tiktok.watch(5, 8); });\n\n// 3. 单机持久化号池 & 带 ack 任务队列\nconst accPool = pool.create("tt_accs", ["acc1", "acc2", "acc3"]);\nconst acc = accPool.next();\nconst q = queue.open("dm_jobs");\nq.push({ user: "@alice", acc });\nconst job = q.pop(60000);\nif (job) q.ack(job.id);\n\n// 4. 通用 HTTP 接码自动轮询提取 6 位验证码\nconst code = sms.waitCode({ url: "https://sms.example.com/get?id=123", timeoutMs: 60000, intervalMs: 3000 });`
           }
         ]
       }

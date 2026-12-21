@@ -31,6 +31,7 @@ static const NSUInteger kMaxCachedAXElements = 2000;
 static NSString *sLastForegroundSummary = @"";
 static NSString *sLastScreenshotError = @"";
 static BOOL sAXSubsystemLoaded = NO;
+static BOOL sPreferDaemonSessionXPC = NO;
 static BOOL sAuthorizationLostFlag = NO;
 static BOOL sWaitForQuiescence = NO;
 static double sSnapshotTimeoutSec = 1.5;
@@ -923,27 +924,18 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         selected = ((BOOL (*)(id, SEL))objc_msgSend)(snapshot, sSelectedSel);
     }
 
-    // 根节点若为 Application，记录其应用名/标识、实时宽高并同步横竖屏方向（修正后台切横屏游戏/视频触控偏位）
+    // 根节点若为 Application，记录其应用名/标识、实时宽高并同步横竖屏方向（严禁在后台线程调 XCUIDevice.orientation 触发主线程断言）
     NSString *resolvedProcess = processName;
     if (depth == 0 && elemType == 2 && ![processName isEqualToString:@"SpringBoard"]) {
-        if (identifier.length > 0) {
-            resolvedProcess = identifier;
-        } else if (label.length > 0) {
-            resolvedProcess = label;
+        NSString *trimId = [identifier stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *trimLbl = [label stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimId.length > 0) {
+            resolvedProcess = trimId;
+        } else if (trimLbl.length > 0) {
+            resolvedProcess = trimLbl;
         }
         if (frame.size.width >= 280.0 && frame.size.height >= 280.0) {
             NSInteger inferredOri = (frame.size.width > frame.size.height) ? 3 : 1;
-            id dev = [self sharedXCUIDevice];
-            static SEL oriSel = NULL;
-            if (oriSel == NULL) { oriSel = NSSelectorFromString(@"orientation"); }
-            if (dev != nil && [dev respondsToSelector:oriSel]) {
-                NSInteger devOri = ((NSInteger (*)(id, SEL))objc_msgSend)(dev, oriSel);
-                if (devOri >= 1 && devOri <= 4) {
-                    BOOL devIsLand = (devOri == 3 || devOri == 4);
-                    BOOL frameIsLand = (frame.size.width > frame.size.height);
-                    if (devIsLand == frameIsLand) { inferredOri = devOri; }
-                }
-            }
             [sAXElementCacheLock lock];
             sObservedForegroundWidthPt = frame.size.width;
             sObservedForegroundHeightPt = frame.size.height;
@@ -1055,6 +1047,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     [self ensureAXCacheInitialized];
     [sXCTestDriverLock lock];
     sAXSubsystemLoaded = NO;
+    sPreferDaemonSessionXPC = NO;
     sHasExplicitAXTimeout = NO;
     sAppliedAXTimeoutSec = -1.0;
     [sXCTestDriverLock unlock];
@@ -1267,6 +1260,20 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     @autoreleasepool {
     NSDate *start = [NSDate date];
     @try {
+        NSInteger depthLimitFast = MAX(1, maxDepth);
+        NSInteger nodeLimitFast = MAX(10, maxNodes);
+        NSInteger childLimitFast = (maxChildren > 0) ? MAX(8, maxChildren) : 80;
+        sActiveMaxChildrenLimit = childLimitFast;
+
+        // 若当前系统已实测走 DaemonSessionXPC 高速直出全树（如 iOS 26），跳过 XCAXClient_iOS 空转直达 80~140ms 高速通道
+        if (sPreferDaemonSessionXPC) {
+            NSDictionary *fastRes = [self dumpNodesViaDaemonSessionWithMaxDepth:depthLimitFast maxNodes:nodeLimitFast];
+            if ([fastRes[@"ok"] boolValue] && [(NSArray *)fastRes[@"nodes"] count] > 0) {
+                return fastRes;
+            }
+            sPreferDaemonSessionXPC = NO;
+        }
+
         id axClient = [self sharedAXClient];
         if (axClient == nil) {
             return @{ @"ok": @NO, @"message": @"无法获取 XCAXClient_iOS（请先加载 XCUIAutomation 并建立 DaemonSession）" };
@@ -1490,8 +1497,23 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
         }
 
         NSInteger costMs = (NSInteger)([[NSDate date] timeIntervalSinceDate:start] * 1000.0);
-        if (nodes.count > 0) {
-            NSMutableDictionary<NSString *, id> *okRes = [@{
+        // 判定是否为有效真实节点树（剔除 iOS 26 下 XCAXClient_iOS 返回的全空 Any(0x0) 假根壳，确保立刻切换 DaemonSessionXPC 真树通道！）
+        BOOL hasSubstantialNode = (nodes.count > targets.count + 1);
+        if (!hasSubstantialNode) {
+            for (NSDictionary *nd in nodes) {
+                NSString *t = [nd[@"type"] isKindOfClass:[NSString class]] ? nd[@"type"] : @"";
+                double w = [nd[@"width"] doubleValue];
+                double h = [nd[@"height"] doubleValue];
+                NSString *lbl = [nd[@"label"] isKindOfClass:[NSString class]] ? nd[@"label"] : @"";
+                NSString *ident = [nd[@"identifier"] isKindOfClass:[NSString class]] ? nd[@"identifier"] : @"";
+                if (![t isEqualToString:@"Any"] && (w > 1.0 || h > 1.0 || lbl.length > 0 || ident.length > 0)) {
+                    hasSubstantialNode = YES;
+                    break;
+                }
+            }
+        }
+        if (nodes.count > 0 && hasSubstantialNode) {
+            return @{
                 @"ok": @YES,
                 @"source": @"XCAXClient_iOS",
                 @"costMs": @(costMs),
@@ -1499,15 +1521,12 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 @"nodeCount": @(nodes.count),
                 @"errors": errors,
                 @"nodes": nodes
-            } mutableCopy];
-            if (nodes.count <= 3) {
-                okRes[@"targetClasses"] = rawTargetClasses;
-            }
-            return okRes;
+            };
         }
-        // 若 XCAXClient_iOS 返回空，继续尝试路线 A：直接经 XCTRunnerDaemonSession XPC 抓树
+        // 若 XCAXClient_iOS 返回空或仅空壳 Any 节点，切换路线 A：直接经 XCTRunnerDaemonSession XPC 抓全量节点树并缓存高速标记
         NSDictionary *fallback = [self dumpNodesViaDaemonSessionWithMaxDepth:depthLimit maxNodes:nodeLimit];
         if ([fallback[@"ok"] boolValue]) {
+            sPreferDaemonSessionXPC = YES;
             return fallback;
         }
         return @{
@@ -1524,9 +1543,10 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     } @catch (NSException *exception) {
         NSArray<NSString *> *stack = exception.callStackSymbols ?: @[];
         NSArray<NSString *> *topStack = (stack.count > 6) ? [stack subarrayWithRange:NSMakeRange(0, 6)] : stack;
-        // 若 XCAXClient_iOS 抛异常，自动降级走路线 A：XCTRunnerDaemonSession XPC 直连抓树
+        // 若 XCAXClient_iOS 抛异常，自动降级走路线 A：XCTRunnerDaemonSession XPC 直连抓树并缓存高速标记
         NSDictionary *fallback = [self dumpNodesViaDaemonSessionWithMaxDepth:MAX(1, maxDepth) maxNodes:MAX(10, maxNodes)];
         if ([fallback[@"ok"] boolValue]) {
+            sPreferDaemonSessionXPC = YES;
             return fallback;
         }
         return @{
@@ -1551,30 +1571,20 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             return @{ @"ok": @NO, @"message": @"DaemonSession 不可用" };
         }
 
-        // 辅助派发器：XCTRunnerDaemonSession XPC 在 iOS 26 要求主线程发起异步请求，后台线程通过信号量等待绝不阻塞主线程
-        void (^dispatchToMain)(dispatch_block_t) = ^(dispatch_block_t blk) {
-            if ([NSThread isMainThread]) {
-                blk();
-            } else {
-                dispatch_async(dispatch_get_main_queue(), blk);
-            }
-        };
-
-        // 1. 请求加载系统无障碍服务
-        SEL loadAXSel = NSSelectorFromString(@"loadAccessibilityWithTimeout:reply:");
-        if ([session respondsToSelector:loadAXSel]) {
-            dispatch_semaphore_t semLoad = dispatch_semaphore_create(0);
-            void (^loadReply)(BOOL, NSError * _Nullable) = ^(BOOL loaded, NSError * _Nullable err) {
-                dispatch_semaphore_signal(semLoad);
-            };
-            dispatchToMain(^{
-                @try {
-                    ((void (*)(id, SEL, NSTimeInterval, id))objc_msgSend)(session, loadAXSel, 5.0, loadReply);
-                } @catch (NSException *ignored) {
+        // 1. 仅在首次未加载无障碍子系统时请求加载一次（避免每次抓树额外增加 XPC 往返耗时）
+        if (!sAXSubsystemLoaded) {
+            SEL loadAXSel = NSSelectorFromString(@"loadAccessibilityWithTimeout:reply:");
+            if ([session respondsToSelector:loadAXSel]) {
+                dispatch_semaphore_t semLoad = dispatch_semaphore_create(0);
+                __block BOOL axLoadedOk = NO;
+                void (^loadReply)(BOOL, NSError * _Nullable) = ^(BOOL loaded, NSError * _Nullable err) {
+                    axLoadedOk = loaded || (err == nil);
                     dispatch_semaphore_signal(semLoad);
-                }
-            });
-            dispatch_semaphore_wait(semLoad, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)));
+                };
+                ((void (*)(id, SEL, NSTimeInterval, id))objc_msgSend)(session, loadAXSel, 5.0, loadReply);
+                dispatch_semaphore_wait(semLoad, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)));
+                if (axLoadedOk) { sAXSubsystemLoaded = YES; }
+            }
         }
 
         // 2. 获取目标应用的 XCAccessibilityElement（优先按屏幕中心点反查当前前台 App PID，其次当前自身 PID / deviceElement）
@@ -1590,13 +1600,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             };
             CGSize screenSize = [self currentCachedScreenSizePt];
             CGPoint center = CGPointMake(screenSize.width * 0.5, screenSize.height * 0.5);
-            dispatchToMain(^{
-                @try {
-                    ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(session, elemAtPtSel, center, ptReply);
-                } @catch (NSException *ignored) {
-                    dispatch_semaphore_signal(semPt);
-                }
-            });
+            ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(session, elemAtPtSel, center, ptReply);
             dispatch_semaphore_wait(semPt, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)));
             if (hitElem != nil) {
                 int targetPid = [self extractProcessIDFromObject:hitElem];
@@ -1654,7 +1658,10 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 attrs = nil;
             }
         }
-        NSDictionary *params = @{ @"maxDepth": @(MAX(1, maxDepth)) };
+        NSDictionary *params = @{
+            @"maxDepth": @(MAX(1, maxDepth)),
+            @"maxChildren": @(MAX(8, sActiveMaxChildrenLimit))
+        };
 
         [self ensureAXCacheInitialized];
         NSMutableDictionary<NSString *, id> *localAXMap = [NSMutableDictionary dictionary];
@@ -1670,13 +1677,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 snapErr = err;
                 dispatch_semaphore_signal(semSnap);
             };
-            dispatchToMain(^{
-                @try {
-                    ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(session, reqSnapSel, elem, attrs, params, snapReply);
-                } @catch (NSException *ignored) {
-                    dispatch_semaphore_signal(semSnap);
-                }
-            });
+            ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(session, reqSnapSel, elem, attrs, params, snapReply);
             dispatch_semaphore_wait(semSnap, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)));
             if (snapErr != nil) {
                 [errors addObject:snapErr.localizedDescription ?: [snapErr description]];
@@ -3454,19 +3455,29 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
 + (BOOL)setDeviceOrientation:(NSInteger)orientation {
     if (orientation < 1 || orientation > 4) { return NO; }
-    @try {
-        id dev = [self sharedXCUIDevice];
-        SEL setOriSel = NSSelectorFromString(@"setOrientation:");
-        if (dev != nil && [dev respondsToSelector:setOriSel]) {
-            ((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, setOriSel, orientation);
-            [self ensureAXCacheInitialized];
-            [sAXElementCacheLock lock];
-            sCachedOrientation = orientation;
-            [sAXElementCacheLock unlock];
-            return YES;
-        }
-    } @catch (NSException *ignored) {}
-    return NO;
+    __block BOOL applied = NO;
+    dispatch_block_t work = ^{
+        @try {
+            id dev = [self sharedXCUIDevice];
+            SEL setOriSel = NSSelectorFromString(@"setOrientation:");
+            if (dev != nil && [dev respondsToSelector:setOriSel]) {
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, setOriSel, orientation);
+                applied = YES;
+            }
+        } @catch (NSException *ignored) {}
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+    if (applied) {
+        [self ensureAXCacheInitialized];
+        [sAXElementCacheLock lock];
+        sCachedOrientation = orientation;
+        [sAXElementCacheLock unlock];
+    }
+    return applied;
 }
 
 + (BOOL)isDeviceScreenLocked {

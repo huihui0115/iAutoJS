@@ -1,5 +1,5 @@
 /**
- * iAutoJS v0.9.9 生产级全量 TypeScript 类型声明文件
+ * iAutoJS v1.0.0 生产级全量 TypeScript 类型声明文件
  * 涵盖：
  * 1. 多文件加密工程 `require` / 手机动态参数界面 `ui.getConfig()` / 真·原生独立 VM 多线程 `threads.*`
  * 2. 毫秒级 VPN 检测与双通道一键开关 (`isVpnActive` / `vpnOn` / `vpnOff` / `resetCellularIP`)
@@ -499,7 +499,12 @@ declare const fs: FileSystemSuite;
 
 interface CryptoSuite {
   md5(text: string): string;
+  sha1(text: string): string;
   sha256(text: string): string;
+  sha512(text: string): string;
+  /** 统一哈希摘要入口，alg 支持 "md5" | "sha1" | "sha256" | "sha512" */
+  hash(alg: "md5" | "sha1" | "sha256" | "sha512" | string, text: string): string;
+  digest(alg: "md5" | "sha1" | "sha256" | "sha512" | string, text: string): string;
   hmacSHA256(message: string, secretKey: string): string;
   base64Encode(text: string): string;
   base64Decode(base64Text: string): string;
@@ -693,6 +698,8 @@ declare const tiktok: TikTokSuite;
 
 interface UINodeObject {
   readonly uid: string;
+  readonly parentUid: string;
+  readonly childUids: string[];
   readonly type: string;
   readonly id: string;
   readonly label: string;
@@ -708,6 +715,10 @@ interface UINodeObject {
 
   parent(): UINodeObject | null;
   children(): UINodeObject[];
+  /** 按下标读取子节点（支持负下标，如 child(-1) 取末节点） */
+  child(index: number): UINodeObject | null;
+  /** 读取除自身外的全部同级兄弟节点 */
+  siblings(): UINodeObject[];
   click(jitterPt?: number): boolean;
   longClick(durationMs?: number): boolean;
   performClick(): boolean;
@@ -767,12 +778,19 @@ interface ColorSearchOptions {
 
 interface ImagesAPI {
   getColor(x: number, y: number): string;
+  getColorRGB(x: number, y: number): { r: number; g: number; b: number; hex: string } | null;
   matchColor(x: number, y: number, hexColor: string, similarity?: number): boolean;
+  matchColors(points: Array<[number, number, string, number?] | { x: number; y: number; color?: string; hex?: string; sim?: number }>, options?: { sim?: number }): boolean;
   findColor(hexColor: string, options?: ColorSearchOptions): PointPt | null;
+  findAllColors(hexColor: string, region?: RegionTuple | null, sim?: number, maxCount?: number, minDistance?: number): PointPt[];
   findMultiColor(firstColor: string, offsets: Array<[number, number, string]>, options?: ColorSearchOptions): PointPt | null;
   findImage(templatePath: string, options?: ImageMatchOptions | RegionTuple | number): ImageMatchResult | null;
   findAllImages(templatePath: string, options?: ImageMatchOptions | RegionTuple | number): ImageMatchResult[];
   findSliderGap(regionOrOptions?: RegionTuple | SliderGapOptions): SliderGapResult | null;
+  compareRegionChange(region?: RegionTuple | null, prevToken?: string | null): { ok: boolean; token: string; changedPercent: number; changedPixels?: number; totalPixels?: number };
+  waitScreenChange(region?: RegionTuple | null, timeoutMs?: number, minChangePercent?: number, intervalMs?: number): { ok: boolean; changed: boolean; changedPercent: number; costMs?: number; token?: string };
+  getImageSize(path: string): { width: number; height: number } | null;
+  resizeImage(srcPath: string, dstPath: string, width: number, height: number, quality?: number): { ok: boolean; path?: string; width?: number; height?: number; bytes?: number; error?: string };
   generateQRCode(text: string, pathOrOptions?: string | QRCodeGenerateOptions, sizePx?: number): QRCodeGenerateResult;
   screenshot(savePath?: string, region?: RegionTuple, quality?: number): ScreenshotSaveResult;
   captureFrame(savePath?: string): { ok: boolean; width?: number; height?: number; scale?: number; pixelWidth?: number; pixelHeight?: number; path?: string; saved?: boolean; error?: string };
@@ -829,6 +847,8 @@ interface AppAPI {
   currentBundleId(): string;
   currentInfo(): { bundleId: string; name: string; pid: number };
   openURL(url: string): boolean;
+  isInstalled(bundleId: string): boolean;
+  info(bundleId: string): { installed: boolean; bundleId: string; version: string; buildVersion: string; name: string; state: "foreground" | "background" | "suspended" | "notRunning" | "unknown" };
 }
 
 interface WatcherAPI {
@@ -851,13 +871,29 @@ interface StorageAPI {
   all(): Record<string, any>;
   remove(key: string): void;
   clear(): void;
+  /** 立即将当前命名空间防抖脏数据强刷落盘 */
+  flush(): boolean;
 }
 
 interface HttpResponse {
   status: number;
   ok: boolean;
   body: string;
+  headers?: Record<string, string>;
+  finalUrl?: string;
   error?: string;
+}
+
+interface HttpRequestOptions {
+  url: string;
+  method?: "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | string;
+  headers?: Record<string, string>;
+  body?: any;
+  json?: any;
+  form?: Record<string, any>;
+  timeoutMs?: number;
+  cookies?: boolean;
+  followRedirects?: boolean;
 }
 
 interface HttpDownloadResult {
@@ -871,8 +907,19 @@ interface HttpDownloadResult {
 interface HttpAPI {
   get(url: string, headers?: Record<string, string>, timeoutMs?: number): HttpResponse;
   postJSON(url: string, payload: any, headers?: Record<string, string>, timeoutMs?: number): HttpResponse;
+  /** 通用全方法 HTTP 请求，支持自定义 Header / Cookie / 重定向开关 / JSON / Form */
+  request(options: HttpRequestOptions): HttpResponse;
+  put(url: string, payload?: any, headers?: Record<string, string>, timeoutMs?: number): HttpResponse;
+  delete(url: string, headers?: Record<string, string>, timeoutMs?: number): HttpResponse;
+  patch(url: string, payload?: any, headers?: Record<string, string>, timeoutMs?: number): HttpResponse;
+  head(url: string, headers?: Record<string, string>, timeoutMs?: number): HttpResponse;
+  postForm(url: string, fields: Record<string, any>, headers?: Record<string, string>, timeoutMs?: number): HttpResponse;
+  /** Multipart 表单上传沙盒文件（如截好的验证码图上传至打码平台） */
+  uploadFile(url: string, fieldName: string, filePath: string, options?: { fields?: Record<string, any>; headers?: Record<string, string>; mimeType?: string; fileName?: string; timeoutMs?: number }): HttpResponse;
+  /** 并发批量 HTTP 请求（内置并发上限 4，返回与入参同序响应数组） */
+  batch(requests: HttpRequestOptions[], options?: { concurrency?: number }): HttpResponse[];
   /** 流式下载远程大文件（如视频/素材）到沙盒 `Documents/data/<saveRelPath>`，零内存膨胀 */
-  download(url: string, saveRelPath: string, timeoutMs?: number): HttpDownloadResult;
+  download(url: string, saveRelPath: string, headersOrTimeout?: Record<string, string> | number, timeoutMs?: number): HttpDownloadResult;
 }
 
 interface PiPAPI {
@@ -886,12 +933,160 @@ interface SystemAPI {
   saveToAlbum(source: string): boolean;
   saveImageToAlbum(source: string): boolean;
   saveVideoToAlbum(source: string, timeoutSec?: number): boolean;
+  downloadAndSaveToAlbum(url: string, options?: { modifyMD5?: boolean; type?: "auto" | "image" | "video"; timeoutSec?: number; headers?: Record<string, string> }): { ok: boolean; type?: string; md5?: string; bytes?: number; error?: string };
   cleanAlbum(keepLastN?: number): number;
   clearAllPhotos(): number;
   modifyFileMD5(dataFilePath: string): string;
   totp(base32Secret: string): string;
   totpRemaining(): number;
+  getVolume(): number;
+  setVolume(level: number): boolean;
+  getNetworkType(): "wifi" | "cellular" | "wired" | "none" | "unknown";
+  isLocked(): boolean;
+  setOrientation(mode: "portrait" | "portraitUpsideDown" | "landscapeLeft" | "landscapeRight" | "landscape"): boolean;
+  playSound(path: string): boolean;
+  stopSound(): void;
+  pinyin(text: string, withTone?: boolean): string;
 }
+
+// ============================================================================
+// 10. iAutoJS v1.0.0 工作室全套实战实用函数声明（50+ 扩展工具）
+// ============================================================================
+
+/** XPath 原生节点查询，支持 //Button[@label="Follow"]、//Table/Cell[1]//Button、[contains(@text,"...")]、[last()]、and/or/not、.. */
+declare function xpath(expr: string, timeoutMs?: number): UINodeObject[];
+/** 返回 XPath 首个匹配节点或 null */
+declare function xpathOne(expr: string, timeoutMs?: number): UINodeObject | null;
+/** 判断节点/选择器/矩形是否在当前屏幕可视范围内 */
+declare function isVisible(target: any): boolean;
+declare function findAllById(id: string): UINodeObject[];
+declare function findAllExact(text: string): UINodeObject[];
+/** 等待单个或多个目标全部消失 */
+declare function waitNotExists(target: any | any[], timeoutMs?: number): boolean;
+/** 0 等待快捷点字，不存在立即返回 false */
+declare function clickTextIf(text: string, opts?: { exact?: boolean; timeoutMs?: number; human?: boolean; jitter?: number; durationMs?: number }): boolean;
+declare function clickCenter(nodeOrRect: any, opts?: { timeoutMs?: number; jitter?: number; durationMs?: number }): boolean;
+declare function clickOffset(target: any, dx: number, dy: number, opts?: { timeoutMs?: number; jitter?: number }): boolean;
+declare function scrollToTop(maxSwipes?: number, opts?: { ratio?: number; durationMs?: number; pauseMs?: number }): number;
+declare function scrollToBottom(maxSwipes?: number, opts?: { ratio?: number; durationMs?: number; pauseMs?: number }): number;
+declare function swipeUntil<T = any>(targetOrFn: any | (() => T), opts?: { maxSwipes?: number; direction?: "up" | "down" | "left" | "right"; ratio?: number; durationMs?: number; pauseMs?: number; stopAtEnd?: boolean; imageOpts?: ImageMatchOptions }): T | UINodeObject | ImageMatchResult | null;
+declare function dumpNodesJSON(opts?: { pretty?: boolean; savePath?: string }): string;
+
+declare function clickImageIf(templatePath: string, opts?: ImageMatchOptions & { random?: boolean; paddingRatio?: number; jitter?: number }): boolean;
+declare function waitImageGone(templatePath: string, timeoutMs?: number, opts?: ImageMatchOptions & { intervalMs?: number }): boolean;
+declare function matchColors(points: Array<[number, number, string, number?] | { x: number; y: number; color?: string; hex?: string; sim?: number }>, opts?: { sim?: number }): boolean;
+declare function findAllColors(hex: string, regionOrOpts?: RegionTuple | { region?: RegionTuple; sim?: number; maxCount?: number; minDistance?: number }, sim?: number): PointPt[];
+declare function getColorRGB(x: number, y: number): { r: number; g: number; b: number; hex: string } | null;
+declare function hexToRGB(hex: string | { r: number; g: number; b: number }): { r: number; g: number; b: number; hex: string } | null;
+declare function colorDiff(c1: string | { r: number; g: number; b: number }, c2: string | { r: number; g: number; b: number }, mode?: "euclidean" | "max" | "manhattan" | "weighted" | "redmean"): number;
+declare function compareRegionChange(region?: RegionTuple | null, prevToken?: string | null): { ok: boolean; token: string; changedPercent: number; changedPixels?: number; totalPixels?: number };
+declare function waitScreenChange(regionOrOpts?: RegionTuple | { region?: RegionTuple; timeoutMs?: number; minChangePercent?: number; intervalMs?: number }, timeoutMs?: number): { ok: boolean; changed: boolean; changedPercent: number; costMs?: number; token?: string };
+declare function ocrRegion(x: number | RegionTuple, y?: number | any, w?: number, h?: number, opts?: any): OCRItem[];
+declare function ocrNumbers(regionOrOpts?: RegionTuple | { region?: RegionTuple; parseSocial?: boolean; fast?: boolean }, opts?: { parseSocial?: boolean }): number[];
+declare function ocrFindAll(text: string, opts?: { exact?: boolean; ignoreCase?: boolean; region?: RegionTuple; fast?: boolean }): OCRItem[];
+declare function ocrClickExact(text: string, timeoutMs?: number, opts?: { ignoreCase?: boolean; region?: RegionTuple; jitter?: number }): boolean;
+declare function getImageSize(path: string): { width: number; height: number } | null;
+declare function imageToBase64(path: string, opts?: { withDataUri?: boolean }): string | null;
+declare function saveBase64Image(b64: string, path: string): boolean;
+declare function resizeImage(src: string, dst: string, width: number, height: number, quality?: number): { ok: boolean; path?: string; width?: number; height?: number; bytes?: number; error?: string };
+declare function downloadAndSaveToAlbum(url: string, opts?: { modifyMD5?: boolean; type?: "auto" | "image" | "video"; timeoutSec?: number; headers?: Record<string, string> }): { ok: boolean; type?: string; md5?: string; bytes?: number; error?: string };
+
+declare function tapPercent(px: number, py: number, durationMs?: number): boolean;
+declare function swipePercent(x1: number, y1: number, x2: number, y2: number, durationOrOpts?: number | any): boolean;
+declare function multiTap(x: number, y: number, count?: number, gapMs?: number): number;
+declare function rapidTap(target: any, count?: number, opts?: { cps?: number; gapMs?: number; jitter?: number; timeoutMs?: number }): number;
+declare function dragNodeTo(src: any, dst: any, durationMs?: number): boolean;
+declare function longPressDrag(x1: number, y1: number, x2: number, y2: number, holdMs?: number, moveMs?: number): boolean;
+declare function openSettings(section?: "root" | "wifi" | "cellular" | "airplane" | "vpn" | "privacy" | "bluetooth" | "location" | "battery" | "display" | "general" | "about" | "date" | "language" | "notification" | "sound" | "accessibility" | "hotspot" | "app" | string, waitMs?: number): boolean;
+declare function isAppInstalled(nameOrBundleId: string): boolean;
+declare function getAppVersion(nameOrBundleId: string): string;
+declare function appState(nameOrBundleId: string): "foreground" | "background" | "suspended" | "notRunning" | "unknown";
+declare function getBattery(): number;
+declare function isCharging(): boolean;
+declare function getVolume(): number;
+declare function setVolume(level: number): boolean;
+declare function getNetworkType(): "wifi" | "cellular" | "wired" | "none" | "unknown";
+declare function isWifiConnected(): boolean;
+declare function isLocked(): boolean;
+declare function playSound(path: string): boolean;
+declare function stopSound(): void;
+declare function setOrientation(mode: "portrait" | "portraitUpsideDown" | "landscapeLeft" | "landscapeRight" | "landscape"): boolean;
+
+declare function parseCount(str: string | number, defaultVal?: number): number;
+declare function extractEmails(text: string): string[];
+declare function extractUrls(text: string): string[];
+declare function extractPhones(text: string): string[];
+declare function extractHashtags(text: string): string[];
+declare function extractMentions(text: string): string[];
+declare function extractNumbers(text: string): number[];
+declare function dateFormat(tsOrDate?: number | string | Date, fmt?: string): string;
+declare function timestamp(inSeconds?: boolean): number;
+declare function sleepUntil(tsOrISO: number | string | Date): boolean;
+declare function uuid(): string;
+declare function csvRead<T = Record<string, string>>(path: string, opts?: { asArrays?: boolean }): T[];
+declare function csvWrite(path: string, rows: Array<Record<string, any> | any[]>, headers?: string[], opts?: { protectFormula?: boolean }): boolean;
+declare function csvAppendRow(path: string, rowOrObj: Record<string, any> | any[], headers?: string[]): boolean;
+declare function emojiStrip(text: string): string;
+declare function normalizeText(text: string): string;
+declare function pinyin(text: string, withTone?: boolean): string;
+declare function tryCatch<T, F = undefined>(fn: () => T, fallback?: F | ((err: any) => F)): T | F;
+declare function withTimeout<T>(ms: number, fn: (ctx: { deadline: number; isExpired(): boolean; remaining(): number }) => T): T;
+declare function debounce<T extends (...args: any[]) => any>(fn: T, waitMs?: number): T & { cancel(): void };
+declare function throttle<T extends (...args: any[]) => any>(fn: T, waitMs?: number): T;
+declare function rateLimit<T extends (...args: any[]) => any>(maxPerMin: number, fn: T): T & { remaining(): number; reset(): void };
+
+interface CheckpointHandle {
+  get<T = any>(key: string, defaultVal?: T): T;
+  set(key: string, value: any): boolean;
+  merge(obj: Record<string, any>): boolean;
+  isDone(stepName: string): boolean;
+  done(stepName: string, meta?: any): boolean;
+  step<T = any>(stepName: string, fn: () => T): T;
+  all(): Record<string, any>;
+  flush(): boolean;
+  reset(): void;
+}
+declare function checkpoint(name: string, defaults?: Record<string, any>): CheckpointHandle;
+
+interface LocalPoolHandle<T = any> {
+  next(): T | null;
+  peek(): T | null;
+  add(item: T | T[]): number;
+  remove(item: T): number;
+  markBad(item: T, reason?: string): number;
+  size(): number;
+  remaining(): number;
+  all(): T[];
+  badList(): Array<{ item: T; reason: string; at: number }>;
+  reset(newItems?: T[]): void;
+}
+declare const pool: { create<T = any>(name: string, initialItems?: T[]): LocalPoolHandle<T> };
+
+interface LocalQueueTask<T = any> {
+  id: string;
+  payload: T;
+  status: "pending" | "leased" | "done" | "failed";
+  attempts: number;
+  maxRetries: number;
+  createdAt: number;
+  leaseUntil: number;
+  lastError: string;
+}
+interface LocalQueueHandle<T = any> {
+  push(payload: T, opts?: { id?: string; maxRetries?: number }): string;
+  reclaimExpired(): number;
+  pop(leaseMs?: number): LocalQueueTask<T> | null;
+  ack(id: string): boolean;
+  fail(id: string, reason?: string): boolean;
+  requeue(id: string): boolean;
+  stats(): { total: number; pending: number; leased: number; done: number; failed: number };
+  clear(): void;
+}
+declare const queue: { open<T = any>(name: string): LocalQueueHandle<T> };
+
+declare const sms: {
+  waitCode(cfg: { url?: string; method?: string; headers?: Record<string, string>; body?: any; fetch?: () => any; extract?: (resp: any) => string | null; pattern?: RegExp | string; timeoutMs?: number; intervalMs?: number }): string | null;
+};
 
 declare function node(): NodeSelector;
 declare function log(...args: any[]): void;

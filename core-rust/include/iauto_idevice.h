@@ -60,6 +60,20 @@ int32_t iauto_self_activate_rp(
     IAutoFFIResult *out
 );
 
+/// 单 Tokio Runtime 并发 TCP/SOCKS5 竞速探活自激活：
+/// candidates_lines 为按换行分隔的 "host|port|scope_id" 列表；首个连通的候选直接复用连接进入 CDTunnel 授权并取消其余任务；
+/// 命中结果 "host|port" 回写于 out->device_name。返回 0 表示成功。
+int32_t iauto_self_activate_rp_race(
+    const char *candidates_lines,
+    const char *pairing_file_path,
+    uint32_t target_pid,
+    uint8_t ios_major_version,
+    uint32_t probe_timeout_ms,
+    IAutoAuthorizedCb authorized_cb,
+    void *ctx,
+    IAutoFFIResult *out
+);
+
 /// 使用传统 iOS 15-16 Lockdown 配对文件，连接 lockdownd (62078) 经 testmanagerd.lockdown.secure 授权自身 PID。返回 0 表示成功。
 int32_t iauto_self_activate_lockdown(
     const char *host_addr,

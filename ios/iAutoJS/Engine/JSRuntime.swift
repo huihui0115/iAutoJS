@@ -412,6 +412,8 @@ final class JSExecutionSession {
 
 @objc protocol JSNodeObjectExport: JSExport {
     var uid: String { get }
+    var parentUid: String { get }
+    var childUids: [String] { get }
     var type: String { get }
     var id: String { get }
     var label: String { get }
@@ -427,6 +429,8 @@ final class JSExecutionSession {
 
     func parent() -> JSNodeObject?
     func children() -> [JSNodeObject]
+    func child(_ index: Int) -> JSNodeObject?
+    func siblings() -> [JSNodeObject]
 
     func click() -> Bool
     func longClick() -> Bool
@@ -447,6 +451,8 @@ final class JSExecutionSession {
     }
 
     var uid: String { node.uid }
+    var parentUid: String { node.parentUid }
+    var childUids: [String] { node.childUids }
     var type: String { node.type }
     var id: String { node.identifier }
     var label: String { node.label }
@@ -473,6 +479,31 @@ final class JSExecutionSession {
         guard let session = session, let ctx = treeContext else { return [] }
         return node.childUids.compactMap { cid in
             guard let c = ctx.nodesByUid[cid] else { return nil }
+            return JSNodeObject(node: c, treeContext: ctx, session: session)
+        }
+    }
+
+    func child(_ index: Int) -> JSNodeObject? {
+        guard let session = session, let ctx = treeContext else { return nil }
+        let uids = node.childUids
+        guard !uids.isEmpty else { return nil }
+        let resolvedIdx = index < 0 ? (uids.count + index) : index
+        guard resolvedIdx >= 0 && resolvedIdx < uids.count,
+              let c = ctx.nodesByUid[uids[resolvedIdx]] else {
+            return nil
+        }
+        return JSNodeObject(node: c, treeContext: ctx, session: session)
+    }
+
+    func siblings() -> [JSNodeObject] {
+        guard let session = session,
+              let ctx = treeContext,
+              !node.parentUid.isEmpty,
+              let p = ctx.nodesByUid[node.parentUid] else {
+            return []
+        }
+        return p.childUids.compactMap { cid in
+            guard cid != node.uid, let c = ctx.nodesByUid[cid] else { return nil }
             return JSNodeObject(node: c, treeContext: ctx, session: session)
         }
     }

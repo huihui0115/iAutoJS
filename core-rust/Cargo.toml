@@ -1,6 +1,6 @@
 [package]
 name = "iauto_idevice_ffi"
-version = "0.9.9"
+version = "1.0.0"
 edition = "2021"
 description = "iAutoJS 跨版本协议与 iOS 27 免电脑 6 位码自激活 Rust C-FFI 静态库"
 

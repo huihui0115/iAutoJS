@@ -1,8 +1,8 @@
 {
   "name": "iautojs-studio",
   "displayName": "iAutoJS SDK (iOS 自动化工程工作台)",
-  "description": "iAutoJS v0.9.9 多文件工程管理工作台：一键搜索局域网/USB手机、打包前静态体检、增量防漏图热推、商业卡密与可视化云控群控大屏。",
-  "version": "0.9.9",
+  "description": "iAutoJS v1.0.0 多文件工程管理工作台：一键搜索局域网/USB手机、打包前静态体检、增量防漏图热推、商业卡密与可视化云控群控大屏。",
+  "version": "1.0.0",
   "publisher": "iautojs",
   "engines": {
     "vscode": "^1.75.0"

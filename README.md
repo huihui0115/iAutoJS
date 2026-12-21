@@ -1,27 +1,31 @@
-# iAutoJS v0.9.0 — 工作室专属免越狱单包 iOS 自动化框架
+# iAutoJS v1.0.0 — 工作室专属免越狱单包 iOS 自动化框架
 
-> **定位**：自有定制、内部工作室多机矩阵专用——**免越狱、免巨魔、无 WDA、严格 1 个单包 IPA（~3.66 MB）**。  
+> **定位**：自有定制、内部工作室多机矩阵专用——**免越狱、免巨魔、无 WDA、严格 1 个单包 IPA（~3.77 MB）**。  
 > **覆盖版本**：**iOS 15.0 – iOS 27.0+**（主力适配 **iPhone 6s Plus / iPhone 7 `2GB RAM`** 及 **iPhone 12 / iPhone 16 Pro Max**）。  
-> **核心特征**：进程内原生无障碍节点树 + Apple Vision OCR & Accelerate 多尺度找图 + 单包内置 `10.7.0.2/24` 瞬时自回环（零第三方软件）+ 无声混音/基站双保活与画中画日志窗 + `:8900` 免口令 Web Studio + `:9100/admin` 工作室云控群控与中央号池 + 全仓 `sync_version.py` 单一真相源。
+> **核心特征**：进程内原生无障碍节点树（`DaemonSessionXPC` 闪电直出 `80~150ms`）+ 硬件直出 JPEG 截屏（`~130ms`）+ `GET /api/stream/mjpeg` 共享帧扇出低延迟投屏 + Rust 并发 TCP/SOCKS5 竞速自激活（`<1.5s`）+ 画中画实时日志浮窗 + 250+ 工作室实战标准库函数 + `:8900` 免口令 Web Studio + `:9100/admin` 工作室云控群控大屏。
 
 ---
 
-## 核心特性（v0.9.0）
+## 核心特性（v1.0.0 正式版）
 
-1. **极轻单包 & 2GB RAM 稳跑**：单包未签名 IPA 仅 `~3.66 MB`，`iPhone 12` 运行稳态内存仅 `~41–48 MB`；内置 `withSnapshot` 锁帧、`keepAlive` 双保活、音量急停（`muteDevice()` 自动静默防误停）与 `Not authorized` 自动降级续期自愈。
-2. **完整混合感知 & 竞品精华零膨胀吸收**：
-   - 原生节点树（`node()` / `clickRightOf` / `readBelow` / `setDriverSettings()` 跳过动画等待）；
-   - 高速图色与 OCR（`Accelerate vDSP` 粗精两级找图、`images.captureFrame()`、`cropImage()`、滑块缺口定位、二维码生成与扫描）；
-   - 拟人手势与免 Root 多指（`humanTap` / `humanSwipe` / `swipePath` / `pinchIn` / `pinchOut` / `multiTouch`）；
-   - 云控与工具套件（`cloud.popTask` / `cloud.pushResult` 自动透传 `sourcePool` 防撞号、`notify.*` 业务码校验、`fs.appendCSV` BOM 防公式注入、`threads.start(fn, initData)`、`require('.json')`）。
-3. **免口令 Web Studio & 工作室云控群控台**：
-   - 手机内网 `http://<手机IP>:8900` 免口令直开（支持实时画面、节点拾取、框选切模板、一键复制 HTTP 回退）；
-   - 电脑端 `tools/cloud_server_demo.py`（`:9100/admin`）：多机投屏墙、远程控屏（自动续期租约 + 扣除黑边坐标换算）、中央号池原子抢单与 CSV 汇总。
-4. **一键自动化签名、加机与开发工具链**：
-   - `tools/iauto_signer.py` 集成 App Store Connect API 免网页自动注册新手机 UDID（`3/100`）、双层权限重签与 2–3 秒批量装机；
-   - `tools/oneclick_activator.py` 激活完毕后强制执行「原生节点树 + 真机截屏 JPEG」双项脱机验收；
-   - `tools/vscode-iautojs/` 工作室 IDE 插件（搜局域网/USB 手机、静态体检波浪线、右键 Eval 选中代码、20+ 高频代码片段）；
-   - `tools/iauto_mcp_server.py` 接入 Codex / Claude Code / DeepSeek 等 MCP AI 客户端。
+1. **极轻单包 & 2GB RAM 硬核稳跑**：
+   - 未签名 IPA 仅 `~3.77 MB`，`iPhone 12` 稳态内存 `~43–46 MB`；
+   - `DispatchSemaphore` 毫秒级急停（`<1ms` 唤醒）、`storage` 紧凑 JSON 200ms 后台防抖刷盘（200 次 `incr` 仅 `1ms`，提速 `~1000×`）、根治 `JSArgs.rawValue` 三处 `null` 桥接边界 Bug；
+   - 根治画中画 `AVKitErrorDomain:-1001`（`.moviePlayback` 无 `.mixWithOthers` + 可见顶层宿主 + KVO 就绪稳启 + 默认右中贴边自动缩小）。
+2. **原生底层引擎全面跃迁**：
+   - **节点与触控**：预缓存 10 个核心 `SEL` + 细粒度拆锁 + 自动识别并缓存 iOS 26 `DaemonSessionXPC` 高速全树通道（`80~150ms` 稳定输出 `80~160+` 节点，零 `XCUIApplication` XPC 异常）；
+   - **硬件直出截屏 & 实时流**：`XCUIScreen.screenshotWithPreferredEncoding:rect:error:` 硬件直出 JPEG（`282ms → ~130ms`），新增 `GET /api/stream/mjpeg` 单例共享帧扇出（`6+ FPS`，多观众不重复截屏，无人观看 0% CPU）与 `O(N)` 增量 Chunked 解码；
+   - **图色与视觉**：单帧像素指针复用（同帧微秒级比色）、Base64 `SHA256` 防串图、2D 积分图滑块缺口检测（提速 10–25×）、支持 `|` 多色联合与 `-DRDGDB` 偏色；
+   - **并发竞速自激活**：Rust 单 Tokio Runtime `JoinSet` 并发探活全部路由通道，首命中即复用 TCP 流进入 CDTunnel 授权并立即取消其余候选，双端防撞车零覆写。
+3. **250+ 工作室实战函数全家桶（v1.0.0 新增 50+ 高频套件）**：
+   - **XPath 与节点**：`xpath` / `xpathOne` / `node.child(i)` / `node.siblings()` / `isVisible` / `findAllById` / `findAllExact` / `waitNotExists` / `clickTextIf` / `clickCenter` / `clickOffset` / `scrollToTop` / `scrollToBottom` / `swipeUntil` / `dumpNodesJSON`；
+   - **图色 / OCR / 媒体**：`clickImageIf` / `waitImageGone` / `matchColors` / `findAllColors` / `getColorRGB` / `hexToRGB` / `colorDiff` / `compareRegionChange` / `waitScreenChange` / `ocrRegion` / `ocrNumbers` / `ocrFindAll` / `ocrClickExact` / `getImageSize` / `imageToBase64` / `saveBase64Image` / `resizeImage` / `downloadAndSaveToAlbum`（下载→改MD5→存相册→清缓存一条龙）；
+   - **拟人触控 / 系统与应用**：`tapPercent` / `swipePercent` / `multiTap` / `rapidTap` / `dragNodeTo` / `longPressDrag` / `openSettings` / `isAppInstalled` / `getAppVersion` / `appState` / `getBattery` / `isCharging` / `getVolume` / `setVolume` / `getNetworkType` / `isWifiConnected` / `isLocked` / `playSound` / `stopSound` / `setOrientation`；
+   - **全功能 HTTP / 数据解析 / 持久化**：`http.request` / `put` / `delete` / `patch` / `head` / `postForm` / `uploadFile` / `batch`、`parseCount`、正则抽取六件套（`extractEmails/Urls/Phones/Hashtags/Mentions/Numbers`）、`dateFormat` / `timestamp` / `sleepUntil` / `uuid` / `crypto.sha1/sha512/hash`、`csvRead/Write/AppendRow`、`emojiStrip` / `normalizeText` / `pinyin`、`tryCatch` / `withTimeout` / `debounce` / `throttle` / `rateLimit`、`checkpoint`、`pool.create`、`queue.open`、`sms.waitCode`。
+4. **一键签名装机、Web 工作台与开发生态**：
+   - `tools/iauto_signer.py` 集成 App Store Connect API 免网页自动注册新机 UDID + 双层全权限重签 + 2 秒批量装机；
+   - `tools/vscode-iautojs/` 工作室 IDE 插件 `v1.0.0`（局域网/USB 多机发现、静态体检波浪线、右键 Eval、30+ 高频代码片段）；
+   - `tools/iauto_mcp_server.py` 接入 Codex / Claude Code / DeepSeek 等 MCP AI 编码助手。
 
 ---
 

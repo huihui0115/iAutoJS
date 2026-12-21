@@ -1,7 +1,7 @@
 //
 //  PreludeJS.swift
-//  iAutoJS v0.5.0 生产级全量纯英文极简标准库
-//  （0ms 自动注入，免手动内存释放，覆盖加密多文件工程 require/ui.getConfig、真原生多线程 threads.*、VPN 开关与毫秒探测、30s 页面防卡死指纹、防风控范围随机点击、跨 App 手机弹窗 Toast 及 TikTok 全套工具）
+//  iAutoJS v1.0.0 生产级全量纯英文极简标准库
+//  （0ms 自动注入，免手动内存释放，覆盖 XPath/多点图色/OCR/拟人连击/系统控制/全功能 HTTP/CSV/断点续跑/号池队列/接码轮询及 TikTok 全套工具）
 //
 
 import Foundation
@@ -2477,6 +2477,1654 @@ enum PreludeJS {
     ], ms);
   }
 
+  // =========================================================================
+  // 10. v1.0.0 工作室全套高频实用函数扩展 (XPath / 图色 / 拟人 / 系统 / 数据 / 持久化)
+  // =========================================================================
+
+  // ---------- 10.1 选择器 / XPath / 节点导航与滚动 ----------
+  function __nodeAttrValue(n, attrName) {
+    if (!n) return "";
+    const k = String(attrName || "").trim().toLowerCase();
+    if (k === "text" || k === "name") return String(n.text || n.label || n.title || "");
+    if (k === "label") return String(n.label || "");
+    if (k === "title") return String(n.title || "");
+    if (k === "id" || k === "identifier" || k === "resource-id") return String(n.id || "");
+    if (k === "value") return String(n.value || "");
+    if (k === "type" || k === "class") return String(n.type || "");
+    if (k === "process" || k === "package") return String(n.process || "");
+    if (k === "uid") return String(n.uid || "");
+    if (k === "visible") return n.visible ? "true" : "false";
+    if (k === "enabled") return n.enabled ? "true" : "false";
+    if (k === "selected") return n.selected ? "true" : "false";
+    if (k === "depth") return String(n.depth ?? 0);
+    if (k === "x") return String(n.bounds ? n.bounds.x : 0);
+    if (k === "y") return String(n.bounds ? n.bounds.y : 0);
+    if (k === "width") return String(n.bounds ? n.bounds.width : 0);
+    if (k === "height") return String(n.bounds ? n.bounds.height : 0);
+    return (n[attrName] !== undefined && n[attrName] !== null) ? String(n[attrName]) : "";
+  }
+
+  function __splitTopLevel(str, sepRegex) {
+    const out = [];
+    let cur = "";
+    let inQuote = null;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (inQuote) {
+        cur += ch;
+        if (ch === "\\" && i + 1 < str.length) { cur += str[++i]; continue; }
+        if (ch === inQuote) inQuote = null;
+        continue;
+      }
+      if (ch === "\"" || ch === "'") { inQuote = ch; cur += ch; continue; }
+      if (ch === "(") { parenDepth++; cur += ch; continue; }
+      if (ch === ")") { parenDepth = Math.max(0, parenDepth - 1); cur += ch; continue; }
+      if (ch === "[") { bracketDepth++; cur += ch; continue; }
+      if (ch === "]") { bracketDepth = Math.max(0, bracketDepth - 1); cur += ch; continue; }
+      if (parenDepth === 0 && bracketDepth === 0) {
+        const rest = str.slice(i);
+        const m = rest.match(sepRegex);
+        if (m && m.index === 0) {
+          out.push(cur.trim());
+          cur = "";
+          i += m[0].length - 1;
+          continue;
+        }
+      }
+      cur += ch;
+    }
+    if (cur.trim().length > 0) out.push(cur.trim());
+    return out;
+  }
+
+  function __unquoteXPathStr(raw) {
+    const s = String(raw || "").trim();
+    if ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'"))) {
+      return s.slice(1, -1).replace(/\\(["'\\])/g, "$1");
+    }
+    return s;
+  }
+
+  function __evalXPathAtom(n, expr) {
+    const s = String(expr || "").trim();
+    if (!s) return true;
+    // 支持外层括号
+    if (s.startsWith("(") && s.endsWith(")")) {
+      let depth = 0, q = null, wrapsAll = true;
+      for (let i = 0; i < s.length - 1; i++) {
+        const ch = s[i];
+        if (q) { if (ch === q) q = null; continue; }
+        if (ch === "'" || ch === "\"") { q = ch; continue; }
+        if (ch === "(") depth++;
+        else if (ch === ")") { depth--; if (depth === 0) { wrapsAll = false; break; } }
+      }
+      if (wrapsAll) return __evalXPathPredicate(n, s.slice(1, -1));
+    }
+    // not(...)
+    const notM = s.match(/^not\s*\(([\s\S]+)\)$/i);
+    if (notM) return !__evalXPathPredicate(n, notM[1]);
+
+    // contains(@attr, "val") / starts-with / ends-with / matches
+    const fnM = s.match(/^(contains|starts-with|ends-with|matches)\s*\(\s*(@?[A-Za-z0-9_-]+|\.)\s*,\s*([\s\S]+)\s*\)$/i);
+    if (fnM) {
+      const fnName = fnM[1].toLowerCase();
+      const attrTok = fnM[2];
+      const lhs = (attrTok === ".") ? __nodeAttrValue(n, "text") : __nodeAttrValue(n, attrTok.replace(/^@/, ""));
+      const rhs = __unquoteXPathStr(fnM[3]);
+      if (fnName === "contains") return lhs.indexOf(rhs) >= 0;
+      if (fnName === "starts-with") return lhs.indexOf(rhs) === 0;
+      if (fnName === "ends-with") return rhs.length === 0 || lhs.slice(-rhs.length) === rhs;
+      if (fnName === "matches") {
+        try { return new RegExp(rhs).test(lhs); } catch (_) { return false; }
+      }
+    }
+
+    // 比较运算 @attr = != >= <= > < val
+    const cmpM = s.match(/^(@?[A-Za-z0-9_-]+|\.)\s*(!=|>=|<=|=|>|<)\s*([\s\S]+)$/);
+    if (cmpM) {
+      const attrTok = cmpM[1];
+      const op = cmpM[2];
+      const lhs = (attrTok === ".") ? __nodeAttrValue(n, "text") : __nodeAttrValue(n, attrTok.replace(/^@/, ""));
+      const rhs = __unquoteXPathStr(cmpM[3]);
+      if (op === "=") return lhs === rhs;
+      if (op === "!=") return lhs !== rhs;
+      const ln = Number(lhs), rn = Number(rhs);
+      if (!isNaN(ln) && !isNaN(rn)) {
+        if (op === ">") return ln > rn;
+        if (op === "<") return ln < rn;
+        if (op === ">=") return ln >= rn;
+        if (op === "<=") return ln <= rn;
+      }
+      return false;
+    }
+
+    // 仅写 @attr 表示该属性非空且不为 "false"
+    if (s.startsWith("@")) {
+      const v = __nodeAttrValue(n, s.slice(1));
+      return v.length > 0 && v !== "false" && v !== "0";
+    }
+    return true;
+  }
+
+  function __evalXPathPredicate(n, pred) {
+    const orParts = __splitTopLevel(pred, /^\s+or\s+/i);
+    for (let i = 0; i < orParts.length; i++) {
+      const andParts = __splitTopLevel(orParts[i], /^\s+and\s+/i);
+      let allTrue = true;
+      for (let j = 0; j < andParts.length; j++) {
+        if (!__evalXPathAtom(n, andParts[j])) { allTrue = false; break; }
+      }
+      if (allTrue) return true;
+    }
+    return false;
+  }
+
+  function __parseXPathSteps(expr) {
+    const raw = String(expr || "").trim();
+    if (!raw) return [];
+    const steps = [];
+    let i = 0;
+    while (i < raw.length) {
+      let axis = "child";
+      if (raw.startsWith("//", i)) { axis = "descendant"; i += 2; }
+      else if (raw[i] === "/") { axis = "child"; i += 1; }
+      else if (steps.length === 0) { axis = "descendant"; }
+
+      let tag = "";
+      while (i < raw.length && raw[i] !== "/" && raw[i] !== "[") {
+        tag += raw[i++];
+      }
+      tag = tag.trim() || "*";
+      const preds = [];
+      while (i < raw.length && raw[i] === "[") {
+        let depth = 0, q = null;
+        const start = i + 1;
+        while (i < raw.length) {
+          const ch = raw[i];
+          if (q) {
+            if (ch === "\\" && i + 1 < raw.length) { i += 2; continue; }
+            if (ch === q) q = null;
+          } else {
+            if (ch === "'" || ch === "\"") q = ch;
+            else if (ch === "[") depth++;
+            else if (ch === "]") { depth--; if (depth === 0) break; }
+          }
+          i++;
+        }
+        preds.push(raw.slice(start, i).trim());
+        if (i < raw.length && raw[i] === "]") i++;
+      }
+      steps.push({ axis, tag, preds });
+    }
+    return steps;
+  }
+
+  function __evalXPathOnce(expr) {
+    const allNodes = node().findAll();
+    if (!allNodes || allNodes.length === 0) return [];
+    const byUid = Object.create(null);
+    const childrenMap = Object.create(null);
+    const roots = [];
+    for (let i = 0; i < allNodes.length; i++) {
+      const n = allNodes[i];
+      const u = String(n.uid || ("idx_" + i));
+      byUid[u] = n;
+      childrenMap[u] = [];
+    }
+    for (let i = 0; i < allNodes.length; i++) {
+      const n = allNodes[i];
+      const pUid = String(n.parentUid || "");
+      if (pUid && byUid[pUid]) {
+        childrenMap[pUid].push(n);
+      } else {
+        roots.push(n);
+      }
+    }
+
+    function collectDescendants(startList, includeSelf) {
+      const out = [];
+      const seen = Object.create(null);
+      const stack = [];
+      for (let i = startList.length - 1; i >= 0; i--) {
+        if (includeSelf) {
+          stack.push(startList[i]);
+        } else {
+          const ch = childrenMap[String(startList[i].uid || "")] || [];
+          for (let k = ch.length - 1; k >= 0; k--) stack.push(ch[k]);
+        }
+      }
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        const u = String(cur.uid || "");
+        if (u && seen[u]) continue;
+        if (u) seen[u] = true;
+        out.push(cur);
+        const ch = childrenMap[u] || [];
+        for (let k = ch.length - 1; k >= 0; k--) stack.push(ch[k]);
+      }
+      return out;
+    }
+
+    const steps = __parseXPathSteps(expr);
+    if (steps.length === 0) return [];
+
+    // 虚拟文档根节点之上求值
+    let current = null; // null 代表虚拟文档根
+    for (let si = 0; si < steps.length; si++) {
+      const st = steps[si];
+      let pool = [];
+      if (st.tag === "..") {
+        if (current) {
+          const seenP = Object.create(null);
+          for (let i = 0; i < current.length; i++) {
+            const pUid = String(current[i].parentUid || "");
+            if (pUid && byUid[pUid] && !seenP[pUid]) {
+              seenP[pUid] = true;
+              pool.push(byUid[pUid]);
+            }
+          }
+        }
+      } else if (st.tag === ".") {
+        pool = current ? current.slice() : roots.slice();
+      } else {
+        if (current === null) {
+          pool = (st.axis === "descendant") ? allNodes.slice() : roots.slice();
+        } else if (st.axis === "descendant") {
+          pool = collectDescendants(current, false);
+        } else {
+          const seenC = Object.create(null);
+          for (let i = 0; i < current.length; i++) {
+            const ch = childrenMap[String(current[i].uid || "")] || [];
+            for (let k = 0; k < ch.length; k++) {
+              const u = String(ch[k].uid || "");
+              if (!u || !seenC[u]) {
+                if (u) seenC[u] = true;
+                pool.push(ch[k]);
+              }
+            }
+          }
+        }
+        if (st.tag !== "*") {
+          const wantTag = st.tag.toLowerCase();
+          pool = pool.filter(function (n) { return String(n.type || "").toLowerCase() === wantTag; });
+        }
+      }
+
+      // 按顺序执行谓词过滤（含 1-based 索引与 last()）
+      for (let pi = 0; pi < st.preds.length; pi++) {
+        const pr = st.preds[pi];
+        if (!pr) continue;
+        if (/^\d+$/.test(pr)) {
+          const idx1 = parseInt(pr, 10) - 1;
+          pool = (idx1 >= 0 && idx1 < pool.length) ? [pool[idx1]] : [];
+        } else if (/^last\s*\(\s*\)$/i.test(pr)) {
+          pool = pool.length > 0 ? [pool[pool.length - 1]] : [];
+        } else if (/^last\s*\(\s*\)\s*-\s*(\d+)$/i.test(pr)) {
+          const off = parseInt(pr.match(/(\d+)$/)[1], 10);
+          const idx = pool.length - 1 - off;
+          pool = (idx >= 0 && idx < pool.length) ? [pool[idx]] : [];
+        } else {
+          pool = pool.filter(function (n) { return __evalXPathPredicate(n, pr); });
+        }
+      }
+      current = pool;
+      if (current.length === 0) break;
+    }
+    return current || [];
+  }
+
+  function xpath(expr, timeoutMs) {
+    const ms = Number(timeoutMs || 0);
+    const deadline = Date.now() + Math.max(0, ms);
+    while (true) {
+      if (isStopped()) return [];
+      const res = __evalXPathOnce(expr);
+      if (res.length > 0 || Date.now() >= deadline) return res;
+      sleep(200);
+    }
+  }
+
+  function xpathOne(expr, timeoutMs) {
+    const list = xpath(expr, timeoutMs);
+    return list.length > 0 ? list[0] : null;
+  }
+
+  function isVisible(target) {
+    if (!target) return false;
+    let n = null;
+    if (isNodeObject(target)) n = target;
+    else if (typeof target === "object" && target.width !== undefined && target.height !== undefined) {
+      const sw = device.width || 390, sh = device.height || 844;
+      return target.width > 0 && target.height > 0 &&
+        (target.x + target.width) > 0 && target.x < sw &&
+        (target.y + target.height) > 0 && target.y < sh;
+    } else {
+      n = buildSelector(target).findOne(0);
+    }
+    if (!n || !n.bounds) return false;
+    const b = n.bounds;
+    const sw = device.width || 390, sh = device.height || 844;
+    return n.visible !== false && b.width > 0 && b.height > 0 &&
+      (b.x + b.width) > 0 && b.x < sw &&
+      (b.y + b.height) > 0 && b.y < sh;
+  }
+
+  function findAllById(id) {
+    if (!id) return [];
+    return node().id(String(id)).findAll();
+  }
+
+  function findAllExact(text) {
+    if (text === undefined || text === null) return [];
+    return node().text(String(text)).findAll();
+  }
+
+  function waitNotExists(target, timeoutMs) {
+    const list = Array.isArray(target) ? target : [target];
+    const deadline = Date.now() + Number(timeoutMs ?? 10000);
+    while (Date.now() <= deadline) {
+      if (isStopped()) return false;
+      const anyAlive = withSnapshot(function () {
+        for (let i = 0; i < list.length; i++) {
+          if (exists(list[i])) return true;
+        }
+        return false;
+      });
+      if (!anyAlive) return true;
+      sleep(220);
+    }
+    return false;
+  }
+
+  function clickTextIf(text, opts) {
+    const cfg = opts || {};
+    const exact = Boolean(cfg.exact);
+    const ms = Number(cfg.timeoutMs ?? 0);
+    const n = exact ? buildSelector(String(text), true).findOne(ms) : buildSelector(String(text), false).findOne(ms);
+    if (!n || !n.bounds) return false;
+    if (cfg.human === false) {
+      return gesture.tap(n.bounds.centerX, n.bounds.centerY, Number(cfg.durationMs || 40));
+    }
+    return tapRectHuman(n.bounds, Number(cfg.jitter ?? 3));
+  }
+
+  function __resolveBounds(nodeOrRect, timeoutMs) {
+    if (!nodeOrRect) return null;
+    if (isNodeObject(nodeOrRect) && nodeOrRect.bounds) return nodeOrRect.bounds;
+    if (typeof nodeOrRect === "object") {
+      if (nodeOrRect.bounds && typeof nodeOrRect.bounds.x === "number") return nodeOrRect.bounds;
+      if (typeof nodeOrRect.centerX === "number" && typeof nodeOrRect.centerY === "number") {
+        return {
+          x: nodeOrRect.x ?? (nodeOrRect.centerX - (nodeOrRect.width || 0) * 0.5),
+          y: nodeOrRect.y ?? (nodeOrRect.centerY - (nodeOrRect.height || 0) * 0.5),
+          width: nodeOrRect.width || 0,
+          height: nodeOrRect.height || 0,
+          centerX: nodeOrRect.centerX,
+          centerY: nodeOrRect.centerY
+        };
+      }
+      if (typeof nodeOrRect.x === "number" && typeof nodeOrRect.y === "number") {
+        const w = Number(nodeOrRect.width || 0), h = Number(nodeOrRect.height || 0);
+        return { x: nodeOrRect.x, y: nodeOrRect.y, width: w, height: h, centerX: nodeOrRect.x + w * 0.5, centerY: nodeOrRect.y + h * 0.5 };
+      }
+    }
+    const found = buildSelector(nodeOrRect).findOne(Number(timeoutMs ?? 2000));
+    return (found && found.bounds) ? found.bounds : null;
+  }
+
+  function clickCenter(nodeOrRect, opts) {
+    const cfg = opts || {};
+    const b = __resolveBounds(nodeOrRect, cfg.timeoutMs ?? 2000);
+    if (!b) return false;
+    const j = Number(cfg.jitter ?? 0);
+    const cx = b.centerX + (j > 0 ? randFloat(-j, j) : 0);
+    const cy = b.centerY + (j > 0 ? randFloat(-j, j) : 0);
+    return gesture.tap(cx, cy, Number(cfg.durationMs || 40));
+  }
+
+  function clickOffset(target, dx, dy, opts) {
+    const cfg = opts || {};
+    const b = __resolveBounds(target, cfg.timeoutMs ?? 2500);
+    if (!b) return false;
+    const sw = device.width || 390, sh = device.height || 844;
+    const tx = Math.max(1, Math.min(sw - 1, b.centerX + Number(dx || 0)));
+    const ty = Math.max(1, Math.min(sh - 1, b.centerY + Number(dy || 0)));
+    return tapPointHuman(tx, ty, Number(cfg.jitter ?? 2));
+  }
+
+  function scrollToTop(maxSwipes, opts) {
+    const cfg = opts || {};
+    const limit = Math.max(1, Number(maxSwipes || 15));
+    const ratio = Number(cfg.ratio || 0.65);
+    const durationMs = Number(cfg.durationMs || 260);
+    const pauseMs = Number(cfg.pauseMs || 350);
+    let prevFp = capturePageFingerprint();
+    let sameCount = 0;
+    let swiped = 0;
+    for (let i = 0; i < limit; i++) {
+      if (isStopped()) break;
+      swipeDown(ratio, durationMs);
+      swiped++;
+      sleep(pauseMs);
+      const curFp = capturePageFingerprint();
+      if (!hasPageChangedSince(prevFp)) {
+        sameCount++;
+        if (sameCount >= 2) break;
+      } else {
+        sameCount = 0;
+      }
+      prevFp = curFp;
+    }
+    return swiped;
+  }
+
+  function scrollToBottom(maxSwipes, opts) {
+    const cfg = opts || {};
+    const limit = Math.max(1, Number(maxSwipes || 15));
+    const ratio = Number(cfg.ratio || 0.65);
+    const durationMs = Number(cfg.durationMs || 280);
+    const pauseMs = Number(cfg.pauseMs || 380);
+    let prevFp = capturePageFingerprint();
+    let sameCount = 0;
+    let swiped = 0;
+    for (let i = 0; i < limit; i++) {
+      if (isStopped()) break;
+      swipeUp(ratio, durationMs);
+      swiped++;
+      sleep(pauseMs);
+      const curFp = capturePageFingerprint();
+      if (!hasPageChangedSince(prevFp)) {
+        sameCount++;
+        if (sameCount >= 2) break;
+      } else {
+        sameCount = 0;
+      }
+      prevFp = curFp;
+    }
+    return swiped;
+  }
+
+  function swipeUntil(targetOrFn, opts) {
+    const cfg = opts || {};
+    const maxSwipes = Math.max(1, Number(cfg.maxSwipes ?? 10));
+    const direction = String(cfg.direction || "up").toLowerCase();
+    const ratio = Number(cfg.ratio || 0.55);
+    const durationMs = Number(cfg.durationMs || 340);
+    const pauseMs = Number(cfg.pauseMs || 450);
+    const check = function () {
+      if (typeof targetOrFn === "function") return targetOrFn();
+      if (typeof targetOrFn === "string" && /\.(png|jpg|jpeg)$/i.test(targetOrFn.trim())) {
+        return findImage(targetOrFn, cfg.imageOpts || {});
+      }
+      return buildSelector(targetOrFn).findOne(0);
+    };
+    let prevFp = null;
+    let sameCount = 0;
+    for (let i = 0; i <= maxSwipes; i++) {
+      if (isStopped()) return null;
+      const hit = check();
+      if (hit) return hit;
+      if (i === maxSwipes) break;
+      prevFp = capturePageFingerprint();
+      if (direction === "down") swipeDown(ratio, durationMs);
+      else if (direction === "left") swipeLeft(ratio, durationMs);
+      else if (direction === "right") swipeRight(ratio, durationMs);
+      else swipeUp(ratio, durationMs);
+      sleep(pauseMs);
+      if (cfg.stopAtEnd !== false && !hasPageChangedSince(prevFp)) {
+        sameCount++;
+        if (sameCount >= 2) break;
+      } else {
+        sameCount = 0;
+      }
+    }
+    return null;
+  }
+
+  function dumpNodesJSON(opts) {
+    const cfg = opts || {};
+    const list = node().findAll();
+    const arr = list.map(function (n) {
+      return {
+        uid: n.uid,
+        parentUid: n.parentUid || "",
+        childUids: Array.isArray(n.childUids) ? n.childUids : [],
+        type: n.type,
+        id: n.id,
+        label: n.label,
+        title: n.title,
+        text: n.text,
+        value: n.value,
+        bounds: n.bounds,
+        depth: n.depth,
+        visible: n.visible,
+        enabled: n.enabled,
+        selected: n.selected,
+        process: n.process
+      };
+    });
+    const text = cfg.pretty === false ? JSON.stringify(arr) : JSON.stringify(arr, null, 2);
+    if (cfg.savePath) {
+      fs.write(String(cfg.savePath), text);
+    }
+    return text;
+  }
+
+  // ---------- 10.2 图色 / OCR / 媒体处理 ----------
+  function clickImageIf(templatePath, opts) {
+    const cfg = opts || {};
+    const hit = findImage(templatePath, cfg);
+    if (!hit) return false;
+    if (cfg.random !== false) {
+      const pad = Number(cfg.paddingRatio ?? 0.22);
+      return tapRectRandomRange({ x: hit.x, y: hit.y, width: hit.width, height: hit.height, centerX: hit.centerX, centerY: hit.centerY }, pad);
+    }
+    return tapPointHuman(hit.centerX, hit.centerY, Number(cfg.jitter ?? 2));
+  }
+
+  function waitImageGone(templatePath, timeoutMs, opts) {
+    const deadline = Date.now() + Number(timeoutMs ?? 10000);
+    const interval = Math.max(120, Number((opts && opts.intervalMs) || 300));
+    while (Date.now() <= deadline) {
+      if (isStopped()) return false;
+      if (!findImage(templatePath, opts || {})) return true;
+      sleep(interval);
+    }
+    return false;
+  }
+
+  function matchColors(points, opts) {
+    if (!Array.isArray(points) || points.length === 0) return false;
+    if (typeof images !== "undefined" && typeof images.matchColors === "function") {
+      return Boolean(images.matchColors(points, opts || {}));
+    }
+    const sim = (opts && opts.sim !== undefined) ? Number(opts.sim) : 0.9;
+    return withSnapshot(function () {
+      for (let i = 0; i < points.length; i++) {
+        const pt = points[i];
+        const x = Array.isArray(pt) ? pt[0] : pt.x;
+        const y = Array.isArray(pt) ? pt[1] : pt.y;
+        const c = Array.isArray(pt) ? pt[2] : (pt.color || pt.hex);
+        const s = (Array.isArray(pt) && pt[3] !== undefined) ? pt[3] : (pt.sim ?? sim);
+        if (!matchColor(x, y, c, s)) return false;
+      }
+      return true;
+    });
+  }
+
+  function findAllColors(hex, regionOrOpts, sim) {
+    if (typeof images !== "undefined" && typeof images.findAllColors === "function") {
+      if (regionOrOpts && !Array.isArray(regionOrOpts) && typeof regionOrOpts === "object" && regionOrOpts.x === undefined) {
+        return images.findAllColors(
+          String(hex),
+          regionOrOpts.region || null,
+          regionOrOpts.sim ?? (sim ?? 0.9),
+          regionOrOpts.maxCount ?? 30,
+          regionOrOpts.minDistance ?? 10
+        ) || [];
+      }
+      return images.findAllColors(String(hex), regionOrOpts || null, sim ?? 0.9, 30, 10) || [];
+    }
+    const first = findColor(hex, regionOrOpts, sim);
+    return first ? [first] : [];
+  }
+
+  function hexToRGB(hex) {
+    if (hex && typeof hex === "object" && typeof hex.r === "number") {
+      const r = Math.max(0, Math.min(255, Math.round(hex.r)));
+      const g = Math.max(0, Math.min(255, Math.round(hex.g)));
+      const b = Math.max(0, Math.min(255, Math.round(hex.b)));
+      const h = "#" + ((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1).toUpperCase();
+      return { r, g, b, hex: h };
+    }
+    let s = String(hex || "").trim();
+    if (!s) return null;
+    if (s.indexOf("|") >= 0) s = s.split("|")[0].trim();
+    const rgbM = s.match(/^rgb\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/i);
+    if (rgbM) {
+      const r = Math.max(0, Math.min(255, parseInt(rgbM[1], 10)));
+      const g = Math.max(0, Math.min(255, parseInt(rgbM[2], 10)));
+      const b = Math.max(0, Math.min(255, parseInt(rgbM[3], 10)));
+      const h = "#" + ((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1).toUpperCase();
+      return { r, g, b, hex: h };
+    }
+    if (s.indexOf("-") > 0) s = s.split("-")[0].trim();
+    s = s.replace(/^(#|0x)/i, "");
+    if (s.length === 3 && /^[0-9a-f]{3}$/i.test(s)) {
+      s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+    }
+    if (s.length !== 6 || !/^[0-9a-f]{6}$/i.test(s)) return null;
+    const n = parseInt(s, 16);
+    return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255, hex: "#" + s.toUpperCase() };
+  }
+
+  function getColorRGB(x, y) {
+    if (typeof images !== "undefined" && typeof images.getColorRGB === "function") {
+      return images.getColorRGB(Number(x), Number(y));
+    }
+    const h = getColor(x, y);
+    return h ? hexToRGB(h) : null;
+  }
+
+  function colorDiff(c1, c2, mode) {
+    const a = hexToRGB(c1);
+    const b = hexToRGB(c2);
+    if (!a || !b) return 999;
+    const dr = a.r - b.r, dg = a.g - b.g, db = a.b - b.b;
+    const m = String(mode || "euclidean").toLowerCase();
+    if (m === "max") return Math.max(Math.abs(dr), Math.abs(dg), Math.abs(db));
+    if (m === "manhattan") return Math.abs(dr) + Math.abs(dg) + Math.abs(db);
+    if (m === "weighted" || m === "redmean") {
+      const rmean = (a.r + b.r) * 0.5;
+      return Math.sqrt((((512 + rmean) * dr * dr) >> 8) + 4 * dg * dg + (((767 - rmean) * db * db) >> 8));
+    }
+    return Math.sqrt(dr * dr + dg * dg + db * db);
+  }
+
+  function compareRegionChange(region, prevToken) {
+    if (typeof images !== "undefined" && typeof images.compareRegionChange === "function") {
+      return images.compareRegionChange(region || null, prevToken || null);
+    }
+    return { ok: false, changedPercent: 0, token: "" };
+  }
+
+  function waitScreenChange(regionOrOpts, timeoutMs) {
+    if (typeof images !== "undefined" && typeof images.waitScreenChange === "function") {
+      if (regionOrOpts && !Array.isArray(regionOrOpts) && typeof regionOrOpts === "object" && regionOrOpts.x === undefined) {
+        return images.waitScreenChange(
+          regionOrOpts.region || null,
+          Number(regionOrOpts.timeoutMs ?? timeoutMs ?? 10000),
+          Number(regionOrOpts.minChangePercent ?? 3.0),
+          Number(regionOrOpts.intervalMs ?? 250)
+        );
+      }
+      return images.waitScreenChange(regionOrOpts || null, Number(timeoutMs ?? 10000), 3.0, 250);
+    }
+    return { ok: false, changed: false, changedPercent: 0 };
+  }
+
+  function ocrRegion(x, y, w, h, opts) {
+    if (Array.isArray(x) || (x && typeof x === "object")) {
+      const extra = (y && typeof y === "object") ? y : {};
+      return ocrAll(Object.assign({}, extra, { region: x }));
+    }
+    const cfg = Object.assign({}, opts || {}, { region: [Number(x), Number(y), Number(w), Number(h)] });
+    return ocrAll(cfg);
+  }
+
+  function ocrNumbers(regionOrOpts, opts) {
+    let items;
+    if (Array.isArray(regionOrOpts)) {
+      items = ocrAll(Object.assign({}, opts || {}, { region: regionOrOpts }));
+    } else if (regionOrOpts && typeof regionOrOpts === "object" && regionOrOpts.x !== undefined) {
+      items = ocrAll(Object.assign({}, opts || {}, { region: regionOrOpts }));
+    } else {
+      items = ocrAll(regionOrOpts || opts || {});
+    }
+    const cfg = (opts && typeof opts === "object") ? opts : ((regionOrOpts && typeof regionOrOpts === "object" && !Array.isArray(regionOrOpts) && regionOrOpts.x === undefined) ? regionOrOpts : {});
+    const parseSocial = Boolean(cfg.parseSocial);
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+      const t = String(items[i].text || "");
+      if (parseSocial) {
+        const socialMatches = t.match(/\d[\d,]*(?:\.\d+)?\s*(?:[KkMmBb]|[万萬亿億千])/g);
+        if (socialMatches) {
+          for (let j = 0; j < socialMatches.length; j++) {
+            const v = parseCount(socialMatches[j]);
+            if (!isNaN(v)) out.push(v);
+          }
+          continue;
+        }
+      }
+      const nums = extractNumbers(t);
+      for (let j = 0; j < nums.length; j++) out.push(nums[j]);
+    }
+    return out;
+  }
+
+  function ocrFindAll(text, opts) {
+    const cfg = opts || {};
+    const items = ocrAll(cfg);
+    const kw = String(text || "").trim();
+    if (!kw) return items;
+    const exact = Boolean(cfg.exact);
+    const ignoreCase = cfg.ignoreCase !== false;
+    const target = ignoreCase ? kw.toLowerCase() : kw;
+    return items.filter(function (it) {
+      const raw = String(it.text || "").trim();
+      const s = ignoreCase ? raw.toLowerCase() : raw;
+      return exact ? (s === target) : (s.indexOf(target) >= 0);
+    });
+  }
+
+  function ocrClickExact(text, timeoutMs, opts) {
+    const kw = String(text || "").trim();
+    if (!kw) return false;
+    const deadline = Date.now() + Number(timeoutMs ?? 5000);
+    const cfg = Object.assign({}, opts || {}, { exact: true });
+    while (Date.now() <= deadline) {
+      if (isStopped()) return false;
+      const hits = ocrFindAll(kw, cfg);
+      if (hits.length > 0 && hits[0].bounds) {
+        return tapRectHuman(hits[0].bounds, Number(cfg.jitter ?? 2));
+      }
+      if (Date.now() >= deadline) break;
+      sleep(350);
+    }
+    return false;
+  }
+
+  function getImageSize(path) {
+    if (typeof images !== "undefined" && typeof images.getImageSize === "function") {
+      return images.getImageSize(String(path || ""));
+    }
+    return null;
+  }
+
+  function imageToBase64(path, opts) {
+    const p = String(path || "").trim();
+    if (!p) return null;
+    const raw = fs.readBase64(p);
+    if (!raw) return null;
+    if (opts && opts.withDataUri) {
+      const ext = p.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg";
+      return "data:" + ext + ";base64," + raw;
+    }
+    return raw;
+  }
+
+  function saveBase64Image(b64, path) {
+    const clean = String(b64 || "").replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, "").trim();
+    if (!clean || !path) return false;
+    return Boolean(fs.writeBase64(String(path), clean));
+  }
+
+  function resizeImage(src, dst, w, h, q) {
+    if (typeof images !== "undefined" && typeof images.resizeImage === "function") {
+      return images.resizeImage(String(src || ""), String(dst || ""), Number(w || 0), Number(h || 0), Number(q ?? 0.85));
+    }
+    return { ok: false, error: "resizeImage unavailable" };
+  }
+
+  function downloadAndSaveToAlbum(url, opts) {
+    if (typeof sys !== "undefined" && typeof sys.downloadAndSaveToAlbum === "function") {
+      return sys.downloadAndSaveToAlbum(String(url || ""), opts || {});
+    }
+    return { ok: false, error: "downloadAndSaveToAlbum unavailable" };
+  }
+
+  // ---------- 10.3 拟人触控 / 系统与应用控制 ----------
+  function __normPercent(v) {
+    const n = Number(v || 0);
+    const ratio = (Math.abs(n) > 1.0) ? (n / 100.0) : n;
+    return Math.max(0.0, Math.min(1.0, ratio));
+  }
+
+  function tapPercent(px, py, ms) {
+    const w = device.width || 390, h = device.height || 844;
+    const x = w * __normPercent(px);
+    const y = h * __normPercent(py);
+    return gesture.tap(x, y, Number(ms || 40));
+  }
+
+  function swipePercent(x1, y1, x2, y2, ms) {
+    const w = device.width || 390, h = device.height || 844;
+    const sx = w * __normPercent(x1), sy = h * __normPercent(y1);
+    const ex = w * __normPercent(x2), ey = h * __normPercent(y2);
+    if (ms && typeof ms === "object") {
+      return humanSwipe(sx, sy, ex, ey, ms);
+    }
+    return humanSwipe(sx, sy, ex, ey, { durationMs: Number(ms || 360) });
+  }
+
+  function multiTap(x, y, count, gapMs) {
+    const times = Math.max(1, Number(count || 2));
+    const baseGap = Math.max(25, Number(gapMs ?? 90));
+    let done = 0;
+    for (let i = 0; i < times; i++) {
+      if (isStopped()) break;
+      const jx = Number(x) + randFloat(-2.5, 2.5);
+      const jy = Number(y) + randFloat(-2.5, 2.5);
+      if (gesture.tap(jx, jy, randInt(28, 48))) done++;
+      if (i + 1 < times) {
+        sleep(Math.max(20, Math.round(baseGap * randFloat(0.75, 1.25))));
+      }
+    }
+    return done;
+  }
+
+  function rapidTap(target, count, opts) {
+    const cfg = opts || {};
+    const times = Math.max(1, Number(count || 10));
+    const jitter = Number(cfg.jitter ?? 6);
+    const baseGap = cfg.cps
+      ? Math.max(30, Math.round(1000 / Math.max(0.5, Number(cfg.cps))))
+      : Math.max(30, Number(cfg.gapMs ?? 110));
+    let cx = 0, cy = 0;
+    if (Array.isArray(target) && target.length >= 2) {
+      cx = Number(target[0]); cy = Number(target[1]);
+    } else {
+      const b = __resolveBounds(target, cfg.timeoutMs ?? 2000);
+      if (!b) return 0;
+      cx = b.centerX; cy = b.centerY;
+    }
+    const sw = device.width || 390, sh = device.height || 844;
+    let done = 0;
+    for (let i = 0; i < times; i++) {
+      if (isStopped()) break;
+      const tx = Math.max(2, Math.min(sw - 2, cx + randFloat(-jitter, jitter)));
+      const ty = Math.max(2, Math.min(sh - 2, cy + randFloat(-jitter, jitter)));
+      if (gesture.tap(tx, ty, randInt(25, 45))) done++;
+      if (i + 1 < times) {
+        sleep(Math.max(20, Math.round(baseGap * randFloat(0.7, 1.35))));
+      }
+    }
+    return done;
+  }
+
+  function dragNodeTo(src, dst, durationMs) {
+    const sb = __resolveBounds(src, 2500);
+    const db = __resolveBounds(dst, 2500);
+    if (!sb || !db) return false;
+    const ms = Math.max(240, Number(durationMs || 650));
+    const mx = (sb.centerX + db.centerX) * 0.5 + randFloat(-12, 12);
+    const my = (sb.centerY + db.centerY) * 0.5 + randFloat(-12, 12);
+    return swipePath([
+      [sb.centerX, sb.centerY, 80],
+      [mx, my, 0],
+      [db.centerX, db.centerY, 80]
+    ], ms);
+  }
+
+  function longPressDrag(x1, y1, x2, y2, holdMs, moveMs) {
+    const hold = Math.max(200, Number(holdMs ?? 600));
+    const move = Math.max(200, Number(moveMs ?? 500));
+    const mx = (Number(x1) + Number(x2)) * 0.5;
+    const my = (Number(y1) + Number(y2)) * 0.5;
+    return swipePath([
+      [Number(x1), Number(y1), hold],
+      [mx, my, 0],
+      [Number(x2), Number(y2), 80]
+    ], move);
+  }
+
+  const SETTINGS_SECTION_MAP = {
+    root: "App-prefs:root=Settings",
+    wifi: "App-prefs:root=WIFI",
+    wlan: "App-prefs:root=WIFI",
+    cellular: "App-prefs:root=MOBILE_DATA_SETTINGS_ID",
+    mobile: "App-prefs:root=MOBILE_DATA_SETTINGS_ID",
+    airplane: "App-prefs:root=AIRPLANE_MODE",
+    vpn: "App-prefs:root=General&path=ManagedConfigurationList/VPN",
+    privacy: "App-prefs:root=Privacy",
+    bluetooth: "App-prefs:root=Bluetooth",
+    location: "App-prefs:root=Privacy&path=LOCATION",
+    battery: "App-prefs:root=BATTERY_USAGE",
+    display: "App-prefs:root=DISPLAY",
+    general: "App-prefs:root=General",
+    about: "App-prefs:root=General&path=About",
+    date: "App-prefs:root=General&path=DATE_AND_TIME",
+    language: "App-prefs:root=General&path=INTERNATIONAL",
+    notification: "App-prefs:root=NOTIFICATIONS_ID",
+    sound: "App-prefs:root=Sounds",
+    accessibility: "App-prefs:root=ACCESSIBILITY",
+    hotspot: "App-prefs:root=INTERNET_TETHERING",
+    app: "app-settings:"
+  };
+
+  function openSettings(section, waitMs) {
+    const key = String(section || "root").trim().toLowerCase();
+    const url = SETTINGS_SECTION_MAP[key] || (key.indexOf(":") > 0 ? key : ("App-prefs:root=" + section));
+    let ok = app.openURL(url);
+    if (!ok && key === "vpn") {
+      ok = app.openURL("App-prefs:root=VPN");
+    }
+    if (!ok) {
+      ok = app.launch("com.apple.Preferences");
+    }
+    if (ok && Number(waitMs ?? 800) > 0) sleep(Number(waitMs ?? 800));
+    return Boolean(ok);
+  }
+
+  function isAppInstalled(nameOrBundleId) {
+    const cands = resolveBundles(nameOrBundleId);
+    if (typeof app !== "undefined" && typeof app.isInstalled === "function") {
+      for (let i = 0; i < cands.length; i++) {
+        if (app.isInstalled(cands[i])) return true;
+      }
+    }
+    return false;
+  }
+
+  function getAppVersion(nameOrBundleId) {
+    const cands = resolveBundles(nameOrBundleId);
+    if (typeof app !== "undefined" && typeof app.info === "function") {
+      for (let i = 0; i < cands.length; i++) {
+        const info = app.info(cands[i]);
+        if (info && info.version) return String(info.version);
+      }
+    }
+    return "";
+  }
+
+  function appState(nameOrBundleId) {
+    const cands = resolveBundles(nameOrBundleId);
+    if (typeof app !== "undefined" && typeof app.info === "function") {
+      for (let i = 0; i < cands.length; i++) {
+        const info = app.info(cands[i]);
+        if (info && info.state && info.state !== "unknown") return String(info.state);
+      }
+      if (cands.length > 0) {
+        const info = app.info(cands[0]);
+        if (info && info.state) return String(info.state);
+      }
+    }
+    return "unknown";
+  }
+
+  function getBattery() {
+    const h = deviceHealth();
+    return (h && typeof h.battery === "number") ? h.battery : -1;
+  }
+
+  function isCharging() {
+    const h = deviceHealth();
+    return Boolean(h && h.charging);
+  }
+
+  function getVolume() {
+    return (typeof sys !== "undefined" && typeof sys.getVolume === "function") ? Number(sys.getVolume()) : 0;
+  }
+
+  function setVolume(level) {
+    return (typeof sys !== "undefined" && typeof sys.setVolume === "function") ? Boolean(sys.setVolume(Number(level))) : false;
+  }
+
+  function getNetworkType() {
+    return (typeof sys !== "undefined" && typeof sys.getNetworkType === "function") ? String(sys.getNetworkType()) : "unknown";
+  }
+
+  function isWifiConnected() {
+    return getNetworkType() === "wifi";
+  }
+
+  function isLocked() {
+    return (typeof sys !== "undefined" && typeof sys.isLocked === "function") ? Boolean(sys.isLocked()) : false;
+  }
+
+  function playSound(path) {
+    return (typeof sys !== "undefined" && typeof sys.playSound === "function") ? Boolean(sys.playSound(String(path || ""))) : false;
+  }
+
+  function stopSound() {
+    if (typeof sys !== "undefined" && typeof sys.stopSound === "function") sys.stopSound();
+  }
+
+  function setOrientation(mode) {
+    return (typeof sys !== "undefined" && typeof sys.setOrientation === "function") ? Boolean(sys.setOrientation(String(mode || "portrait"))) : false;
+  }
+
+  // ---------- 10.4 数据解析 / 文本清洗 / CSV / 限频 / 断点 / 号池 / 接码 ----------
+  function parseCount(str, defaultVal) {
+    if (typeof str === "number") return isFinite(str) ? str : (defaultVal !== undefined ? defaultVal : NaN);
+    const raw = String(str || "").trim();
+    if (!raw) return defaultVal !== undefined ? defaultVal : NaN;
+    const m = raw.match(/([+-]?\d[\d,]*(?:\.\d+)?)\s*([KkMmBbTt]|[万萬亿億千])?/);
+    if (!m) return defaultVal !== undefined ? defaultVal : NaN;
+    const base = parseFloat(m[1].replace(/,/g, ""));
+    if (isNaN(base)) return defaultVal !== undefined ? defaultVal : NaN;
+    const unit = (m[2] || "").toLowerCase();
+    const mult =
+      (unit === "k" || unit === "千") ? 1e3 :
+      (unit === "万" || unit === "萬") ? 1e4 :
+      (unit === "m") ? 1e6 :
+      (unit === "亿" || unit === "億") ? 1e8 :
+      (unit === "b") ? 1e9 :
+      (unit === "t") ? 1e12 : 1;
+    return Math.round(base * mult * 1000) / 1000;
+  }
+
+  function __uniqStrings(arr) {
+    const out = [];
+    const seen = Object.create(null);
+    for (let i = 0; i < arr.length; i++) {
+      const v = String(arr[i]);
+      if (!seen[v]) { seen[v] = true; out.push(v); }
+    }
+    return out;
+  }
+
+  function extractEmails(text) {
+    const m = String(text || "").match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g);
+    return m ? __uniqStrings(m) : [];
+  }
+
+  function extractUrls(text) {
+    const m = String(text || "").match(/https?:\/\/[^\s"'<>)\]}]+/gi);
+    if (!m) return [];
+    return __uniqStrings(m.map(function (u) { return u.replace(/[.,;:!?]+$/, ""); }));
+  }
+
+  function extractPhones(text) {
+    const m = String(text || "").match(/(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s.-]?\d{3,4}[\s.-]?\d{3,4}/g);
+    if (!m) return [];
+    const filtered = m.map(function (s) { return s.trim(); }).filter(function (s) {
+      const digits = s.replace(/\D/g, "");
+      return digits.length >= 7 && digits.length <= 15;
+    });
+    return __uniqStrings(filtered);
+  }
+
+  function extractHashtags(text) {
+    const m = String(text || "").match(/#[^\s#.,!?;:()\[\]{}"']+/g);
+    return m ? __uniqStrings(m) : [];
+  }
+
+  function extractMentions(text) {
+    const m = String(text || "").match(/(?:^|[^A-Za-z0-9._%+-])(@[A-Za-z0-9._]{1,64})/g);
+    if (!m) return [];
+    return __uniqStrings(m.map(function (s) {
+      const idx = s.indexOf("@");
+      return idx >= 0 ? s.slice(idx) : s;
+    }));
+  }
+
+  function extractNumbers(text) {
+    const m = String(text || "").match(/[+-]?\d[\d,]*(?:\.\d+)?/g);
+    if (!m) return [];
+    const out = [];
+    for (let i = 0; i < m.length; i++) {
+      const n = parseFloat(m[i].replace(/,/g, ""));
+      if (!isNaN(n)) out.push(n);
+    }
+    return out;
+  }
+
+  function dateFormat(tsOrDate, fmt) {
+    let d;
+    if (tsOrDate === undefined || tsOrDate === null || tsOrDate === "") {
+      d = new Date();
+    } else if (tsOrDate instanceof Date) {
+      d = tsOrDate;
+    } else if (typeof tsOrDate === "number") {
+      d = new Date(tsOrDate < 1e12 ? tsOrDate * 1000 : tsOrDate);
+    } else {
+      d = new Date(tsOrDate);
+    }
+    if (isNaN(d.getTime())) return "";
+    const pad2 = function (n) { return n < 10 ? "0" + n : String(n); };
+    const pad3 = function (n) { return n < 10 ? "00" + n : (n < 100 ? "0" + n : String(n)); };
+    const pattern = String(fmt || "YYYY-MM-DD HH:mm:ss");
+    const tokens = {
+      YYYY: String(d.getFullYear()),
+      YY: String(d.getFullYear()).slice(-2),
+      MM: pad2(d.getMonth() + 1),
+      M: String(d.getMonth() + 1),
+      DD: pad2(d.getDate()),
+      D: String(d.getDate()),
+      HH: pad2(d.getHours()),
+      H: String(d.getHours()),
+      mm: pad2(d.getMinutes()),
+      m: String(d.getMinutes()),
+      ss: pad2(d.getSeconds()),
+      s: String(d.getSeconds()),
+      SSS: pad3(d.getMilliseconds())
+    };
+    return pattern.replace(/YYYY|YY|MM|M|DD|D|HH|H|mm|m|ss|s|SSS/g, function (k) { return tokens[k]; });
+  }
+
+  function timestamp(inSeconds) {
+    return inSeconds ? Math.floor(Date.now() / 1000) : Date.now();
+  }
+
+  function sleepUntil(tsOrISO) {
+    let targetMs = 0;
+    if (typeof tsOrISO === "number") {
+      targetMs = tsOrISO < 1e12 ? tsOrISO * 1000 : tsOrISO;
+    } else if (tsOrISO instanceof Date) {
+      targetMs = tsOrISO.getTime();
+    } else {
+      const s = String(tsOrISO || "").trim();
+      const hm = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+      if (hm) {
+        const now = new Date();
+        const t = new Date(now.getFullYear(), now.getMonth(), now.getDate(), parseInt(hm[1], 10), parseInt(hm[2], 10), parseInt(hm[3] || "0", 10), 0);
+        if (t.getTime() <= now.getTime()) t.setDate(t.getDate() + 1);
+        targetMs = t.getTime();
+      } else {
+        targetMs = Date.parse(s);
+      }
+    }
+    if (!targetMs || isNaN(targetMs)) return false;
+    while (Date.now() < targetMs) {
+      if (isStopped()) return false;
+      const remain = targetMs - Date.now();
+      sleep(Math.min(1000, Math.max(10, remain)));
+    }
+    return !isStopped();
+  }
+
+  function uuid() {
+    let d = Date.now();
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) {
+      const r = (d + Math.random() * 16) % 16 | 0;
+      d = Math.floor(d / 16);
+      return (c === "x" ? r : ((r & 0x3) | 0x8)).toString(16);
+    });
+  }
+
+  function __parseCSVMatrix(content) {
+    const text = String(content || "").replace(/^\uFEFF/, "");
+    const rows = [];
+    let row = [];
+    let field = "";
+    let inQuotes = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (inQuotes) {
+        if (ch === "\"") {
+          if (i + 1 < text.length && text[i + 1] === "\"") {
+            field += "\"";
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          field += ch;
+        }
+      } else {
+        if (ch === "\"") {
+          inQuotes = true;
+        } else if (ch === ",") {
+          row.push(field);
+          field = "";
+        } else if (ch === "\r") {
+          if (i + 1 < text.length && text[i + 1] === "\n") i++;
+          row.push(field);
+          rows.push(row);
+          row = [];
+          field = "";
+        } else if (ch === "\n") {
+          row.push(field);
+          rows.push(row);
+          row = [];
+          field = "";
+        } else {
+          field += ch;
+        }
+      }
+    }
+    if (field.length > 0 || row.length > 0) {
+      row.push(field);
+      rows.push(row);
+    }
+    // 剔除末尾纯空行
+    while (rows.length > 0 && rows[rows.length - 1].length === 1 && rows[rows.length - 1][0] === "") {
+      rows.pop();
+    }
+    return rows;
+  }
+
+  function __escapeCSVCell(val, protectFormula) {
+    let s = (val === null || val === undefined) ? "" : String(val);
+    if (protectFormula !== false && /^[=+\-@\t\r]/.test(s)) {
+      s = "'" + s;
+    }
+    if (/[",\r\n]/.test(s)) {
+      return "\"" + s.replace(/"/g, "\"\"") + "\"";
+    }
+    return s;
+  }
+
+  function csvRead(path, opts) {
+    const raw = fs.read(String(path || ""));
+    if (!raw) return [];
+    const matrix = __parseCSVMatrix(raw);
+    if (matrix.length === 0) return [];
+    if (opts && opts.asArrays) return matrix;
+    const headers = matrix[0];
+    const out = [];
+    for (let i = 1; i < matrix.length; i++) {
+      const r = matrix[i];
+      const obj = {};
+      for (let c = 0; c < headers.length; c++) {
+        obj[headers[c]] = (c < r.length) ? r[c] : "";
+      }
+      out.push(obj);
+    }
+    return out;
+  }
+
+  function csvWrite(path, rows, headers, opts) {
+    const list = Array.isArray(rows) ? rows : [];
+    const protect = !(opts && opts.protectFormula === false);
+    let cols = Array.isArray(headers) && headers.length > 0 ? headers.slice() : [];
+    if (cols.length === 0 && list.length > 0 && !Array.isArray(list[0]) && typeof list[0] === "object" && list[0] !== null) {
+      const seen = Object.create(null);
+      for (let i = 0; i < list.length; i++) {
+        const keys = Object.keys(list[i] || {});
+        for (let k = 0; k < keys.length; k++) {
+          if (!seen[keys[k]]) { seen[keys[k]] = true; cols.push(keys[k]); }
+        }
+      }
+    }
+    const lines = [];
+    if (cols.length > 0) {
+      lines.push(cols.map(function (c) { return __escapeCSVCell(c, false); }).join(","));
+    }
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (Array.isArray(item)) {
+        lines.push(item.map(function (v) { return __escapeCSVCell(v, protect); }).join(","));
+      } else if (item && typeof item === "object") {
+        lines.push(cols.map(function (c) { return __escapeCSVCell(item[c], protect); }).join(","));
+      }
+    }
+    return Boolean(fs.write(String(path), "\uFEFF" + lines.join("\n") + (lines.length ? "\n" : "")));
+  }
+
+  function csvAppendRow(path, rowOrObj, headers) {
+    const p = String(path || "");
+    if (!p) return false;
+    const existing = fs.exists(p) ? fs.read(p) : "";
+    if (!existing || !existing.trim()) {
+      return csvWrite(p, [rowOrObj], headers);
+    }
+    if (Array.isArray(rowOrObj)) {
+      const line = rowOrObj.map(function (v) { return __escapeCSVCell(v, true); }).join(",") + "\n";
+      return Boolean(fs.append(p, line));
+    }
+    const matrix = __parseCSVMatrix(existing);
+    const cols = (matrix.length > 0 && matrix[0].length > 0) ? matrix[0] : (Array.isArray(headers) ? headers : Object.keys(rowOrObj || {}));
+    const line = cols.map(function (c) { return __escapeCSVCell(rowOrObj ? rowOrObj[c] : "", true); }).join(",") + "\n";
+    return Boolean(fs.append(p, line));
+  }
+
+  function emojiStrip(text) {
+    return String(text || "")
+      .replace(/[\u{1F1E6}-\u{1F1FF}\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0E}\u{FE0F}\u{200D}\u{20E3}]/gu, "")
+      .replace(/[\u{1F3FB}-\u{1F3FF}]/gu, "");
+  }
+
+  function normalizeText(text) {
+    let s = String(text || "");
+    if (typeof s.normalize === "function") {
+      try { s = s.normalize("NFKC"); } catch (_) {}
+    }
+    return s
+      .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function pinyin(text, tone) {
+    if (typeof sys !== "undefined" && typeof sys.pinyin === "function") {
+      return String(sys.pinyin(String(text || ""), Boolean(tone)));
+    }
+    return String(text || "");
+  }
+
+  function tryCatch(fn, fallback) {
+    try {
+      return typeof fn === "function" ? fn() : fn;
+    } catch (err) {
+      return typeof fallback === "function" ? fallback(err) : fallback;
+    }
+  }
+
+  function withTimeout(ms, fn) {
+    const limit = Math.max(1, Number(ms || 5000));
+    const started = Date.now();
+    const res = typeof fn === "function" ? fn({
+      deadline: started + limit,
+      isExpired: function () { return (Date.now() - started) >= limit; },
+      remaining: function () { return Math.max(0, limit - (Date.now() - started)); }
+    }) : fn;
+    if (res && typeof res.then === "function") {
+      return new Promise(function (resolve, reject) {
+        let settled = false;
+        const tid = setTimeout(function () {
+          if (!settled) { settled = true; reject(new Error("withTimeout exceeded " + limit + "ms")); }
+        }, limit);
+        res.then(function (v) {
+          if (!settled) { settled = true; clearTimeout(tid); resolve(v); }
+        }, function (e) {
+          if (!settled) { settled = true; clearTimeout(tid); reject(e); }
+        });
+      });
+    }
+    if ((Date.now() - started) > limit) {
+      throw new Error("withTimeout exceeded " + limit + "ms");
+    }
+    return res;
+  }
+
+  function debounce(fn, waitMs) {
+    let tid = null;
+    const delayMs = Math.max(1, Number(waitMs || 200));
+    const wrapped = function () {
+      const ctx = this;
+      const args = arguments;
+      if (tid !== null) clearTimeout(tid);
+      tid = setTimeout(function () {
+        tid = null;
+        fn.apply(ctx, args);
+      }, delayMs);
+    };
+    wrapped.cancel = function () {
+      if (tid !== null) { clearTimeout(tid); tid = null; }
+    };
+    return wrapped;
+  }
+
+  function throttle(fn, waitMs) {
+    let lastRun = 0;
+    const gap = Math.max(1, Number(waitMs || 200));
+    return function () {
+      const now = Date.now();
+      if ((now - lastRun) >= gap) {
+        lastRun = now;
+        return fn.apply(this, arguments);
+      }
+      return undefined;
+    };
+  }
+
+  function rateLimit(maxPerMin, fn) {
+    const cap = Math.max(1, Number(maxPerMin || 10));
+    const windowMs = 60000;
+    const stamps = [];
+    const prune = function (now) {
+      while (stamps.length > 0 && (now - stamps[0]) >= windowMs) stamps.shift();
+    };
+    const wrapped = function () {
+      while (true) {
+        if (isStopped()) return undefined;
+        const now = Date.now();
+        prune(now);
+        if (stamps.length < cap) {
+          stamps.push(now);
+          return fn.apply(this, arguments);
+        }
+        const wait = Math.max(50, windowMs - (now - stamps[0]) + 15);
+        sleep(Math.min(1000, wait));
+      }
+    };
+    wrapped.remaining = function () {
+      prune(Date.now());
+      return Math.max(0, cap - stamps.length);
+    };
+    wrapped.reset = function () {
+      stamps.length = 0;
+    };
+    return wrapped;
+  }
+
+  function checkpoint(name, defaults) {
+    const ns = "ckpt_" + String(name || "default").replace(/[^A-Za-z0-9_.-]/g, "_");
+    const db = storage.open(ns);
+    if (defaults && typeof defaults === "object") {
+      const ks = Object.keys(defaults);
+      for (let i = 0; i < ks.length; i++) {
+        if (!db.has(ks[i])) db.set(ks[i], defaults[ks[i]]);
+      }
+    }
+    return {
+      get: function (k, def) { return db.get(k, def); },
+      set: function (k, v) { return db.set(k, v); },
+      merge: function (obj) {
+        if (!obj || typeof obj !== "object") return false;
+        const ks = Object.keys(obj);
+        for (let i = 0; i < ks.length; i++) db.set(ks[i], obj[ks[i]]);
+        return true;
+      },
+      isDone: function (stepName) {
+        const doneMap = db.get("__steps__", {}) || {};
+        return Boolean(doneMap[String(stepName)]);
+      },
+      done: function (stepName, meta) {
+        const doneMap = db.get("__steps__", {}) || {};
+        doneMap[String(stepName)] = meta === undefined ? Date.now() : meta;
+        db.set("__steps__", doneMap);
+        if (typeof db.flush === "function") db.flush();
+        return true;
+      },
+      step: function (stepName, fn) {
+        const key = String(stepName);
+        if (this.isDone(key)) return db.get("__step_val_" + key, true);
+        const val = fn();
+        if (val !== undefined) db.set("__step_val_" + key, val);
+        this.done(key, Date.now());
+        return val;
+      },
+      all: function () { return db.all(); },
+      flush: function () { return typeof db.flush === "function" ? db.flush() : true; },
+      reset: function () { db.clear(); if (typeof db.flush === "function") db.flush(); }
+    };
+  }
+
+  const pool = {
+    create: function (name, initialItems) {
+      const ns = "pool_" + String(name || "default").replace(/[^A-Za-z0-9_.-]/g, "_");
+      const db = storage.open(ns);
+      if (Array.isArray(initialItems) && !db.has("items")) {
+        db.set("items", initialItems.slice());
+        db.set("cursor", 0);
+        db.set("bad", []);
+      }
+      const getItems = function () { const a = db.get("items", []); return Array.isArray(a) ? a : []; };
+      const getBad = function () { const a = db.get("bad", []); return Array.isArray(a) ? a : []; };
+      return {
+        next: function () {
+          const items = getItems();
+          if (items.length === 0) return null;
+          let cur = Number(db.get("cursor", 0) || 0);
+          if (cur < 0 || cur >= items.length) cur = 0;
+          const val = items[cur];
+          db.set("cursor", (cur + 1) % items.length);
+          return val;
+        },
+        peek: function () {
+          const items = getItems();
+          if (items.length === 0) return null;
+          const cur = Number(db.get("cursor", 0) || 0) % items.length;
+          return items[cur];
+        },
+        add: function (item) {
+          const items = getItems();
+          if (Array.isArray(item)) {
+            for (let i = 0; i < item.length; i++) items.push(item[i]);
+          } else {
+            items.push(item);
+          }
+          db.set("items", items);
+          return items.length;
+        },
+        remove: function (item) {
+          const targetJson = JSON.stringify(item);
+          const items = getItems().filter(function (x) { return JSON.stringify(x) !== targetJson; });
+          db.set("items", items);
+          return items.length;
+        },
+        markBad: function (item, reason) {
+          this.remove(item);
+          const bad = getBad();
+          bad.push({ item: item, reason: String(reason || ""), at: Date.now() });
+          db.set("bad", bad);
+          return bad.length;
+        },
+        size: function () { return getItems().length; },
+        remaining: function () {
+          const items = getItems();
+          const cur = Number(db.get("cursor", 0) || 0);
+          return Math.max(0, items.length - cur);
+        },
+        all: function () { return getItems(); },
+        badList: function () { return getBad(); },
+        reset: function (newItems) {
+          if (Array.isArray(newItems)) db.set("items", newItems.slice());
+          db.set("cursor", 0);
+          db.set("bad", []);
+          if (typeof db.flush === "function") db.flush();
+        }
+      };
+    }
+  };
+
+  const queue = {
+    open: function (name) {
+      const ns = "queue_" + String(name || "default").replace(/[^A-Za-z0-9_.-]/g, "_");
+      const db = storage.open(ns);
+      const load = function () { const a = db.get("tasks", []); return Array.isArray(a) ? a : []; };
+      const save = function (arr) { db.set("tasks", arr); };
+      return {
+        push: function (payload, opts) {
+          const arr = load();
+          const id = (opts && opts.id) ? String(opts.id) : uuid();
+          arr.push({
+            id: id,
+            payload: payload,
+            status: "pending",
+            attempts: 0,
+            maxRetries: Number((opts && opts.maxRetries) ?? 3),
+            createdAt: Date.now(),
+            leaseUntil: 0,
+            lastError: ""
+          });
+          save(arr);
+          return id;
+        },
+        reclaimExpired: function () {
+          const now = Date.now();
+          const arr = load();
+          let reclaimed = 0;
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i].status === "leased" && arr[i].leaseUntil > 0 && now >= arr[i].leaseUntil) {
+              arr[i].status = (arr[i].attempts >= arr[i].maxRetries) ? "failed" : "pending";
+              arr[i].leaseUntil = 0;
+              reclaimed++;
+            }
+          }
+          if (reclaimed > 0) save(arr);
+          return reclaimed;
+        },
+        pop: function (leaseMs) {
+          this.reclaimExpired();
+          const arr = load();
+          const lease = Math.max(5000, Number(leaseMs ?? 120000));
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i].status === "pending") {
+              arr[i].status = "leased";
+              arr[i].attempts = (arr[i].attempts || 0) + 1;
+              arr[i].leaseUntil = Date.now() + lease;
+              save(arr);
+              return Object.assign({}, arr[i]);
+            }
+          }
+          return null;
+        },
+        ack: function (id) {
+          const arr = load();
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i].id === String(id)) {
+              arr[i].status = "done";
+              arr[i].leaseUntil = 0;
+              arr[i].doneAt = Date.now();
+              save(arr);
+              return true;
+            }
+          }
+          return false;
+        },
+        fail: function (id, reason) {
+          const arr = load();
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i].id === String(id)) {
+              arr[i].lastError = String(reason || "");
+              arr[i].leaseUntil = 0;
+              arr[i].status = (arr[i].attempts < (arr[i].maxRetries ?? 3)) ? "pending" : "failed";
+              save(arr);
+              return true;
+            }
+          }
+          return false;
+        },
+        requeue: function (id) {
+          const arr = load();
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i].id === String(id)) {
+              arr[i].status = "pending";
+              arr[i].leaseUntil = 0;
+              save(arr);
+              return true;
+            }
+          }
+          return false;
+        },
+        stats: function () {
+          const arr = load();
+          const st = { total: arr.length, pending: 0, leased: 0, done: 0, failed: 0 };
+          for (let i = 0; i < arr.length; i++) {
+            const k = arr[i].status;
+            if (st[k] !== undefined) st[k]++;
+          }
+          return st;
+        },
+        clear: function () { db.clear(); if (typeof db.flush === "function") db.flush(); }
+      };
+    }
+  };
+
+  const sms = {
+    waitCode: function (cfg) {
+      const opt = cfg || {};
+      const timeoutMs = Math.max(1000, Number(opt.timeoutMs ?? 90000));
+      const intervalMs = Math.max(500, Number(opt.intervalMs ?? 3000));
+      const pattern = (opt.pattern instanceof RegExp)
+        ? opt.pattern
+        : (typeof opt.pattern === "string" ? new RegExp(opt.pattern) : /(?:^|[^\d])(\d{4,8})(?:[^\d]|$)/);
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() <= deadline) {
+        if (isStopped()) return null;
+        let resp = null;
+        try {
+          if (typeof opt.fetch === "function") {
+            resp = opt.fetch();
+          } else if (opt.url) {
+            resp = (typeof http.request === "function")
+              ? http.request({
+                  url: String(opt.url),
+                  method: String(opt.method || "GET"),
+                  headers: opt.headers || {},
+                  body: opt.body,
+                  timeoutMs: Math.min(15000, timeoutMs)
+                })
+              : http.get(String(opt.url), opt.headers || {}, 15000);
+          }
+        } catch (_) {
+          resp = null;
+        }
+        if (resp) {
+          if (typeof opt.extract === "function") {
+            const custom = opt.extract(resp);
+            if (custom) return String(custom);
+          } else {
+            const rawText = (typeof resp === "string")
+              ? resp
+              : (resp.body !== undefined ? String(resp.body) : JSON.stringify(resp));
+            const m = rawText.match(pattern);
+            if (m) return String(m[1] || m[0]);
+          }
+        }
+        if (Date.now() >= deadline) break;
+        sleep(intervalMs);
+      }
+      return null;
+    }
+  };
+
   const exportsMap = {
     APP_MAP, randInt, randFloat, chance, delay, sleepSec, sleepRandom, waitRandom: sleepRandom,
     timer, waitUntil, randomChoice, randomString, spintax,
@@ -2505,7 +4153,25 @@ enum PreludeJS {
     cloud, requestHuman, reportCloud, popCloudTask, pushCloudResult, notify,
     console, setTimeout, clearTimeout, setInterval, clearInterval,
     __trackTopPromise, __stepEventLoop,
-    runFlow, autoDismiss, tiktok
+    runFlow, autoDismiss, tiktok,
+    // v1.0.0 选择器 / XPath / 节点操作
+    xpath, xpathOne, isVisible, findAllById, findAllExact, waitNotExists,
+    clickTextIf, clickCenter, clickOffset, scrollToTop, scrollToBottom, swipeUntil, dumpNodesJSON,
+    // v1.0.0 图色 / OCR / 媒体处理
+    clickImageIf, waitImageGone, matchColors, findAllColors, getColorRGB, hexToRGB, colorDiff,
+    compareRegionChange, waitScreenChange, ocrRegion, ocrNumbers, ocrFindAll, ocrClickExact,
+    getImageSize, imageToBase64, saveBase64Image, resizeImage, downloadAndSaveToAlbum,
+    // v1.0.0 拟人触控 / 系统与应用控制
+    tapPercent, swipePercent, multiTap, rapidTap, dragNodeTo, longPressDrag,
+    openSettings, isAppInstalled, getAppVersion, appState,
+    getBattery, isCharging, getVolume, setVolume, getNetworkType, isWifiConnected,
+    isLocked, playSound, stopSound, setOrientation,
+    // v1.0.0 数据解析 / 文本 / CSV / 限频 / 断点 / 号池队列 / 接码
+    parseCount, extractEmails, extractUrls, extractPhones, extractHashtags, extractMentions, extractNumbers,
+    dateFormat, timestamp, sleepUntil, uuid,
+    csvRead, csvWrite, csvAppendRow, emojiStrip, normalizeText, pinyin,
+    tryCatch, withTimeout, debounce, throttle, rateLimit,
+    checkpoint, pool, queue, sms
   };
 
   // 将 device.width / height / scale / orientation 绑定为动态实时属性，适配横竖屏切换

@@ -1,6 +1,6 @@
 //
 //  AppController.swift
-//  iAutoJS v0.9.9 应用核心协调器
+//  iAutoJS v1.0.0 应用核心协调器
 //  （冷启动全自动无感自激活、URL Scheme 快捷指令唤醒、双击音量键急停、每日多时段定时调度、加密脚本包运行、跨 App Toast、四重保活与云控底座）
 //
 

@@ -430,11 +430,12 @@ async fn connect_via_socks5_relay(
     proxy_addr: &str,
     target_ip_str: &str,
     target_port: u16,
+    connect_timeout: Duration,
 ) -> Result<TcpStream, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = tokio::time::timeout(
-        Duration::from_millis(1600),
+        connect_timeout,
         TcpStream::connect(proxy_addr),
     )
     .await
@@ -442,12 +443,13 @@ async fn connect_via_socks5_relay(
     .map_err(|e| format!("连接局域网自激活反射服务 ({proxy_addr}) 失败: {e}"))?;
     let _ = stream.set_nodelay(true);
 
+    let io_timeout = connect_timeout.max(Duration::from_millis(1200));
     stream
         .write_all(&[0x05, 0x01, 0x00])
         .await
         .map_err(|e| format!("反射握手发送失败: {e}"))?;
     let mut method_resp = [0u8; 2];
-    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut method_resp))
+    tokio::time::timeout(io_timeout, stream.read_exact(&mut method_resp))
         .await
         .map_err(|_| "反射服务握手超时".to_string())?
         .map_err(|e| format!("反射握手读取失败: {e}"))?;
@@ -479,7 +481,7 @@ async fn connect_via_socks5_relay(
         .map_err(|e| format!("反射目标请求发送失败: {e}"))?;
 
     let mut resp_hdr = [0u8; 4];
-    tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut resp_hdr))
+    tokio::time::timeout(io_timeout.max(Duration::from_secs(2)), stream.read_exact(&mut resp_hdr))
         .await
         .map_err(|_| "等待反射连接本机守护进程超时".to_string())?
         .map_err(|e| format!("读取反射响应失败: {e}"))?;
@@ -494,7 +496,7 @@ async fn connect_via_socks5_relay(
         0x04 => 16 + 2,
         0x03 => {
             let mut dlen = [0u8; 1];
-            tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut dlen))
+            tokio::time::timeout(io_timeout, stream.read_exact(&mut dlen))
                 .await
                 .map_err(|_| "读取反射域名长度超时".to_string())?
                 .map_err(|e| e.to_string())?;
@@ -503,7 +505,7 @@ async fn connect_via_socks5_relay(
         other => return Err(format!("未知的反射地址类型: {other}")),
     };
     let mut rest = vec![0u8; skip_len];
-    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut rest))
+    tokio::time::timeout(io_timeout, stream.read_exact(&mut rest))
         .await
         .map_err(|_| "读取反射绑定地址超时".to_string())?
         .map_err(|e| format!("读取反射绑定地址失败: {e}"))?;
@@ -511,11 +513,17 @@ async fn connect_via_socks5_relay(
     Ok(stream)
 }
 
-async fn connect_endpoint(host: &str, port: u16, scope_id: u32) -> Result<TcpStream, String> {
+async fn connect_endpoint_with_timeout(
+    host: &str,
+    port: u16,
+    scope_id: u32,
+    timeout_override: Option<Duration>,
+) -> Result<TcpStream, String> {
     // 0. 支持局域网零插线单端口反射语法: "via:<proxy_ip>:<proxy_port>@<phone_ip>"
     if let Some(spec) = host.strip_prefix("via:") {
         if let Some((proxy_part, target_part)) = spec.split_once('@') {
-            return connect_via_socks5_relay(proxy_part.trim(), target_part.trim(), port).await;
+            let dur = timeout_override.unwrap_or(Duration::from_millis(1600));
+            return connect_via_socks5_relay(proxy_part.trim(), target_part.trim(), port, dur).await;
         }
     }
 
@@ -528,11 +536,13 @@ async fn connect_endpoint(host: &str, port: u16, scope_id: u32) -> Result<TcpStr
             }
             _ => SocketAddr::new(ip, port),
         };
-        let wait_dur = if clean_host == "10.7.0.1" {
-            Duration::from_millis(800)
-        } else {
-            Duration::from_millis(1500)
-        };
+        let wait_dur = timeout_override.unwrap_or_else(|| {
+            if clean_host == "10.7.0.1" {
+                Duration::from_millis(800)
+            } else {
+                Duration::from_millis(1500)
+            }
+        });
         match tokio::time::timeout(wait_dur, TcpStream::connect(sock)).await {
             Ok(Ok(s)) => {
                 let _ = s.set_nodelay(true);
@@ -544,10 +554,14 @@ async fn connect_endpoint(host: &str, port: u16, scope_id: u32) -> Result<TcpStr
     }
 
     // 2. 尝试域名解析 (.local mDNS 主机名)
-    let addrs = tokio::net::lookup_host((clean_host, port))
+    let lookup_dur = timeout_override.unwrap_or(Duration::from_secs(3));
+    let host_owned = clean_host.to_string();
+    let addrs = tokio::time::timeout(lookup_dur, tokio::net::lookup_host((host_owned, port)))
         .await
+        .map_err(|_| format!("解析地址 {clean_host}:{port} 超时"))?
         .map_err(|e| format!("解析地址 {clean_host}:{port} 失败: {e}"))?;
 
+    let conn_dur = timeout_override.unwrap_or(Duration::from_secs(3));
     let mut last_err = String::from("无可用地址");
     for mut addr in addrs {
         if let SocketAddr::V6(ref mut v6) = addr {
@@ -555,8 +569,11 @@ async fn connect_endpoint(host: &str, port: u16, scope_id: u32) -> Result<TcpStr
                 v6.set_scope_id(scope_id);
             }
         }
-        match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => return Ok(s),
+        match tokio::time::timeout(conn_dur, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
             Ok(Err(e)) => last_err = e.to_string(),
             Err(_) => last_err = "连接超时".to_string(),
         }
@@ -564,16 +581,20 @@ async fn connect_endpoint(host: &str, port: u16, scope_id: u32) -> Result<TcpStr
     Err(format!("连接 {host}:{port} 失败: {last_err}"))
 }
 
-async fn establish_tunnel_port_and_key(
+async fn connect_endpoint(host: &str, port: u16, scope_id: u32) -> Result<TcpStream, String> {
+    connect_endpoint_with_timeout(host, port, scope_id, None).await
+}
+
+async fn establish_tunnel_port_and_key_with_stream(
     host: &str,
     port: u16,
     scope_id: u32,
+    first_stream: TcpStream,
     rpf: &mut RpPairingFile,
 ) -> Result<(u16, Vec<u8>, Box<dyn std::any::Any>), String> {
-    // 当目标端口是 49152 (_remotepairing._tcp 标准端口) 时，直接走 RPPairing 握手并保持控制连接存活直至隧道授权完成
+    // 当目标端口是 49152 (_remotepairing._tcp 标准端口) 时，直接复用首连接走 RPPairing 握手并保持控制连接存活
     if port == 49152 {
-        let direct_stream = connect_endpoint(host, port, scope_id).await?;
-        let rp_sock = RpPairingSocket::new(direct_stream);
+        let rp_sock = RpPairingSocket::new(first_stream);
         let mut rpc = RemotePairingClient::new(rp_sock, "iAutoJS");
         rpc.connect(rpf, || async { "000000".to_string() })
             .await
@@ -587,7 +608,6 @@ async fn establish_tunnel_port_and_key(
     }
 
     // 路线 A：标准 iOS _remoted._tcp (RSD -> untrusted.tunnelservice -> RemoteXpcClient -> RemotePairingClient)
-    let first_stream = connect_endpoint(host, port, scope_id).await?;
     if let Ok(Ok(hs)) = tokio::time::timeout(Duration::from_secs(3), RsdHandshake::new(first_stream)).await {
         let ts = hs
             .services
@@ -774,23 +794,25 @@ async fn authorize_pid_over_dtx<R1: idevice::ReadWrite, R2: idevice::ReadWrite>(
     Ok(session_upper)
 }
 
-async fn self_activate_rp_flow(
-    host: String,
+async fn self_activate_rp_flow_with_stream(
+    host: &str,
     port: u16,
     scope_id: u32,
-    pairing_path: String,
+    first_stream: TcpStream,
+    pairing_path: &str,
     target_pid: u32,
     ios_major_version: u8,
-    auth_cb: AuthCallback,
+    auth_cb: &AuthCallback,
 ) -> Result<(String, i32), String> {
-    let mut rpf = RpPairingFile::read_from_file(&pairing_path)
+    let mut rpf = RpPairingFile::read_from_file(pairing_path)
         .await
         .map_err(|e| format!("读取配对文件 {pairing_path} 失败: {e}"))?;
 
     let (tunnel_port, psk, rpc_guard) =
-        establish_tunnel_port_and_key(&host, port, scope_id, &mut rpf).await?;
+        establish_tunnel_port_and_key_with_stream(host, port, scope_id, first_stream, &mut rpf)
+            .await?;
 
-    let tunnel_stream = connect_endpoint(&host, tunnel_port, scope_id).await?;
+    let tunnel_stream = connect_endpoint(host, tunnel_port, scope_id).await?;
     let tunnel = connect_tls_psk_tunnel_native(tunnel_stream, &psk)
         .await
         .map_err(|e| format!("建立纯软件 TLS-PSK CDTunnel 失败: {e}"))?;
@@ -844,7 +866,14 @@ async fn self_activate_rp_flow(
     let mut ctrl_client = RemoteServerClient::with_label(ctrl_stream, "iauto-tm-ctrl");
     let mut main_client = RemoteServerClient::with_label(main_stream, "iauto-tm-main");
 
-    let session_uuid = authorize_pid_over_dtx(&mut ctrl_client, &mut main_client, ios_major_version, target_pid, &auth_cb).await?;
+    let session_uuid = authorize_pid_over_dtx(
+        &mut ctrl_client,
+        &mut main_client,
+        ios_major_version,
+        target_pid,
+        auth_cb,
+    )
+    .await?;
 
     // 保持 handle 与 RPPairing 控制连接直至授权回调完成后再释放
     drop(ctrl_client);
@@ -853,6 +882,193 @@ async fn self_activate_rp_flow(
     drop(rpc_guard);
 
     Ok((session_uuid, rsd_count))
+}
+
+async fn self_activate_rp_flow(
+    host: String,
+    port: u16,
+    scope_id: u32,
+    pairing_path: String,
+    target_pid: u32,
+    ios_major_version: u8,
+    auth_cb: AuthCallback,
+) -> Result<(String, i32), String> {
+    let first_stream = connect_endpoint(&host, port, scope_id).await?;
+    self_activate_rp_flow_with_stream(
+        &host,
+        port,
+        scope_id,
+        first_stream,
+        &pairing_path,
+        target_pid,
+        ios_major_version,
+        &auth_cb,
+    )
+    .await
+}
+
+/// 单 Tokio Runtime 并发 TCP/SOCKS5 探活竞速自激活：
+/// 同时探测全部候选路由，首个连通的候选直接复用其 TcpStream 执行 CDTunnel 授权并立即取消其余任务，
+/// 将多通道冷启自激活从最坏数十秒压缩至 <1.5s。
+#[no_mangle]
+pub unsafe extern "C" fn iauto_self_activate_rp_race(
+    candidates_lines: *const c_char,
+    pairing_file_path: *const c_char,
+    target_pid: u32,
+    ios_major_version: u8,
+    probe_timeout_ms: u32,
+    authorized_cb: IAutoAuthorizedCb,
+    ctx: *mut c_void,
+    out: *mut IAutoFFIResult,
+) -> i32 {
+    if out.is_null() {
+        return 2;
+    }
+    *out = IAutoFFIResult::empty();
+
+    let raw_lines = opt_str(candidates_lines, "");
+    let pairing_path = opt_str(pairing_file_path, "");
+    if pairing_path.is_empty() {
+        (*out).error = to_cstr("未找到 rp_pairing_file.plist 配对文件，请先执行一次 6 位码配对");
+        return 1;
+    }
+
+    let mut candidates: Vec<(String, u16, u32)> = Vec::new();
+    for line in raw_lines.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split('|');
+        let host = parts.next().unwrap_or("").trim();
+        let port: u16 = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let scope_id: u32 = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        if !host.is_empty() && port > 0 {
+            candidates.push((host.to_string(), port, scope_id));
+        }
+    }
+    if candidates.is_empty() {
+        (*out).error = to_cstr("候选地址列表为空");
+        return 1;
+    }
+
+    let auth_cb = AuthCallback {
+        cb: authorized_cb,
+        ctx,
+    };
+    let major = if ios_major_version == 0 { 17 } else { ios_major_version };
+    let probe_ms = if probe_timeout_ms < 250 {
+        950u64
+    } else {
+        (probe_timeout_ms as u64).min(4500)
+    };
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                (*out).error = to_cstr(format!("启动 Tokio 运行时失败: {e}"));
+                return 1;
+            }
+        };
+
+        match rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(18),
+                self_activate_rp_race_flow(
+                    candidates,
+                    pairing_path,
+                    target_pid,
+                    major,
+                    Duration::from_millis(probe_ms),
+                    auth_cb,
+                ),
+            )
+            .await
+            .map_err(|_| "并发竞速自激活总耗时超过 18s 超时，已安全中止".to_string())?
+        }) {
+            Ok((session_uuid, rsd_count, hit_host, hit_port)) => {
+                (*out).session_uuid = to_cstr(session_uuid);
+                (*out).rsd_service_count = rsd_count;
+                // 借用 device_name 字段回传命中的 "host|port"，零破坏原有结构体 ABI
+                (*out).device_name = to_cstr(format!("{hit_host}|{hit_port}"));
+                0
+            }
+            Err(e) => {
+                (*out).error = to_cstr(e);
+                1
+            }
+        }
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            (*out).error = to_cstr("Rust FFI 并发竞速自激活发生内部异常 (已安全捕获避免闪退)");
+            -1
+        }
+    }
+}
+
+async fn self_activate_rp_race_flow(
+    candidates: Vec<(String, u16, u32)>,
+    pairing_path: String,
+    target_pid: u32,
+    ios_major_version: u8,
+    probe_timeout: Duration,
+    auth_cb: AuthCallback,
+) -> Result<(String, i32, String, u16), String> {
+    let mut join_set: tokio::task::JoinSet<Result<(String, u16, u32, TcpStream), String>> =
+        tokio::task::JoinSet::new();
+
+    for (host, port, scope_id) in candidates {
+        let dur = probe_timeout;
+        join_set.spawn(async move {
+            match connect_endpoint_with_timeout(&host, port, scope_id, Some(dur)).await {
+                Ok(stream) => Ok((host, port, scope_id, stream)),
+                Err(e) => Err(e),
+            }
+        });
+    }
+
+    let mut last_err = String::from("全部候选路由均不可达");
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok((win_host, win_port, win_scope, first_stream))) => {
+                match self_activate_rp_flow_with_stream(
+                    &win_host,
+                    win_port,
+                    win_scope,
+                    first_stream,
+                    &pairing_path,
+                    target_pid,
+                    ios_major_version,
+                    &auth_cb,
+                )
+                .await
+                {
+                    Ok((session_uuid, rsd_count)) => {
+                        join_set.abort_all();
+                        return Ok((session_uuid, rsd_count, win_host, win_port));
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                if e.contains("反射") || last_err == "全部候选路由均不可达" {
+                    last_err = e;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    Err(last_err)
 }
 
 // ============================================================================

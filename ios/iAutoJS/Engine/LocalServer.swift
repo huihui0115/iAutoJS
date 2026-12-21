@@ -243,7 +243,7 @@ final class LocalServer: ObservableObject {
                 case .ready:
                     DispatchQueue.main.async { self.isListening = true }
                     let ip = SelfRunnerBridge.localWiFiIPAddress()
-                    LogStore.shared.info("iAutoJS Web Studio v0.9.9 已启动: http://\(ip):\(self.port)")
+                    LogStore.shared.info("iAutoJS Web Studio v1.0.0 已启动: http://\(ip):\(self.port)")
                 case .failed(let err):
                     DispatchQueue.main.async { self.isListening = false }
                     LogStore.shared.error("HTTP 服务启动失败: \(err.localizedDescription)")

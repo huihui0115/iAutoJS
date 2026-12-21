@@ -521,7 +521,8 @@ final class SelfPairingController: ObservableObject {
             let wifiIP = SelfRunnerBridge.localWiFiIPAddress()
             let resolver = RemotedBonjourResolver()
             self.bonjourResolver = resolver
-            resolver.discover(preferLocalIPv4: wifiIP, timeout: 2.2) { [weak self] ep in
+            // 收紧 Bonjour 发现超时至 0.85s（匹配本机时瞬间提前回调，无反射主机时不干等，助力 <1.5s 极速自激活）
+            resolver.discover(preferLocalIPv4: wifiIP, timeout: 0.85) { [weak self] ep in
                 guard let self = self else { return }
                 self.bonjourResolver = nil
                 if silentAuto, (self.appController?.jsRuntime.driver.isActive == true || self.isExternalActivationRecent) {
@@ -635,21 +636,24 @@ final class SelfPairingController: ObservableObject {
             var hitPort: UInt16 = 0
             var hitChannel = ""
             var candidatePorts: [UInt16] = []
-
-            for (host, port, scopeId) in candidates {
+            for (_, port, _) in candidates {
                 if !candidatePorts.contains(port) {
                     candidatePorts.append(port)
                 }
+            }
+
+            // 第一阶段：将全部常规候选通道打包给 Rust 单 Tokio Runtime 并发 TCP/SOCKS5 竞速探活（<=950ms 全部定胜负）
+            let raceSpec = candidates.map { "\($0.0)|\($0.1)|\($0.2)" }.joined(separator: "\n")
+            if !raceSpec.isEmpty {
                 var res = IAutoFFIResult()
-                let rc = host.withCString { hostC in
+                let rc = raceSpec.withCString { specC in
                     pairPath.withCString { pathC in
-                        iauto_self_activate_rp(
-                            hostC,
-                            port,
-                            scopeId,
+                        iauto_self_activate_rp_race(
+                            specC,
                             pathC,
                             pid,
                             major,
+                            950,
                             authorizedTrampoline,
                             retainedCtx,
                             &res
@@ -659,23 +663,36 @@ final class SelfPairingController: ObservableObject {
                 let uuid = Self.readCStr(res.session_uuid)
                 let svcCount = res.rsd_service_count
                 let errText = Self.readCStr(res.error)
+                let hitSpec = Self.readCStr(res.device_name)
                 iauto_result_free(&res)
 
                 finalRc = rc
                 if rc == 0 {
                     finalUuid = uuid
                     finalSvcCount = svcCount
-                    hitPort = port
-                    hitChannel = host.hasPrefix("via:") ? "局域网反射" : (host == "10.7.0.1" ? "10.7.0.1回环" : "本机直连")
-                    break
+                    let parts = hitSpec.split(separator: "|", maxSplits: 1)
+                    let hitHost = parts.count > 0 ? String(parts[0]) : ""
+                    hitPort = parts.count > 1 ? (UInt16(parts[1]) ?? 0) : 0
+                    hitChannel = hitHost.hasPrefix("via:") ? "局域网反射(竞速)" : (hitHost == "10.7.0.1" ? "10.7.0.1回环(竞速)" : "本机直连(竞速)")
                 } else if !errText.isEmpty {
-                    if host.hasPrefix("via:") || finalErr.isEmpty {
-                        finalErr = errText
-                    }
+                    finalErr = errText
                 }
             }
 
-            // 若无电脑/户外 4G&5G 未连通，自动拉起单包内置 TunnelProv 10.7.0.1 瞬时自回环（零第三方软件，激活完 0.1s 自动关回环让位小火箭！）
+            // 第二阶段：若无电脑/户外 4G&5G 未连通且非外部激活期，立即拉起单包内置 TunnelProv 10.7.0.1 瞬时自回环（多端口并发竞速）
+            let skipBuiltinForExternal = silentAuto && (self.appController?.jsRuntime.driver.isActive == true || self.isExternalActivationRecent)
+            if finalRc != 0 && skipBuiltinForExternal {
+                Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
+                DispatchQueue.main.async {
+                    self.releaseBusy()
+                    if self.appController?.jsRuntime.driver.isActive == true {
+                        self.phase = .activated("驱动已由外部激活通道就绪")
+                    } else {
+                        self.phase = .idle
+                    }
+                }
+                return
+            }
             if finalRc != 0 && BuiltinLoopbackTunnel.shared.hasEmbeddedExtensionBundle {
                 DispatchQueue.main.async {
                     self.phase = .activating("正在启动单包内置瞬时回环自激活...")
@@ -684,38 +701,37 @@ final class SelfPairingController: ObservableObject {
                 let (tunOk, tunMgr, tunMsg) = BuiltinLoopbackTunnel.shared.ensureConnectedSync()
                 if tunOk {
                     let portsToTry = candidatePorts.isEmpty ? [UInt16(49152)] : candidatePorts
-                    for port in portsToTry {
-                        var res = IAutoFFIResult()
-                        let rc = "10.7.0.1".withCString { hostC in
-                            pairPath.withCString { pathC in
-                                iauto_self_activate_rp(
-                                    hostC,
-                                    port,
-                                    0,
-                                    pathC,
-                                    pid,
-                                    major,
-                                    authorizedTrampoline,
-                                    retainedCtx,
-                                    &res
-                                )
-                            }
+                    let tunRaceSpec = portsToTry.map { "10.7.0.1|\($0)|0" }.joined(separator: "\n")
+                    var res = IAutoFFIResult()
+                    let rc = tunRaceSpec.withCString { specC in
+                        pairPath.withCString { pathC in
+                            iauto_self_activate_rp_race(
+                                specC,
+                                pathC,
+                                pid,
+                                major,
+                                900,
+                                authorizedTrampoline,
+                                retainedCtx,
+                                &res
+                            )
                         }
-                        let uuid = Self.readCStr(res.session_uuid)
-                        let svcCount = res.rsd_service_count
-                        let errText = Self.readCStr(res.error)
-                        iauto_result_free(&res)
+                    }
+                    let uuid = Self.readCStr(res.session_uuid)
+                    let svcCount = res.rsd_service_count
+                    let errText = Self.readCStr(res.error)
+                    let hitSpec = Self.readCStr(res.device_name)
+                    iauto_result_free(&res)
 
-                        finalRc = rc
-                        if rc == 0 {
-                            finalUuid = uuid
-                            finalSvcCount = svcCount
-                            hitPort = port
-                            hitChannel = "单包内置回环"
-                            break
-                        } else if !errText.isEmpty {
-                            finalErr = errText
-                        }
+                    finalRc = rc
+                    if rc == 0 {
+                        finalUuid = uuid
+                        finalSvcCount = svcCount
+                        let parts = hitSpec.split(separator: "|", maxSplits: 1)
+                        hitPort = parts.count > 1 ? (UInt16(parts[1]) ?? 49152) : 49152
+                        hitChannel = "单包内置回环"
+                    } else if !errText.isEmpty {
+                        finalErr = errText
                     }
                     if BuiltinLoopbackTunnel.shared.autoDisconnectAfterActivate {
                         BuiltinLoopbackTunnel.shared.disconnect(tunMgr)
