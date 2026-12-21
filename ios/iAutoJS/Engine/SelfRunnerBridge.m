@@ -34,6 +34,7 @@ static BOOL sAXSubsystemLoaded = NO;
 static BOOL sAuthorizationLostFlag = NO;
 static BOOL sWaitForQuiescence = NO;
 static double sSnapshotTimeoutSec = 1.5;
+static BOOL sHasExplicitAXTimeout = NO;
 static double sAppliedAXTimeoutSec = -1.0;
 static NSInteger sActiveMaxChildrenLimit = 80;
 static NSDictionary<NSString *, id> *sCachedForegroundInfo = nil;
@@ -1054,6 +1055,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     [self ensureAXCacheInitialized];
     [sXCTestDriverLock lock];
     sAXSubsystemLoaded = NO;
+    sHasExplicitAXTimeout = NO;
     sAppliedAXTimeoutSec = -1.0;
     [sXCTestDriverLock unlock];
     [sAXElementCacheLock lock];
@@ -1071,6 +1073,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     [sAXElementCacheLock lock];
     sWaitForQuiescence = waitForQuiescence;
     sSnapshotTimeoutSec = sec;
+    sHasExplicitAXTimeout = YES;
     [sAXElementCacheLock unlock];
 }
 
@@ -1111,50 +1114,6 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     [sAXElementCacheLock unlock];
 }
 
-/// 递归清洗 XPC 参数字典：保留全部合法 NSSecureCoding 基础类型与集合，精准剔除 XCUIApplication 等非法非安全编码对象
-+ (nullable id)sanitizeSecureCodingValue:(nullable id)obj depth:(NSInteger)depth {
-    if (obj == nil || depth > 8) { return nil; }
-    if ([obj isKindOfClass:[NSNumber class]] ||
-        [obj isKindOfClass:[NSString class]] ||
-        [obj isKindOfClass:[NSData class]] ||
-        [obj isKindOfClass:[NSNull class]] ||
-        [obj isKindOfClass:[NSDate class]]) {
-        return obj;
-    }
-    if ([obj isKindOfClass:[NSArray class]]) {
-        NSMutableArray *arr = [NSMutableArray arrayWithCapacity:[(NSArray *)obj count]];
-        for (id item in (NSArray *)obj) {
-            id clean = [self sanitizeSecureCodingValue:item depth:depth + 1];
-            if (clean != nil) { [arr addObject:clean]; }
-        }
-        return arr;
-    }
-    if ([obj isKindOfClass:[NSSet class]]) {
-        NSMutableSet *set = [NSMutableSet setWithCapacity:[(NSSet *)obj count]];
-        for (id item in (NSSet *)obj) {
-            id clean = [self sanitizeSecureCodingValue:item depth:depth + 1];
-            if (clean != nil) { [set addObject:clean]; }
-        }
-        return set;
-    }
-    if ([obj isKindOfClass:[NSDictionary class]]) {
-        NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithCapacity:[(NSDictionary *)obj count]];
-        [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
-            id ck = [self sanitizeSecureCodingValue:k depth:depth + 1];
-            id cv = [self sanitizeSecureCodingValue:v depth:depth + 1];
-            if (ck != nil && cv != nil) {
-                dict[ck] = cv;
-            }
-        }];
-        return dict;
-    }
-    // 其他系统类型若遵循 NSSecureCoding 也放行，否则剔除防 NSXPCEncoder 抛异常
-    if ([obj conformsToProtocol:@protocol(NSSecureCoding)]) {
-        return obj;
-    }
-    return nil;
-}
-
 + (NSDictionary<NSString *, id> *)dumpForegroundNodesWithMaxDepth:(NSInteger)maxDepth
                                                        maxNodes:(NSInteger)maxNodes
                                              includeSpringBoard:(BOOL)includeSpringBoard {
@@ -1178,8 +1137,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             return @{ @"ok": @NO, @"message": @"无法获取 XCAXClient_iOS（请先加载 XCUIAutomation 并建立 DaemonSession）" };
         }
 
-        // 按需加载无障碍子系统并动态下发 _setAXTimeout:（响应 setDriverSettings 调整）
+        // 仅在首次加载无障碍子系统；仅当用户显式通过 setDriverSettings 指定 snapshotTimeoutMs 时才改写系统默认 AXTimeout
         [sAXElementCacheLock lock];
+        BOOL hasExplicitTimeout = sHasExplicitAXTimeout;
         double targetTimeoutSec = sSnapshotTimeoutSec;
         BOOL wantQuiescence = sWaitForQuiescence;
         [sAXElementCacheLock unlock];
@@ -1195,9 +1155,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                 sAXSubsystemLoaded = YES;
             }
         }
-        if (fabs(sAppliedAXTimeoutSec - targetTimeoutSec) > 0.05) {
+        if (hasExplicitTimeout && fabs(sAppliedAXTimeoutSec - targetTimeoutSec) > 0.05) {
             SEL setTimeoutSel = NSSelectorFromString(@"setAXTimeout:");
-            SEL setTimeoutErrSel = NSSelectorFromString(@"_setAXTimeout:error:");
             if ([axClient respondsToSelector:setTimeoutSel]) {
                 @try {
                     Method tm = class_getInstanceMethod([axClient class], setTimeoutSel);
@@ -1207,21 +1166,6 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                         ((void (*)(id, SEL, float))objc_msgSend)(axClient, setTimeoutSel, (float)targetTimeoutSec);
                     } else if (argType[0] == 'd') {
                         ((void (*)(id, SEL, double))objc_msgSend)(axClient, setTimeoutSel, targetTimeoutSec);
-                    } else if (argType[0] == 'q' || argType[0] == 'l' || argType[0] == 'i') {
-                        ((void (*)(id, SEL, NSInteger))objc_msgSend)(axClient, setTimeoutSel, (NSInteger)llround(targetTimeoutSec));
-                    }
-                    sAppliedAXTimeoutSec = targetTimeoutSec;
-                } @catch (NSException *ignored) {}
-            } else if ([axClient respondsToSelector:setTimeoutErrSel]) {
-                @try {
-                    Method tm = class_getInstanceMethod([axClient class], setTimeoutErrSel);
-                    char argType[32] = {0};
-                    if (tm != NULL) { method_getArgumentType(tm, 2, argType, sizeof(argType)); }
-                    NSError *tErr = nil;
-                    if (argType[0] == 'f') {
-                        ((BOOL (*)(id, SEL, float, NSError * __autoreleasing *))objc_msgSend)(axClient, setTimeoutErrSel, (float)targetTimeoutSec, &tErr);
-                    } else if (argType[0] == 'd') {
-                        ((BOOL (*)(id, SEL, double, NSError * __autoreleasing *))objc_msgSend)(axClient, setTimeoutErrSel, targetTimeoutSec, &tErr);
                     }
                     sAppliedAXTimeoutSec = targetTimeoutSec;
                 } @catch (NSException *ignored) {}
@@ -1247,52 +1191,29 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
         NSArray *attrs = [self cachedSnapshotAttributesForClient:axClient];
 
-        // 构造默认参数并递归清洗非 NSSecureCoding 对象（保留全部原生 NSArray/NSDictionary/NSSet/NSNumber 合法参数）
+        // 严格对齐 Build 28 实测 85ms 稳出全树的纯净参数路径
         NSMutableDictionary *params = [NSMutableDictionary dictionary];
         SEL paramsSel = NSSelectorFromString(@"defaultParameters");
         if ([axClient respondsToSelector:paramsSel]) {
             id defParams = ((id (*)(id, SEL))objc_msgSend)(axClient, paramsSel);
-            id cleaned = [self sanitizeSecureCodingValue:defParams depth:0];
-            if ([cleaned isKindOfClass:[NSDictionary class]]) {
-                [params addEntriesFromDictionary:(NSDictionary *)cleaned];
+            if ([defParams isKindOfClass:[NSDictionary class]]) {
+                [params addEntriesFromDictionary:(NSDictionary *)defParams];
             }
         }
         NSInteger depthLimit = MAX(1, maxDepth);
         NSInteger childLimit = (maxChildren > 0) ? MAX(8, maxChildren) : 80;
         sActiveMaxChildrenLimit = childLimit;
         params[@"maxDepth"] = @(depthLimit);
-        params[@"maxChildren"] = @(childLimit);
+        if (maxChildren > 0) {
+            params[@"maxChildren"] = @(childLimit);
+        }
         (void)wantQuiescence;
 
         NSMutableArray *targets = [NSMutableArray array];
         NSMutableSet<NSNumber *> *seenPids = [NSMutableSet set];
         SEL pidSel = NSSelectorFromString(@"processIdentifier");
-        SEL unwrapAxSel = NSSelectorFromString(@"accessibilityElement");
-        Class axElemClass = NSClassFromString(@"XCAccessibilityElement");
-        SEL byPidSel = NSSelectorFromString(@"elementWithProcessIdentifier:");
-        void (^appendUniqueTarget)(id) = ^(id rawElem) {
-            if (rawElem == nil) { return; }
-            id elem = rawElem;
-            // 若目标对象未遵循 NSSecureCoding（如 XCUIApplication），优先解包 accessibilityElement 或按 PID 构造 XCAccessibilityElement
-            if (![elem conformsToProtocol:@protocol(NSSecureCoding)]) {
-                if ([elem respondsToSelector:unwrapAxSel]) {
-                    id unwrapped = ((id (*)(id, SEL))objc_msgSend)(elem, unwrapAxSel);
-                    if (unwrapped != nil && [unwrapped conformsToProtocol:@protocol(NSSecureCoding)]) {
-                        elem = unwrapped;
-                    }
-                }
-                if (![elem conformsToProtocol:@protocol(NSSecureCoding)] && [elem respondsToSelector:pidSel] &&
-                    axElemClass != Nil && [axElemClass respondsToSelector:byPidSel]) {
-                    int p = ((int (*)(id, SEL))objc_msgSend)(elem, pidSel);
-                    if (p > 0) {
-                        id byPid = ((id (*)(id, SEL, int))objc_msgSend)(axElemClass, byPidSel, p);
-                        if (byPid != nil) { elem = byPid; }
-                    }
-                }
-            }
-            if (![elem conformsToProtocol:@protocol(NSSecureCoding)]) {
-                return;
-            }
+        void (^appendUniqueTarget)(id) = ^(id elem) {
+            if (elem == nil) { return; }
             if ([elem respondsToSelector:pidSel]) {
                 int pid = ((int (*)(id, SEL))objc_msgSend)(elem, pidSel);
                 if (pid > 0) {

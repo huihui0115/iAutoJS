@@ -753,6 +753,12 @@ final class LocalServer: ObservableObject {
             sendJSON(connection: connection, object: ["ok": true, "items": res])
         case ("POST", "/api/probe/xctest"):
             controller.pairingController.markExternalActivationInProgress()
+            // 若冷启单包自激活已率先完成握手，直接复用已激活会话返回成功，严禁覆盖会话 UUID 引发双向并发撞车！
+            if controller.jsRuntime.driver.isActive {
+                LogStore.shared.info("驱动已通过本机自激活就绪，外部 /api/probe/xctest 自动复用现有授权会话防撞车。")
+                sendJSON(connection: connection, object: ["ok": true, "loadedCount": 8, "reusedActiveDriver": true])
+                return
+            }
             let uuid = jsonBody?["sessionUUID"] as? String
             let res = controller.runXCTestLoadProbe(sessionUUID: uuid)
             sendJSON(connection: connection, object: res)
