@@ -1,5 +1,5 @@
 /**
- * iAutoJS v0.9.0 生产级全量 TypeScript 类型声明文件
+ * iAutoJS v0.9.9 生产级全量 TypeScript 类型声明文件
  * 涵盖：
  * 1. 多文件加密工程 `require` / 手机动态参数界面 `ui.getConfig()` / 真·原生独立 VM 多线程 `threads.*`
  * 2. 毫秒级 VPN 检测与双通道一键开关 (`isVpnActive` / `vpnOn` / `vpnOff` / `resetCellularIP`)

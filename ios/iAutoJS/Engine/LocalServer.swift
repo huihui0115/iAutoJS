@@ -19,7 +19,199 @@ final class LocalServer: ObservableObject {
     /// 限制重计算/慢耗时路由最大并发数（覆盖截屏/节点树/OCR/找图/下载），防 2GB 老机型爆内存与 /api/js/stop 饥饿
     private let slowRouteSemaphore = DispatchSemaphore(value: 3)
     private let heavyVisionSemaphore = DispatchSemaphore(value: 2)
+    private let broadcastHub = ScreenBroadcastHub()
     private unowned let controller: AppController
+
+    /// 单例共享帧扇出推流中心：多路 Web Studio 观看仅 1 路底层截屏，慢网自动丢旧帧零堆积，无人观看 0% CPU
+    private final class ScreenBroadcastHub {
+        private final class Subscriber {
+            let id: ObjectIdentifier
+            let connection: NWConnection
+            let quality: Double
+            let targetFps: Int
+            var inFlight: Bool = false
+            var closed: Bool = false
+
+            init(connection: NWConnection, quality: Double, targetFps: Int) {
+                self.id = ObjectIdentifier(connection)
+                self.connection = connection
+                self.quality = quality
+                self.targetFps = targetFps
+            }
+        }
+
+        private let lock = NSLock()
+        private let captureQueue = DispatchQueue(label: "com.iautojs.mjpeg.capture", qos: .userInitiated)
+        private var subscribers: [ObjectIdentifier: Subscriber] = [:]
+        private var isLoopRunning = false
+        private let maxSubscribers = 6
+
+        func addSubscriber(
+            connection: NWConnection,
+            quality: Double,
+            fps: Int,
+            onUnauthorized: @escaping () -> Void,
+            onDisconnect: @escaping (NWConnection) -> Void
+        ) -> Bool {
+            let safeQ = min(max(quality, 0.25), 0.90)
+            let isLowMem = DeviceMetricsCache.shared.snapshot.isLowMemoryDevice
+            let maxAllowedFps = isLowMem ? 8 : 15
+            let safeFps = min(max(fps, 2), maxAllowedFps)
+
+            lock.lock()
+            if subscribers.count >= maxSubscribers {
+                lock.unlock()
+                return false
+            }
+            let sub = Subscriber(connection: connection, quality: safeQ, targetFps: safeFps)
+            subscribers[sub.id] = sub
+            let shouldStart = !isLoopRunning
+            if shouldStart {
+                isLoopRunning = true
+            }
+            lock.unlock()
+
+            // 发送 MJPEG 长连接响应头
+            let header = [
+                "HTTP/1.1 200 OK",
+                "Content-Type: multipart/x-mixed-replace; boundary=iautoframe",
+                "Cache-Control: no-store, no-cache, must-revalidate",
+                "Pragma: no-cache",
+                "X-Frame-Options: DENY",
+                "Connection: close",
+                "",
+                ""
+            ].joined(separator: "\r\n")
+
+            sub.inFlight = true
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] err in
+                guard let self = self else { return }
+                if err != nil {
+                    self.removeSubscriber(id: sub.id)
+                    onDisconnect(connection)
+                } else {
+                    self.lock.lock()
+                    sub.inFlight = false
+                    self.lock.unlock()
+                }
+            })
+
+            if shouldStart {
+                captureQueue.async { [weak self] in
+                    self?.runCaptureLoop(onUnauthorized: onUnauthorized, onDisconnect: onDisconnect)
+                }
+            }
+            return true
+        }
+
+        func removeSubscriber(id: ObjectIdentifier) {
+            lock.lock()
+            if let sub = subscribers.removeValue(forKey: id) {
+                sub.closed = true
+            }
+            lock.unlock()
+        }
+
+        func stopAll() {
+            lock.lock()
+            let all = Array(subscribers.values)
+            subscribers.removeAll()
+            for sub in all {
+                sub.closed = true
+            }
+            lock.unlock()
+            for sub in all {
+                sub.connection.cancel()
+            }
+        }
+
+        private func runCaptureLoop(
+            onUnauthorized: @escaping () -> Void,
+            onDisconnect: @escaping (NWConnection) -> Void
+        ) {
+            var consecutiveErrors = 0
+            let crlfTail = Data("\r\n".utf8)
+
+            while true {
+                lock.lock()
+                if subscribers.isEmpty {
+                    isLoopRunning = false
+                    lock.unlock()
+                    return
+                }
+                let activeSubs = Array(subscribers.values)
+                let targetFps = activeSubs.map(\.targetFps).max() ?? 10
+                let bestQuality = activeSubs.map(\.quality).max() ?? 0.58
+                let hasReadySub = activeSubs.contains { !$0.inFlight && !$0.closed }
+                lock.unlock()
+
+                let intervalSec = 1.0 / Double(max(2, targetFps))
+                if !hasReadySub {
+                    Thread.sleep(forTimeInterval: min(0.05, intervalSec * 0.5))
+                    continue
+                }
+
+                let t0 = ProcessInfo.processInfo.systemUptime
+                var frameData: Data?
+                autoreleasepool {
+                    do {
+                        frameData = try SelfRunnerBridge.captureScreenshotJPEG(quality: bestQuality)
+                    } catch {
+                        let msg = error.localizedDescription.lowercased()
+                        if msg.contains("not authorized") {
+                            _ = SelfRunnerBridge.dumpForegroundNodes(maxDepth: 6, maxNodes: 30, maxChildren: 20, includeSpringBoard: false)
+                            if let retry = try? SelfRunnerBridge.captureScreenshotJPEG(quality: bestQuality) {
+                                frameData = retry
+                            } else {
+                                onUnauthorized()
+                            }
+                        }
+                    }
+                }
+
+                guard let jpeg = frameData, !jpeg.isEmpty else {
+                    consecutiveErrors += 1
+                    let backoff = min(1.0, 0.25 * Double(consecutiveErrors))
+                    Thread.sleep(forTimeInterval: backoff)
+                    continue
+                }
+                consecutiveErrors = 0
+
+                let partHeader = Data("--iautoframe\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\n\r\n".utf8)
+
+                lock.lock()
+                let sendTargets = subscribers.values.filter { !$0.inFlight && !$0.closed }
+                for sub in sendTargets {
+                    sub.inFlight = true
+                }
+                lock.unlock()
+
+                for sub in sendTargets {
+                    sub.connection.batch {
+                        sub.connection.send(content: partHeader, completion: .idempotent)
+                        sub.connection.send(content: jpeg, completion: .idempotent)
+                        sub.connection.send(content: crlfTail, completion: .contentProcessed { [weak self] err in
+                            guard let self = self else { return }
+                            if err != nil {
+                                self.removeSubscriber(id: sub.id)
+                                onDisconnect(sub.connection)
+                            } else {
+                                self.lock.lock()
+                                sub.inFlight = false
+                                self.lock.unlock()
+                            }
+                        })
+                    }
+                }
+
+                let elapsed = ProcessInfo.processInfo.systemUptime - t0
+                let sleepSec = intervalSec - elapsed
+                if sleepSec > 0.005 {
+                    Thread.sleep(forTimeInterval: sleepSec)
+                }
+            }
+        }
+    }
 
     private final class LockedResultBox<T> {
         private let lock = NSLock()
@@ -51,7 +243,7 @@ final class LocalServer: ObservableObject {
                 case .ready:
                     DispatchQueue.main.async { self.isListening = true }
                     let ip = SelfRunnerBridge.localWiFiIPAddress()
-                    LogStore.shared.info("iAutoJS Web Studio v0.9.0 已启动: http://\(ip):\(self.port)")
+                    LogStore.shared.info("iAutoJS Web Studio v0.9.9 已启动: http://\(ip):\(self.port)")
                 case .failed(let err):
                     DispatchQueue.main.async { self.isListening = false }
                     LogStore.shared.error("HTTP 服务启动失败: \(err.localizedDescription)")
@@ -72,6 +264,7 @@ final class LocalServer: ObservableObject {
     }
 
     func stop() {
+        broadcastHub.stopAll()
         ioQueue.async { [weak self] in
             guard let self = self else { return }
             self.listener?.cancel()
@@ -85,9 +278,116 @@ final class LocalServer: ObservableObject {
         DispatchQueue.main.async { self.isListening = false }
     }
 
+    /// O(N) 线性增量游标 Chunked 解码器（每到来 TCP 分片仅向前推进一次 cursor，杜绝大工程上传时的 O(N^2) 重复扫描拷贝）
+    private final class IncrementalChunkedDecoder {
+        private enum Phase {
+            case readingSize
+            case readingData(remaining: Int)
+            case readingDataCRLF
+            case readingTrailers
+            case done
+            case invalid
+        }
+
+        private static let crlf = Data("\r\n".utf8)
+        private static let doubleCrlf = Data("\r\n\r\n".utf8)
+        private static let maxBodyBytes = 16 * 1024 * 1024
+
+        private var cursor: Int
+        private var phase: Phase = .readingSize
+        private var output = Data()
+
+        init(startOffset: Int) {
+            self.cursor = startOffset
+        }
+
+        func advance(in buffer: Data) -> ChunkDecodeStatus {
+            let end = buffer.count
+            while true {
+                switch phase {
+                case .done:
+                    return .complete(output)
+                case .invalid:
+                    return .invalid
+                case .readingSize:
+                    guard cursor < end else { return .incomplete }
+                    guard let lineRange = buffer.range(of: Self.crlf, options: [], in: cursor..<end) else {
+                        if end - cursor > 1024 {
+                            phase = .invalid
+                            return .invalid
+                        }
+                        return .incomplete
+                    }
+                    let sizeLineData = buffer[cursor..<lineRange.lowerBound]
+                    guard sizeLineData.count <= 256,
+                          let sizeLine = String(data: sizeLineData, encoding: .ascii) else {
+                        phase = .invalid
+                        return .invalid
+                    }
+                    let hexPart = sizeLine.split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
+                    guard !hexPart.isEmpty,
+                          hexPart.count <= 8,
+                          let chunkSize = Int(hexPart, radix: 16),
+                          chunkSize >= 0,
+                          chunkSize <= Self.maxBodyBytes,
+                          output.count + chunkSize <= Self.maxBodyBytes else {
+                        phase = .invalid
+                        return .invalid
+                    }
+                    cursor = lineRange.upperBound
+                    if chunkSize == 0 {
+                        phase = .readingTrailers
+                    } else {
+                        phase = .readingData(remaining: chunkSize)
+                    }
+                case .readingData(let remaining):
+                    guard cursor < end else { return .incomplete }
+                    let avail = min(remaining, end - cursor)
+                    if avail > 0 {
+                        output.append(buffer[cursor..<(cursor + avail)])
+                        cursor += avail
+                    }
+                    let nextRem = remaining - avail
+                    if nextRem == 0 {
+                        phase = .readingDataCRLF
+                    } else {
+                        phase = .readingData(remaining: nextRem)
+                        return .incomplete
+                    }
+                case .readingDataCRLF:
+                    guard end - cursor >= 2 else { return .incomplete }
+                    if buffer[cursor..<(cursor + 2)] != Self.crlf {
+                        phase = .invalid
+                        return .invalid
+                    }
+                    cursor += 2
+                    phase = .readingSize
+                case .readingTrailers:
+                    guard cursor + 2 <= end else { return .incomplete }
+                    if buffer[cursor..<(cursor + 2)] == Self.crlf {
+                        cursor += 2
+                        phase = .done
+                        return .complete(output)
+                    }
+                    if let trailerEnd = buffer.range(of: Self.doubleCrlf, options: [], in: cursor..<end) {
+                        cursor = trailerEnd.upperBound
+                        phase = .done
+                        return .complete(output)
+                    }
+                    if end - cursor > 8192 {
+                        phase = .invalid
+                        return .invalid
+                    }
+                    return .incomplete
+                }
+            }
+        }
+    }
+
     private final class ReceiveState {
         var buffer = Data()
         var parsedHeader: ParsedHTTPHeader?
+        var chunkDecoder: IncrementalChunkedDecoder?
         var sent100Continue = false
         var idleTimeoutWork: DispatchWorkItem?
 
@@ -150,6 +450,7 @@ final class LocalServer: ObservableObject {
             switch connState {
             case .failed, .cancelled:
                 state.idleTimeoutWork?.cancel()
+                self.broadcastHub.removeSubscriber(id: ObjectIdentifier(conn))
                 self.untrackConnection(conn)
             default:
                 break
@@ -228,7 +529,12 @@ final class LocalServer: ObservableObject {
 
             if let h = state.parsedHeader {
                 if h.isChunked {
-                    switch Self.tryDecodeChunkedBody(from: state.buffer, startOffset: h.bodyStartOffset) {
+                    let decoder = state.chunkDecoder ?? {
+                        let d = IncrementalChunkedDecoder(startOffset: h.bodyStartOffset)
+                        state.chunkDecoder = d
+                        return d
+                    }()
+                    switch decoder.advance(in: state.buffer) {
                     case .complete(let decodedBody):
                         state.idleTimeoutWork?.cancel()
                         let isLoopback = Self.isLoopbackConnection(connection)
@@ -297,57 +603,6 @@ final class LocalServer: ObservableObject {
         case incomplete
         case complete(Data)
         case invalid
-    }
-
-    private static func tryDecodeChunkedBody(from buffer: Data, startOffset: Int) -> ChunkDecodeStatus {
-        var cursor = startOffset
-        let end = buffer.count
-        let crlf = Data("\r\n".utf8)
-        let doubleCrlf = Data("\r\n\r\n".utf8)
-        let maxBodyBytes = 16 * 1024 * 1024
-        var out = Data()
-
-        while cursor < end {
-            guard let lineRange = buffer.range(of: crlf, options: [], in: cursor..<end) else {
-                return (end - cursor > 1024) ? .invalid : .incomplete
-            }
-            let sizeLineData = buffer[cursor..<lineRange.lowerBound]
-            guard sizeLineData.count <= 256,
-                  let sizeLine = String(data: sizeLineData, encoding: .ascii) else {
-                return .invalid
-            }
-            let hexPart = sizeLine.split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
-            guard !hexPart.isEmpty,
-                  hexPart.count <= 8,
-                  let chunkSize = Int(hexPart, radix: 16),
-                  chunkSize >= 0,
-                  chunkSize <= maxBodyBytes,
-                  out.count + chunkSize <= maxBodyBytes else {
-                return .invalid
-            }
-            cursor = lineRange.upperBound
-            if chunkSize == 0 {
-                // 标准结尾空行 CRLF 或带可选 Trailer 后的双 CRLF
-                guard cursor + 2 <= end else { return .incomplete }
-                if buffer[cursor..<(cursor + 2)] == crlf {
-                    return .complete(out)
-                }
-                if buffer.range(of: doubleCrlf, options: [], in: cursor..<end) != nil {
-                    return .complete(out)
-                }
-                return (end - cursor > 8192) ? .invalid : .incomplete
-            }
-            guard end - cursor >= chunkSize + 2 else {
-                return .incomplete
-            }
-            out.append(buffer[cursor..<(cursor + chunkSize)])
-            cursor += chunkSize
-            if buffer[cursor..<(cursor + 2)] != crlf {
-                return .invalid
-            }
-            cursor += 2
-        }
-        return .incomplete
     }
 
     private static func parseHeadersMap(_ headerText: String) -> [String: String] {
@@ -449,8 +704,31 @@ final class LocalServer: ObservableObject {
                 connection: connection,
                 status: "200 OK",
                 contentType: "text/html; charset=utf-8",
-                body: Data(Self.studioHTML.utf8)
+                body: Self.studioHTMLData
             )
+        case ("GET", "/api/stream/mjpeg"):
+            let q = Double(query["q"] ?? "0.58") ?? 0.58
+            let fps = Int(query["fps"] ?? "10") ?? 10
+            let added = broadcastHub.addSubscriber(
+                connection: connection,
+                quality: q,
+                fps: fps,
+                onUnauthorized: { [weak self] in
+                    if let selfDrv = self?.controller.jsRuntime.driver as? SelfRunnerDriver {
+                        selfDrv.markUnauthorized()
+                    }
+                },
+                onDisconnect: { [weak self] conn in
+                    self?.ioQueue.async {
+                        self?.untrackConnection(conn)
+                    }
+                    conn.cancel()
+                }
+            )
+            if !added {
+                sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "MJPEG 实时流观众已达上限 (6)"])
+            }
+            return
         case ("GET", "/api/status"):
             let st = controller.buildStatusDictionary()
             sendJSON(connection: connection, object: st)
@@ -976,10 +1254,7 @@ final class LocalServer: ObservableObject {
         lines.append("")
         lines.append("")
         let header = lines.joined(separator: "\r\n")
-
-        var packet = Data(capacity: header.utf8.count + body.count)
-        packet.append(contentsOf: header.utf8)
-        packet.append(body)
+        let headerData = Data(header.utf8)
 
         // 20s 写完成超时兜底，彻底防止对端 TCP Zero-Window 网络黑洞导致 NWConnection 句柄永久泄漏
         let writeGuard = DispatchWorkItem { [weak self, weak connection] in
@@ -989,14 +1264,30 @@ final class LocalServer: ObservableObject {
         }
         ioQueue.asyncAfter(deadline: .now() + 20.0, execute: writeGuard)
 
-        connection.send(content: packet, completion: .contentProcessed { [weak self] _ in
-            writeGuard.cancel()
-            self?.ioQueue.async {
-                self?.untrackConnection(connection)
+        // 使用 NWConnection.batch 分段发送 header 与 body，零额外大块内存拼接拷贝
+        connection.batch {
+            if body.isEmpty {
+                connection.send(content: headerData, completion: .contentProcessed { [weak self] _ in
+                    writeGuard.cancel()
+                    self?.ioQueue.async {
+                        self?.untrackConnection(connection)
+                    }
+                    connection.cancel()
+                })
+            } else {
+                connection.send(content: headerData, completion: .idempotent)
+                connection.send(content: body, completion: .contentProcessed { [weak self] _ in
+                    writeGuard.cancel()
+                    self?.ioQueue.async {
+                        self?.untrackConnection(connection)
+                    }
+                    connection.cancel()
+                })
             }
-            connection.cancel()
-        })
+        }
     }
+
+    private static let studioHTMLData: Data = Data(studioHTML.utf8)
 
     // MARK: - 内置电脑端专业级三栏可视化 Web Studio Pro v0.5.0 (对标并超越 AScript/EasyClick: 多属性自由勾选 + 实时全屏命中高亮 + 8x放大镜多点找色 + 截小图模板库 + 区域OCR)
     private static let studioHTML = #"""
@@ -1561,6 +1852,7 @@ final class LocalServer: ObservableObject {
     let lastRecordActionTs = 0;
 
     let liveTimer = null;
+    let isMjpegLive = false;
     let scriptsList = [];
     let currentScriptId = '';
     let dragStart = null;
@@ -1622,19 +1914,28 @@ final class LocalServer: ObservableObject {
       } catch (e) {}
     }
 
-    function onScreenImgLoaded() {
+    function syncOffscreenFromImg() {
       const img = document.getElementById('screenImg');
       if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
-        offscreenCanvas.width = img.naturalWidth;
-        offscreenCanvas.height = img.naturalHeight;
-        offscreenCtx.drawImage(img, 0, 0);
-        screenPixelReady = true;
+        if (offscreenCanvas.width !== img.naturalWidth || offscreenCanvas.height !== img.naturalHeight) {
+          offscreenCanvas.width = img.naturalWidth;
+          offscreenCanvas.height = img.naturalHeight;
+        }
+        try {
+          offscreenCtx.drawImage(img, 0, 0);
+          screenPixelReady = true;
+        } catch (e) {}
       }
+    }
+
+    function onScreenImgLoaded() {
+      syncOffscreenFromImg();
       syncCanvasSize();
       if (roiRect) updateCropThumbCanvas(roiRect);
     }
 
     function sampleLocalHexAtPt(pt) {
+      if (isMjpegLive) syncOffscreenFromImg();
       if (!screenPixelReady) return '';
       const logical = getLogicalScreenSize();
       const px = Math.max(0, Math.min(offscreenCanvas.width - 1, Math.round((pt.x / logical.w) * offscreenCanvas.width)));
@@ -1644,6 +1945,7 @@ final class LocalServer: ObservableObject {
     }
 
     function renderLoupe(pt) {
+      if (isMjpegLive) syncOffscreenFromImg();
       const box = document.getElementById('loupeBox');
       if (!screenPixelReady || (interactMode !== 'color' && interactMode !== 'crop')) {
         box.style.display = 'none';
@@ -1705,6 +2007,11 @@ final class LocalServer: ObservableObject {
     function refreshScreenshotOnly() {
       return new Promise((resolve) => {
         const img = document.getElementById('screenImg');
+        isMjpegLive = false;
+        const chk = document.getElementById('chkLive');
+        if (chk && chk.checked && !liveTimer) {
+          chk.checked = false;
+        }
         img.onload = () => {
           img.removeAttribute('title');
           onScreenImgLoaded();
@@ -1748,17 +2055,39 @@ final class LocalServer: ObservableObject {
       } catch (e) {}
     }
 
+    function startPollingFallbackLive() {
+      if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+      let busy = false;
+      liveTimer = setInterval(async () => {
+        if (busy) return;
+        busy = true;
+        await refreshScreenshotOnly();
+        busy = false;
+      }, 650);
+    }
+
     function toggleLiveStream() {
       const on = document.getElementById('chkLive').checked;
       if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+      const img = document.getElementById('screenImg');
       if (on) {
-        let busy = false;
-        liveTimer = setInterval(async () => {
-          if (busy) return;
-          busy = true;
-          await refreshScreenshotOnly();
-          busy = false;
-        }, 550);
+        // 优先启用低延迟 MJPEG 实时推流（40-100ms 延迟，单路共享抓帧），断开时自动降级回轮询
+        isMjpegLive = true;
+        img.onload = () => {
+          img.removeAttribute('title');
+          onScreenImgLoaded();
+        };
+        img.onerror = () => {
+          if (!isMjpegLive) return;
+          isMjpegLive = false;
+          if (document.getElementById('chkLive').checked) {
+            startPollingFallbackLive();
+          }
+        };
+        img.src = '/api/stream/mjpeg?q=0.58&fps=10&t=' + Date.now();
+      } else {
+        isMjpegLive = false;
+        refreshScreenshotOnly();
       }
     }
 

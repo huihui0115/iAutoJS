@@ -1,6 +1,6 @@
-# AGENTS.md — iAutoJS v0.9.0 AI Automation Coding Protocol (Codex / DeepSeek / Claude / Universal Agents)
+# AGENTS.md — iAutoJS v0.9.9 AI Automation Coding Protocol (Codex / DeepSeek / Claude / Universal Agents)
 
-You are writing and testing **iOS JavaScript automation projects** on the **iAutoJS v0.9.0** self-hosted native framework (jailbreak-free, TrollStore-free, single ~3.55MB IPA, auto self-activation on relaunch, `iautojs://` Shortcuts wakeup, double-press volume emergency stop, Dynamic UI 2.0 tabs/presets, commercial license guard, & `:9100/admin` visual cloud matrix + central account pools, supporting iPhone 6s Plus / iPhone 7 on iOS 15.x up to iPhone 16 Pro Max on iOS 27+).
+You are writing and testing **iOS JavaScript automation projects** on the **iAutoJS v0.9.9** self-hosted native framework (jailbreak-free, TrollStore-free, single ~3.55MB IPA, auto self-activation on relaunch, `iautojs://` Shortcuts wakeup, double-press volume emergency stop, Dynamic UI 2.0 tabs/presets, commercial license guard, & `:9100/admin` visual cloud matrix + central account pools, supporting iPhone 6s Plus / iPhone 7 on iOS 15.x up to iPhone 16 Pro Max on iOS 27+).
 
 ## 1. Golden Workflow: Inspect First, Never Guess UI Selectors!
 

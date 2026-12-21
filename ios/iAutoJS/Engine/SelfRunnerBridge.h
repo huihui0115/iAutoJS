@@ -153,6 +153,26 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary<NSString *, id> *)autoStashPictureInPictureToRightMiddle
     NS_SWIFT_NAME(autoStashPictureInPictureToRightMiddle());
 
+/// 将 setDriverSettings 的 waitForQuiescence / snapshotTimeoutMs 真正透传至 XCAXClient_iOS 底层参数与 _setAXTimeout:
++ (void)applyAXDriverSettingsWaitForQuiescence:(BOOL)waitForQuiescence
+                             snapshotTimeoutMs:(NSInteger)timeoutMs
+    NS_SWIFT_NAME(applyAXDriverSettings(waitForQuiescence:snapshotTimeoutMs:));
+
+/// 检测指定 Bundle ID 应用是否已安装 (基于 LSApplicationWorkspace)
++ (BOOL)isApplicationInstalled:(NSString *)bundleID
+    NS_SWIFT_NAME(isApplicationInstalled(_:));
+
+/// 查询指定应用安装状态、版本号与运行态 (基于 LSApplicationProxy + 前台探测)
++ (NSDictionary<NSString *, id> *)applicationInfoForBundleID:(NSString *)bundleID
+    NS_SWIFT_NAME(applicationInfo(bundleID:));
+
+/// 主动设置设备屏幕方向 (1=竖屏, 3=左横屏, 4=右横屏)
++ (BOOL)setDeviceOrientation:(NSInteger)orientation
+    NS_SWIFT_NAME(setDeviceOrientation(_:));
+
+/// 探测设备当前是否处于锁屏/息屏状态
++ (BOOL)isDeviceScreenLocked;
+
 @end
 
 NS_ASSUME_NONNULL_END

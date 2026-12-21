@@ -8,8 +8,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "0.9.0"
-    CURRENT_PROJECT_VERSION: "28"
+    MARKETING_VERSION: "0.9.9"
+    CURRENT_PROJECT_VERSION: "29"
     SWIFT_VERSION: "5.0"
     ENABLE_BITCODE: NO
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -88,8 +88,10 @@ targets:
       - sdk: NetworkExtension.framework
       - sdk: Vision.framework
       - sdk: CoreImage.framework
+      - sdk: ImageIO.framework
       - sdk: AVFoundation.framework
       - sdk: AVKit.framework
+      - sdk: MediaPlayer.framework
       - sdk: CoreMedia.framework
       - sdk: CoreVideo.framework
       - sdk: UserNotifications.framework

@@ -223,15 +223,18 @@ final class NodeSnapshotCache {
         lock.lock()
         if let q = waitForQuiescence { defaultWaitForQuiescence = q }
         if let t = snapshotTimeoutMs, t >= 300 { defaultSnapshotTimeoutMs = min(15000, t) }
+        let appliedQ = defaultWaitForQuiescence
+        let appliedT = defaultSnapshotTimeoutMs
         let res: [String: Any] = [
             "maxDepth": defaultMaxDepth,
             "maxNodes": defaultMaxNodes,
             "maxChildren": defaultMaxChildren,
             "includeSpringBoard": defaultIncludeSpringBoard,
-            "waitForQuiescence": defaultWaitForQuiescence,
-            "snapshotTimeoutMs": defaultSnapshotTimeoutMs
+            "waitForQuiescence": appliedQ,
+            "snapshotTimeoutMs": appliedT
         ]
         lock.unlock()
+        SelfRunnerBridge.applyAXDriverSettings(waitForQuiescence: appliedQ, snapshotTimeoutMs: appliedT)
         return res
     }
 

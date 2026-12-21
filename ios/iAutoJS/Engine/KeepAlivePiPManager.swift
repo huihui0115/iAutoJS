@@ -32,9 +32,9 @@ struct PiPLayerHostRepresentable: UIViewRepresentable {
     let manager: KeepAlivePiPManager
 
     func makeUIView(context: Context) -> PiPSampleBufferView {
-        let view = PiPSampleBufferView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let view = PiPSampleBufferView(frame: CGRect(x: 0, y: 0, width: 4, height: 4))
         view.backgroundColor = .clear
-        view.alpha = 0.01
+        view.alpha = 0.05
         view.isUserInteractionEnabled = false
         manager.attachSampleBufferLayer(view.sampleBufferLayer)
         return view
@@ -96,10 +96,15 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
 
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
+    private var pipPossibleObservation: NSKeyValueObservation?
+    private var pendingAutoStartPiP: Bool = false
     private var renderTimer: DispatchSourceTimer?
     private let renderQueue = DispatchQueue(label: "com.iautojs.pip.render", qos: .utility)
     private var lastRenderedSignature: String = ""
     private var pixelBufferPool: CVPixelBufferPool?
+    private var cachedFormatDesc: CMVideoFormatDescription?
+    private var cachedFormatWidth: Int = 0
+    private var cachedFormatHeight: Int = 0
     private var stashGeneration: UInt64 = 0
 
     private static let sharedTimeFormatter: DateFormatter = {
@@ -158,17 +163,16 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         renderQueue.async { [weak self] in
             guard let self = self else { return }
             self.pixelBufferPool = nil
+            self.cachedFormatDesc = nil
+            self.cachedFormatWidth = 0
+            self.cachedFormatHeight = 0
             self.lastRenderedSignature = ""
-            if let layer = self.displayLayer, !self.isPiPActive {
-                DispatchQueue.main.async {
-                    layer.flush()
-                }
-            }
         }
     }
 
     deinit {
         volumeObservation?.invalidate()
+        pipPossibleObservation?.invalidate()
         stopRenderLoop()
         audioWatchdogTimer?.cancel()
         endTransientBackgroundShield()
@@ -396,10 +400,15 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     }
 
     @objc private func handleMediaServicesReset(_ notification: Notification) {
-        guard isAudioWanted else { return }
-        LogStore.shared.warn("检测到系统 mediaserverd 重置，正在自动重建后台保活音频通道...")
-        audioQueue.async { [weak self] in
-            self?.startSilentAudioOnAudioQueue(rebuildPlayer: true)
+        LogStore.shared.warn("检测到系统 mediaserverd 重置，正在自动重建后台保活音频通道与画中画管线...")
+        if isAudioWanted {
+            audioQueue.async { [weak self] in
+                self?.startSilentAudioOnAudioQueue(rebuildPlayer: true)
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let layer = self.displayLayer else { return }
+            self.rebuildDisplayLayerPipelineOnMain(layer)
         }
     }
 
@@ -596,7 +605,11 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         guard displayLayer !== layer else { return }
         displayLayer = layer
         layer.videoGravity = .resizeAspect
+        rebuildDisplayLayerPipelineOnMain(layer)
+    }
 
+    /// 配置或重建 AVSampleBufferDisplayLayer 的时间基、首帧与 AVPictureInPictureController（支持 mediaserverd 重置自愈）
+    private func rebuildDisplayLayerPipelineOnMain(_ layer: AVSampleBufferDisplayLayer) {
         var timebase: CMTimebase?
         CMTimebaseCreateWithSourceClock(
             allocator: kCFAllocatorDefault,
@@ -609,16 +622,19 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             layer.controlTimebase = tb
         }
 
-        // 仅送入单张首帧以就绪 ContentSource，不启动后台循环定时器（彻底消除 39MB/min 空转显存抖动！）
-        enqueueCurrentFrame(force: true)
-
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        audioQueue.async { [weak self] in
-            _ = self?.configureAudioSession()
-        }
+        // 启动 PiP 管线前先同步配置音频会话并确保保活开启，消除音频未就绪导致的启动失败
+        _ = configureAudioSession()
         if autoStartPiPOnBackground && !isBackgroundAudioActive {
             setBackgroundAudioEnabled(true)
         }
+
+        // 先同步送入首帧再构造 PiP 控制器，保证 AVSampleBufferDisplayLayer 处于有效帧就绪态
+        enqueueCurrentFrameSyncOnMain(force: true)
+
+        pipPossibleObservation?.invalidate()
+        pipPossibleObservation = nil
+        pipController?.delegate = nil
 
         let source = AVPictureInPictureController.ContentSource(
             sampleBufferDisplayLayer: layer,
@@ -630,10 +646,25 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         ctrl.requiresLinearPlayback = true
         self.pipController = ctrl
 
-        // 延迟补送第 2 帧采样以激活 AVPictureInPictureController.isPictureInPicturePossible 就绪态
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        // 监听 isPictureInPicturePossible KVO：就绪瞬间若有待启动请求则自动拉起，杜绝未就绪强调报错
+        pipPossibleObservation = ctrl.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] observedCtrl, _ in
             guard let self = self else { return }
-            self.enqueueCurrentFrame(force: true)
+            DispatchQueue.main.async {
+                guard observedCtrl.isPictureInPicturePossible,
+                      self.pendingAutoStartPiP,
+                      !observedCtrl.isPictureInPictureActive else { return }
+                self.pendingAutoStartPiP = false
+                _ = self.configureAudioSession()
+                self.enqueueCurrentFrameSyncOnMain(force: true)
+                observedCtrl.invalidatePlaybackState()
+                observedCtrl.startPictureInPicture()
+            }
+        }
+
+        // 延迟补送第 2 帧采样以推进 AVPictureInPictureController.isPictureInPicturePossible 就绪态
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
+            guard let self = self else { return }
+            self.enqueueCurrentFrameSyncOnMain(force: true)
             self.pipController?.invalidatePlaybackState()
         }
     }
@@ -641,19 +672,26 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     /// 预热画中画流并在驱动就绪或脚本启动前确保自动悬浮窗处于随时弹出状态
     func armAndTryAutoStartPiP(tryImmediateStart: Bool = true) {
         guard autoStartPiPOnBackground else { return }
-        audioQueue.async { [weak self] in
-            _ = self?.configureAudioSession()
-        }
         if !isBackgroundAudioActive {
             setBackgroundAudioEnabled(true)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let ctrl = self.pipController else { return }
+            _ = self.configureAudioSession()
             ctrl.canStartPictureInPictureAutomaticallyFromInline = self.autoStartPiPOnBackground
-            self.enqueueCurrentFrame(force: true)
+            self.enqueueCurrentFrameSyncOnMain(force: true)
             ctrl.invalidatePlaybackState()
-            if tryImmediateStart && !ctrl.isPictureInPictureActive && ctrl.isPictureInPicturePossible {
-                ctrl.startPictureInPicture()
+            if tryImmediateStart && !ctrl.isPictureInPictureActive {
+                if ctrl.isPictureInPicturePossible {
+                    self.pendingAutoStartPiP = false
+                    ctrl.startPictureInPicture()
+                } else {
+                    // 等待 KVO isPictureInPicturePossible 变为 true 时自动启动（1.5s 内有效）
+                    self.pendingAutoStartPiP = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        self?.pendingAutoStartPiP = false
+                    }
+                }
             }
         }
     }
@@ -705,23 +743,44 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     }
 
     func togglePiP() {
-        guard let ctrl = pipController else {
-            LogStore.shared.warn("当前设备或窗口尚未就绪画中画控制器")
-            return
-        }
-        audioQueue.async { [weak self] in
-            _ = self?.configureAudioSession()
-        }
-        if !isBackgroundAudioActive {
-            setBackgroundAudioEnabled(true)
-        }
-        ctrl.canStartPictureInPictureAutomaticallyFromInline = autoStartPiPOnBackground
-        enqueueCurrentFrame(force: true)
-
-        if ctrl.isPictureInPictureActive {
-            ctrl.stopPictureInPicture()
-        } else {
-            ctrl.startPictureInPicture()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let ctrl = self.pipController else {
+                LogStore.shared.warn("当前设备或窗口尚未就绪画中画控制器")
+                return
+            }
+            if ctrl.isPictureInPictureActive {
+                self.pendingAutoStartPiP = false
+                ctrl.stopPictureInPicture()
+                return
+            }
+            _ = self.configureAudioSession()
+            if !self.isBackgroundAudioActive {
+                self.setBackgroundAudioEnabled(true)
+            }
+            ctrl.canStartPictureInPictureAutomaticallyFromInline = self.autoStartPiPOnBackground
+            self.enqueueCurrentFrameSyncOnMain(force: true)
+            ctrl.invalidatePlaybackState()
+            if ctrl.isPictureInPicturePossible {
+                self.pendingAutoStartPiP = false
+                ctrl.startPictureInPicture()
+            } else {
+                self.pendingAutoStartPiP = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self = self, let c = self.pipController, self.pendingAutoStartPiP else { return }
+                    self.enqueueCurrentFrameSyncOnMain(force: true)
+                    c.invalidatePlaybackState()
+                    if c.isPictureInPicturePossible && !c.isPictureInPictureActive {
+                        self.pendingAutoStartPiP = false
+                        c.startPictureInPicture()
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    if self?.pendingAutoStartPiP == true {
+                        self?.pendingAutoStartPiP = false
+                        LogStore.shared.warn("画中画尚未进入系统可弹出状态（请确认 iOS 设置 → 通用 → 画中画 已开启）")
+                    }
+                }
+            }
         }
     }
 
@@ -747,11 +806,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         renderQueue.async { [weak self] in
             self?.pixelBufferPool = nil
             self?.lastRenderedSignature = ""
-            if let layer = self?.displayLayer {
-                DispatchQueue.main.async {
-                    layer.flush()
-                }
-            }
+            // 注意：不再调用 layer.flush() 清空最后一帧，保留就绪帧确保下次随时秒启画中画
         }
     }
 
@@ -759,6 +814,19 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         renderQueue.async { [weak self] in
             self?.renderAndEnqueueOnQueue(force: force)
         }
+    }
+
+    /// 同步生成并立即在主线程入队一帧画面（消除 startPictureInPicture 前两跳异步送帧竞态）
+    private func enqueueCurrentFrameSyncOnMain(force: Bool) {
+        guard let layer = displayLayer else { return }
+        let sampleBuffer: CMSampleBuffer? = renderQueue.sync {
+            self.buildSampleBufferOnRenderQueue(force: force)
+        }
+        guard let sb = sampleBuffer else { return }
+        if layer.status == .failed {
+            layer.flush()
+        }
+        layer.enqueue(sb)
     }
 
     private func obtainReusablePixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
@@ -785,8 +853,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         return nil
     }
 
-    private func renderAndEnqueueOnQueue(force: Bool) {
-        guard let layer = displayLayer else { return }
+    private func buildSampleBufferOnRenderQueue(force: Bool) -> CMSampleBuffer? {
         let width = 440
         let height = 160
 
@@ -802,11 +869,11 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         let sig = "\(running)|\(banner)|\(lastSeq)|\(timeStr)"
 
         if !force && sig == lastRenderedSignature {
-            return
+            return nil
         }
         lastRenderedSignature = sig
 
-        autoreleasepool {
+        return autoreleasepool {
             guard let pixelBuffer = Self.drawDashboardPixelBuffer(
                 reusableBuffer: obtainReusablePixelBuffer(width: width, height: height),
                 width: width,
@@ -815,17 +882,24 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
                 banner: banner,
                 timeStr: timeStr,
                 logs: recentLogs
-            ),
-            let sampleBuffer = Self.makeSampleBuffer(from: pixelBuffer) else {
-                return
+            ) else {
+                return nil
             }
+            return makeSampleBufferOnRenderQueue(from: pixelBuffer, width: width, height: height)
+        }
+    }
 
-            DispatchQueue.main.async {
-                if layer.status == .failed || !running {
-                    layer.flush()
-                }
-                layer.enqueue(sampleBuffer)
+    private func renderAndEnqueueOnQueue(force: Bool) {
+        guard let layer = displayLayer,
+              let sampleBuffer = buildSampleBufferOnRenderQueue(force: force) else {
+            return
+        }
+        DispatchQueue.main.async {
+            // 仅当层处于失败态时才 flush，严禁在待命态每帧清空缓冲队列导致 PiP 启动失败！
+            if layer.status == .failed {
+                layer.flush()
             }
+            layer.enqueue(sampleBuffer)
         }
     }
 
@@ -967,14 +1041,24 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         return pb
     }
 
-    private static func makeSampleBuffer(from pixelBuffer: CVPixelBuffer) -> CMSampleBuffer? {
-        var formatDesc: CMVideoFormatDescription?
-        let fmtStatus = CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pixelBuffer,
-            formatDescriptionOut: &formatDesc
-        )
-        guard fmtStatus == noErr, let desc = formatDesc else { return nil }
+    /// 复用 CMVideoFormatDescription（仅在尺寸变化或内存清理后重建，消除高频渲染分配开销）
+    private func makeSampleBufferOnRenderQueue(from pixelBuffer: CVPixelBuffer, width: Int, height: Int) -> CMSampleBuffer? {
+        let desc: CMVideoFormatDescription
+        if let cached = cachedFormatDesc, cachedFormatWidth == width, cachedFormatHeight == height {
+            desc = cached
+        } else {
+            var formatDesc: CMVideoFormatDescription?
+            let fmtStatus = CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescriptionOut: &formatDesc
+            )
+            guard fmtStatus == noErr, let created = formatDesc else { return nil }
+            cachedFormatDesc = created
+            cachedFormatWidth = width
+            cachedFormatHeight = height
+            desc = created
+        }
 
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         var timing = CMSampleTimingInfo(

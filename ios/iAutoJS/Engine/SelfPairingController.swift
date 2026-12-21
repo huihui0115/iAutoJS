@@ -77,10 +77,41 @@ final class RemotedBonjourResolver: NSObject, NetServiceBrowserDelegate, NetServ
     private var browsers: [NetServiceBrowser] = []
     private var resolvingServices: [NetService] = []
     private var nwAuthTriggerBrowser: NWBrowser?
+    private var timeoutWorkItem: DispatchWorkItem?
     private var localIPSet: Set<String> = []
     private var fallbackCandidate: Endpoint?
     private var finishBlock: ((Endpoint?) -> Void)?
     private var finished = false
+
+    deinit {
+        timeoutWorkItem?.cancel()
+        nwAuthTriggerBrowser?.cancel()
+        for b in browsers {
+            b.delegate = nil
+            b.stop()
+        }
+        for s in resolvingServices {
+            s.delegate = nil
+            s.stop()
+        }
+    }
+
+    private func stopActiveBrowsersOnMain() {
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        nwAuthTriggerBrowser?.cancel()
+        nwAuthTriggerBrowser = nil
+        for b in browsers {
+            b.delegate = nil
+            b.stop()
+        }
+        for s in resolvingServices {
+            s.delegate = nil
+            s.stop()
+        }
+        browsers.removeAll()
+        resolvingServices.removeAll()
+    }
 
     func discover(preferLocalIPv4: String, timeout: TimeInterval = 4.5, completion: @escaping (Endpoint?) -> Void) {
         let ifaceInfo = SelfRunnerBridge.localNetworkInterfaceAddresses()
@@ -91,12 +122,12 @@ final class RemotedBonjourResolver: NSObject, NetServiceBrowserDelegate, NetServ
         }
 
         DispatchQueue.main.async {
+            // 先彻底停止上一轮残留的 NetServiceBrowser / NWBrowser 与超时定时器，避免 mDNS 句柄泄漏
+            self.stopActiveBrowsersOnMain()
             self.finished = false
             self.localIPSet = ipSet
             self.fallbackCandidate = nil
             self.finishBlock = completion
-            self.browsers.removeAll()
-            self.resolvingServices.removeAll()
 
             // 同时启动现代 NWBrowser，确保首次未点过 6 位码（由电脑直接导入凭证）的用户在冷启动时 100% 触发 iOS『允许本地网络』授权弹窗
             let nwParams = NWParameters.tcp
@@ -113,10 +144,12 @@ final class RemotedBonjourResolver: NSObject, NetServiceBrowserDelegate, NetServ
                 self.browsers.append(b)
             }
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            let work = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
                 self.complete(with: self.fallbackCandidate)
             }
+            self.timeoutWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
         }
     }
 
@@ -198,12 +231,7 @@ final class RemotedBonjourResolver: NSObject, NetServiceBrowserDelegate, NetServ
     private func complete(with endpoint: Endpoint?) {
         guard !finished else { return }
         finished = true
-        nwAuthTriggerBrowser?.cancel()
-        nwAuthTriggerBrowser = nil
-        for b in browsers { b.stop() }
-        for s in resolvingServices { s.stop() }
-        browsers.removeAll()
-        resolvingServices.removeAll()
+        stopActiveBrowsersOnMain()
         let cb = finishBlock
         finishBlock = nil
         cb?(endpoint)

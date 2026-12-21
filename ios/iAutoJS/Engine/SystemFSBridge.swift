@@ -4,12 +4,161 @@
 //  零死锁剪贴板、系统相册导入 + 历史自动化素材精准清理 (cleanAlbum 防 16G/32G 苹果7爆存储)、RFC6238 2FA TOTP、Base64 二进制模板读写
 //
 
+import AVFoundation
 import AudioToolbox
 import CommonCrypto
 import Foundation
 import JavaScriptCore
+import MediaPlayer
+import Network
 import Photos
 import UIKit
+
+/// 轻量网络状态缓存器（单一 NWPathMonitor 后台监听，毫秒级无阻塞读取 wifi/cellular/wired/none）
+private final class NetworkPathCache {
+    static let shared = NetworkPathCache()
+
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "com.iautojs.netpath", qos: .utility)
+    private let lock = NSLock()
+    private var currentType: String = "unknown"
+    private var started = false
+
+    private init() {
+        startIfNeeded()
+    }
+
+    func startIfNeeded() {
+        lock.lock()
+        if started {
+            lock.unlock()
+            return
+        }
+        started = true
+        lock.unlock()
+
+        monitor.pathUpdateHandler = { [weak self] path in
+            let next: String
+            if path.status != .satisfied {
+                next = "none"
+            } else if path.usesInterfaceType(.wifi) {
+                next = "wifi"
+            } else if path.usesInterfaceType(.cellular) {
+                next = "cellular"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                next = "wired"
+            } else {
+                next = "other"
+            }
+            self?.lock.lock()
+            self?.currentType = next
+            self?.lock.unlock()
+        }
+        monitor.start(queue: queue)
+    }
+
+    func networkType() -> String {
+        startIfNeeded()
+        lock.lock()
+        let t = currentType
+        lock.unlock()
+        if t != "unknown" {
+            return t
+        }
+        // 首次启动后最多等待 120ms 给 NWPathMonitor 首回调
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.12
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.015)
+            lock.lock()
+            let cur = currentType
+            lock.unlock()
+            if cur != "unknown" { return cur }
+        }
+        return "unknown"
+    }
+}
+
+/// 隐藏 MPVolumeView 复用器（主线程安全读写系统媒体音量，无界面残留）
+private final class SystemVolumeHelper {
+    static let shared = SystemVolumeHelper()
+    private var volumeView: MPVolumeView?
+
+    private func ensureSliderOnMain() -> UISlider? {
+        if volumeView == nil {
+            let v = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
+            v.isHidden = false
+            v.alpha = 0.01
+            volumeView = v
+        }
+        if let v = volumeView, v.superview == nil {
+            let scene = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first
+            if let win = scene?.windows.first(where: { $0.isKeyWindow }) ?? scene?.windows.first {
+                win.addSubview(v)
+            }
+        }
+        return volumeView?.subviews.compactMap { $0 as? UISlider }.first
+    }
+
+    func setVolume(_ value: Float) -> Bool {
+        let clamped = min(max(value, 0.0), 1.0)
+        if Thread.isMainThread {
+            guard let slider = ensureSliderOnMain() else { return false }
+            slider.value = clamped
+            slider.sendActions(for: .valueChanged)
+            return true
+        }
+        var ok = false
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            if let slider = self.ensureSliderOnMain() {
+                slider.value = clamped
+                slider.sendActions(for: .valueChanged)
+                ok = true
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 1.5)
+        return ok
+    }
+}
+
+/// 轻量音频提示播放器（支持播放沙盒音效或系统提示音，随时可 stopSound 中断）
+private final class SoundAlertPlayer {
+    static let shared = SoundAlertPlayer()
+    private let lock = NSLock()
+    private var player: AVAudioPlayer?
+
+    func play(url: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        player?.stop()
+        player = nil
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, options: [.mixWithOthers])
+            try? session.setActive(true)
+            let p = try AVAudioPlayer(contentsOf: url)
+            p.prepareToPlay()
+            let started = p.play()
+            if started {
+                player = p
+            }
+            return started
+        } catch {
+            LogStore.shared.warn("playSound 播放失败: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        player?.stop()
+        player = nil
+        lock.unlock()
+    }
+}
 
 // MARK: - 1. 原生系统工具桥接 (sys)
 
@@ -20,17 +169,27 @@ import UIKit
     func saveToAlbum(_ source: String) -> Bool
     func saveImageToAlbum(_ source: String) -> Bool
     func saveVideoToAlbum() -> Bool
+    func downloadAndSaveToAlbum() -> [String: Any]
     func cleanAlbum() -> Int
     func clearAllPhotos() -> Int
     func modifyFileMD5(_ path: String) -> String
     func totp(_ secret: String) -> String
     func totpRemaining() -> Int
+    func getVolume() -> Double
+    func setVolume(_ value: Double) -> Bool
+    func getNetworkType() -> String
+    func isLocked() -> Bool
+    func setOrientation(_ mode: String) -> Bool
+    func playSound(_ path: String) -> Bool
+    func stopSound()
+    func pinyin() -> String
 }
 
 @objc final class JSSystemBridge: NSObject, JSSystemExport {
     private static let albumTrackerLock = NSLock()
     private static let albumRecordRelPath = ".iauto_album_assets.json"
     var isCancelledCheck: (() -> Bool)?
+    var onSuppressVolumeStop: ((Double) -> Void)?
 
     private static func inferExtension(fromMimeType mime: String?, fallback: String) -> String {
         guard let m = mime?.lowercased() else { return fallback }
@@ -181,6 +340,185 @@ import UIKit
             ? max(10, Int(args[1].toInt32()))
             : 90
         return saveMediaToAlbumInternal(source: src, forceKind: "video", timeoutSec: timeoutSec, allowActivePackageImages: true)
+    }
+
+    /// 流式下载远程图片/视频 → 可选改 MD5 去重 → 写入系统相册 → 自动清理临时文件一条龙
+    /// JS 调用: sys.downloadAndSaveToAlbum(url, opts?)
+    func downloadAndSaveToAlbum() -> [String: Any] {
+        if isCancelledCheck?() == true {
+            return ["ok": false, "error": "cancelled"]
+        }
+        let args = (JSContext.currentArguments() as? [JSValue]) ?? []
+        guard let first = args.first, !first.isUndefined, !first.isNull,
+              let urlStr = first.toString()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let remoteURL = URL(string: urlStr),
+              (urlStr.lowercased().hasPrefix("http://") || urlStr.lowercased().hasPrefix("https://")) else {
+            return ["ok": false, "error": "无效的远程媒体 URL"]
+        }
+
+        var shouldModifyMD5 = true
+        var forceKind: String?
+        var timeoutSec = 90
+        var customHeaders: [String: String] = [:]
+        if args.count >= 2 && args[1].isObject, let optDict = args[1].toDictionary() {
+            if let m = optDict["modifyMD5"] as? Bool { shouldModifyMD5 = m }
+            if let k = optDict["kind"] as? String {
+                let lk = k.lowercased()
+                if lk == "video" || lk == "image" { forceKind = lk }
+            }
+            if let t = (optDict["timeoutSec"] as? NSNumber)?.intValue {
+                timeoutSec = max(10, min(600, t))
+            } else if let tMs = (optDict["timeoutMs"] as? NSNumber)?.intValue {
+                timeoutSec = max(10, min(600, tMs / 1000))
+            }
+            if let hdrs = optDict["headers"] as? [AnyHashable: Any] {
+                for (k, v) in hdrs where !(v is NSNull) {
+                    customHeaders[String(describing: k)] = String(describing: v)
+                }
+            }
+        }
+
+        // 1. 确认相册权限
+        let authSem = DispatchSemaphore(value: 0)
+        var authorized = false
+        if #available(iOS 14, *) {
+            PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
+                authorized = (status == .authorized || status == .limited)
+                authSem.signal()
+            }
+        } else {
+            PHPhotoLibrary.requestAuthorization { status in
+                authorized = (status == .authorized)
+                authSem.signal()
+            }
+        }
+        _ = authSem.wait(timeout: .now() + 15.0)
+        guard authorized else {
+            return ["ok": false, "error": "未获得系统相册权限"]
+        }
+
+        // 2. 流式下载至临时目录
+        var req = URLRequest(url: remoteURL, timeoutInterval: Double(timeoutSec))
+        for (k, v) in customHeaders {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let dlSem = DispatchSemaphore(value: 0)
+        let dlLock = NSLock()
+        var downloadedURL: URL?
+        var dlErr: String?
+        let defaultExt = (forceKind == "image") ? "jpg" : "mp4"
+        let rawUrlExt = remoteURL.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let task = URLSession.shared.downloadTask(with: req) { tmpURL, resp, err in
+            defer { dlSem.signal() }
+            if let err = err {
+                dlLock.lock(); dlErr = err.localizedDescription; dlLock.unlock()
+                return
+            }
+            if let httpResp = resp as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+                dlLock.lock(); dlErr = "HTTP \(httpResp.statusCode)"; dlLock.unlock()
+                return
+            }
+            guard let tmpURL = tmpURL else {
+                dlLock.lock(); dlErr = "下载响应为空"; dlLock.unlock()
+                return
+            }
+            let mime = (resp as? HTTPURLResponse)?.mimeType ?? resp?.mimeType
+            let finalExt = rawUrlExt.isEmpty ? Self.inferExtension(fromMimeType: mime, fallback: defaultExt) : rawUrlExt
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("iauto_\(UUID().uuidString).\(finalExt)")
+            do {
+                try FileManager.default.moveItem(at: tmpURL, to: dest)
+                dlLock.lock(); downloadedURL = dest; dlLock.unlock()
+            } catch {
+                dlLock.lock(); dlErr = error.localizedDescription; dlLock.unlock()
+            }
+        }
+        task.resume()
+
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(timeoutSec)
+        var finished = false
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if isCancelledCheck?() == true {
+                task.cancel()
+                return ["ok": false, "error": "cancelled"]
+            }
+            if dlSem.wait(timeout: .now() + 0.08) == .success {
+                finished = true
+                break
+            }
+        }
+        if !finished { task.cancel() }
+
+        dlLock.lock()
+        let localFile = downloadedURL
+        let finalDlErr = dlErr
+        dlLock.unlock()
+        guard let fileURL = localFile else {
+            return ["ok": false, "error": finalDlErr ?? (finished ? "下载失败" : "下载超时")]
+        }
+        defer {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+
+        // 3. 可选安全改 MD5 去重（MP4/MOV 写标准 16B free atom，其余格式追加 8B 随机盐）
+        let extLower = fileURL.pathExtension.lowercased()
+        let isVideo = (forceKind != nil) ? (forceKind == "video") : ["mp4", "mov", "m4v"].contains(extLower)
+        var newMD5 = ""
+        if shouldModifyMD5 {
+            do {
+                var randomSalt = [UInt8](repeating: 0, count: 8)
+                for i in 0..<8 { randomSalt[i] = UInt8.random(in: 0...255) }
+                let tailBytes: Data
+                if isVideo {
+                    var box: [UInt8] = [0x00, 0x00, 0x00, 0x10, 0x66, 0x72, 0x65, 0x65]
+                    box.append(contentsOf: randomSalt)
+                    tailBytes = Data(box)
+                } else {
+                    tailBytes = Data(randomSalt)
+                }
+                let handle = try FileHandle(forWritingTo: fileURL)
+                try handle.seekToEnd()
+                try handle.write(contentsOf: tailBytes)
+                try handle.close()
+                newMD5 = (try? JSCryptoBridge.streamingMD5Hex(of: fileURL)) ?? ""
+            } catch {
+                LogStore.shared.warn("downloadAndSaveToAlbum 修改 MD5 失败，将继续按原文件入相册: \(error.localizedDescription)")
+            }
+        } else {
+            newMD5 = (try? JSCryptoBridge.streamingMD5Hex(of: fileURL)) ?? ""
+        }
+        let fileBytes = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size]) as? NSNumber)?.intValue ?? 0
+
+        // 4. 写入 PHPhotoLibrary 并登记资产 ID 供 cleanAlbum 精准清理
+        let saveSem = DispatchSemaphore(value: 0)
+        var saveOk = false
+        var saveErr: String?
+        var createdLocalId: String?
+        PHPhotoLibrary.shared().performChanges({
+            let req = isVideo
+                ? PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+                : PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileURL)
+            createdLocalId = req?.placeholderForCreatedAsset?.localIdentifier
+        }, completionHandler: { ok, err in
+            saveOk = ok
+            saveErr = err?.localizedDescription
+            saveSem.signal()
+        })
+        _ = saveSem.wait(timeout: .now() + 25.0)
+        if saveOk, let assetId = createdLocalId, !assetId.isEmpty {
+            Self.recordImportedAssetId(assetId)
+        }
+        var out: [String: Any] = [
+            "ok": saveOk,
+            "isVideo": isVideo,
+            "bytes": fileBytes,
+            "md5": newMD5,
+            "md5Modified": shouldModifyMD5
+        ]
+        if let err = saveErr, !saveOk {
+            out["error"] = err
+        }
+        return out
     }
 
     private func saveMediaToAlbumInternal(
@@ -584,6 +922,103 @@ import UIKit
         return 30 - (now % 30)
     }
 
+    /// 读取当前系统媒体输出音量 (0.0 ~ 1.0)
+    func getVolume() -> Double {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setActive(true)
+        let vol = Double(session.outputVolume)
+        return (vol * 1000.0).rounded() / 1000.0
+    }
+
+    /// 精确设置系统媒体音量 (0.0 ~ 1.0)，自动抑制音量键急停误触
+    func setVolume(_ value: Double) -> Bool {
+        if isCancelledCheck?() == true { return false }
+        let clamped = min(max(value.isFinite ? value : 0.0, 0.0), 1.0)
+        onSuppressVolumeStop?(1.8)
+        return SystemVolumeHelper.shared.setVolume(Float(clamped))
+    }
+
+    /// 读取当前网络连接类型 ("wifi" | "cellular" | "wired" | "other" | "none")
+    func getNetworkType() -> String {
+        NetworkPathCache.shared.networkType()
+    }
+
+    /// 检测屏幕当前是否处于锁屏状态
+    func isLocked() -> Bool {
+        SelfRunnerBridge.isDeviceScreenLocked()
+    }
+
+    /// 主动设置前台屏幕方向 ("portrait" | "portraitUpsideDown" | "landscape" | "landscapeLeft" | "landscapeRight" 或数字 1~4)
+    func setOrientation(_ mode: String) -> Bool {
+        if isCancelledCheck?() == true { return false }
+        let clean = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let code: Int
+        switch clean {
+        case "1", "portrait", "vertical", "v":
+            code = 1
+        case "2", "portraitupsidedown", "upsidedown":
+            code = 2
+        case "3", "landscape", "landscapeleft", "left", "h", "horizontal":
+            code = 3
+        case "4", "landscaperight", "right":
+            code = 4
+        default:
+            if let num = Int(clean), (1...4).contains(num) {
+                code = num
+            } else {
+                LogStore.shared.warn("setOrientation 不支持的方向参数: \(mode)")
+                return false
+            }
+        }
+        return SelfRunnerBridge.setDeviceOrientation(code)
+    }
+
+    /// 播放提示音（支持 "beep" / "alert" / "system:<id>" 或 Documents/data 下的 mp3/wav/m4a/caf 文件）
+    func playSound(_ path: String) -> Bool {
+        if isCancelledCheck?() == true { return false }
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if trimmed.isEmpty || lower == "beep" || lower == "default" {
+            AudioServicesPlaySystemSound(1057)
+            return true
+        }
+        if lower == "alert" || lower == "alarm" {
+            AudioServicesPlaySystemSound(1005)
+            return true
+        }
+        if lower.hasPrefix("system:"), let sid = UInt32(trimmed.dropFirst(7)) {
+            AudioServicesPlaySystemSound(SystemSoundID(sid))
+            return true
+        }
+        guard let url = JSFileSystemBridge.resolveSafeDataURL(trimmed),
+              FileManager.default.fileExists(atPath: url.path) else {
+            LogStore.shared.warn("playSound 未找到音频文件: \(trimmed)")
+            return false
+        }
+        return SoundAlertPlayer.shared.play(url: url)
+    }
+
+    /// 立即停止正在播放的提示音
+    func stopSound() {
+        SoundAlertPlayer.shared.stop()
+    }
+
+    /// 原生汉字转拼音（基于 CFStringTransform，0 体积依赖；JS 调用: sys.pinyin(text, withTone?)）
+    func pinyin() -> String {
+        let args = (JSContext.currentArguments() as? [JSValue]) ?? []
+        guard let first = args.first, !first.isUndefined, !first.isNull,
+              let text = first.toString(), !text.isEmpty else {
+            return ""
+        }
+        let withTone = (args.count >= 2 && !args[1].isUndefined && !args[1].isNull) ? args[1].toBool() : false
+        let mutable = NSMutableString(string: text) as CFMutableString
+        CFStringTransform(mutable, nil, kCFStringTransformToLatin, false)
+        if !withTone {
+            CFStringTransform(mutable, nil, kCFStringTransformStripDiacritics, false)
+        }
+        return mutable as String
+    }
+
     private static func base32Decode(_ input: String) -> Data? {
         let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
         var lookup: [Character: UInt32] = [:]
@@ -889,11 +1324,14 @@ import UIKit
     }
 }
 
-// MARK: - 3. 原生加密哈希与编码桥接 (crypto: MD5 / SHA256 / HMAC-SHA256 / Base64)
+// MARK: - 3. 原生加密哈希与编码桥接 (crypto: MD5 / SHA1 / SHA256 / SHA512 / HMAC-SHA256 / Base64)
 
 @objc protocol JSCryptoExport: JSExport {
     func md5(_ text: String) -> String
+    func sha1(_ text: String) -> String
     func sha256(_ text: String) -> String
+    func sha512(_ text: String) -> String
+    func hash() -> String
     func hmacSHA256() -> String
     func base64Encode(_ text: String) -> String
     func base64Decode(_ b64: String) -> String
@@ -941,6 +1379,15 @@ import UIKit
         Self.md5Hex(of: Data(text.utf8))
     }
 
+    func sha1(_ text: String) -> String {
+        let data = Data(text.utf8)
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
+        data.withUnsafeBytes { ptr in
+            _ = CC_SHA1(ptr.baseAddress, CC_LONG(data.count), &digest)
+        }
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     func sha256(_ text: String) -> String {
         let data = Data(text.utf8)
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
@@ -948,6 +1395,44 @@ import UIKit
             _ = CC_SHA256(ptr.baseAddress, CC_LONG(data.count), &digest)
         }
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func sha512(_ text: String) -> String {
+        let data = Data(text.utf8)
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA512_DIGEST_LENGTH))
+        data.withUnsafeBytes { ptr in
+            _ = CC_SHA512(ptr.baseAddress, CC_LONG(data.count), &digest)
+        }
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 通用哈希函数: crypto.hash(alg, text)，支持 md5 / sha1 / sha256 / sha384 / sha512
+    func hash() -> String {
+        let args = (JSContext.currentArguments() as? [JSValue]) ?? []
+        guard args.count >= 2 else { return "" }
+        let alg = (args[0].toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "-", with: "")
+        let text = args[1].toString() ?? ""
+        switch alg {
+        case "md5":
+            return md5(text)
+        case "sha1":
+            return sha1(text)
+        case "sha256":
+            return sha256(text)
+        case "sha384":
+            let data = Data(text.utf8)
+            var digest = [UInt8](repeating: 0, count: Int(CC_SHA384_DIGEST_LENGTH))
+            data.withUnsafeBytes { ptr in
+                _ = CC_SHA384(ptr.baseAddress, CC_LONG(data.count), &digest)
+            }
+            return digest.map { String(format: "%02x", $0) }.joined()
+        case "sha512":
+            return sha512(text)
+        default:
+            LogStore.shared.warn("crypto.hash 不支持的算法: \(alg)")
+            return ""
+        }
     }
 
     /// JS 调用: crypto.hmacSHA256(message, secretKey)

@@ -22,6 +22,14 @@ private enum JSArgs {
         return (v.isUndefined || v.isNull) ? nil : v
     }
 
+    /// 保留 JS 的 null 语义（仅过滤越界与 undefined），根治 storage.get/set(null) 与 http.postJSON(null) 折叠异常
+    static func rawValue(at index: Int) -> JSValue? {
+        let args = all()
+        guard index < args.count else { return nil }
+        let v = args[index]
+        return v.isUndefined ? nil : v
+    }
+
     static func string(at index: Int, default defaultValue: String = "") -> String {
         guard let v = value(at: index) else { return defaultValue }
         return v.toString() ?? defaultValue
@@ -166,6 +174,8 @@ final class JSExecutionSession {
     weak var rootSession: JSExecutionSession?
 
     private let lock = NSLock()
+    private let cancelSignal = DispatchSemaphore(value: 0)
+    private var cancelSignaled: Bool = false
     private var _cancelled: Bool = false
     private var cancelledReentryCount: Int = 0
     private var childSessions: [JSExecutionSession] = []
@@ -267,10 +277,15 @@ final class JSExecutionSession {
     func cancel() {
         lock.lock()
         _cancelled = true
+        let needSignal = !cancelSignaled
+        cancelSignaled = true
         let children = childSessions
         childSessions.removeAll()
         lock.unlock()
 
+        if needSignal {
+            cancelSignal.signal()
+        }
         for c in children {
             c.cancel()
         }
@@ -353,22 +368,36 @@ final class JSExecutionSession {
         return hitCount
     }
 
-    /// 按 50ms 分片的可中断休眠，并在等待期间通过持久化 0.8s 节流器自动触发弹窗守护 + 7x24h 长循环轻量 GC
+    /// 基于 DispatchSemaphore 的 <1ms 瞬时可中断休眠（无轮询 CPU 唤醒；有弹窗守护时按 800ms 周期检测）
     func interruptibleSleep(ms: Int, allowWatchers: Bool = true) {
         let clamped = max(0, ms)
-        var elapsed = 0
-        while elapsed < clamped && !isCancelled {
-            if allowWatchers && !isChildThread && clamped >= 80 {
+        guard clamped > 0 else {
+            _ = throwCancelledIfNeeded()
+            return
+        }
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        let targetEnd = startUptime + Double(clamped) / 1000.0
+        let watchEnabled = allowWatchers && !isChildThread && clamped >= 80 && !watcherRules.isEmpty
+
+        while !isCancelled {
+            if watchEnabled {
                 autoreleasepool {
                     _ = evaluateWatchersIfNeeded(force: false)
                 }
+                if isCancelled { break }
             }
-            if isCancelled { break }
-            let chunk = min(50, clamped - elapsed)
-            Thread.sleep(forTimeInterval: Double(chunk) / 1000.0)
-            elapsed += chunk
+            let remainingSec = targetEnd - ProcessInfo.processInfo.systemUptime
+            if remainingSec <= 0 { break }
+            let sliceSec = watchEnabled ? min(0.80, remainingSec) : remainingSec
+            let sliceNs = Int(max(1.0, (sliceSec * 1_000_000_000.0).rounded()))
+            let waitRes = cancelSignal.wait(timeout: .now() + .nanoseconds(sliceNs))
+            if waitRes == .success {
+                // 收到急停信号后立即还原许可，防止极端重入并马上退出
+                break
+            }
         }
-        accumulatedSleepMs += elapsed
+        let actualElapsedMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded()))
+        accumulatedSleepMs += actualElapsedMs
         if accumulatedSleepMs >= 30_000 {
             accumulatedSleepMs = 0
             if let ctx = JSContext.current() {
@@ -856,6 +885,8 @@ final class JSExecutionSession {
     func currentBundleId() -> String
     func currentInfo() -> [String: Any]
     func openURL(_ url: String) -> Bool
+    func isInstalled(_ bundleId: String) -> Bool
+    func info(_ bundleId: String) -> [String: Any]
 }
 
 @objc final class JSAppBridge: NSObject, JSAppExport {
@@ -881,6 +912,18 @@ final class JSExecutionSession {
     func openURL(_ url: String) -> Bool {
         guard let session = session, !session.throwCancelledIfNeeded() else { return false }
         return session.driver.openURL(url)
+    }
+    func isInstalled(_ bundleId: String) -> Bool {
+        if session?.throwCancelledIfNeeded() == true { return false }
+        let clean = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        return SelfRunnerBridge.isApplicationInstalled(clean)
+    }
+    func info(_ bundleId: String) -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return [:] }
+        let clean = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return ["installed": false, "bundleId": ""] }
+        return SelfRunnerBridge.applicationInfo(bundleID: clean)
     }
 }
 
@@ -1004,8 +1047,11 @@ final class JSExecutionSession {
 
 @objc protocol JSImagesExport: JSExport {
     func getColor() -> String
+    func getColorRGB() -> [String: Any]?
     func matchColor() -> Bool
+    func matchColors() -> Bool
     func findColor() -> [String: Double]?
+    func findAllColors() -> [[String: Any]]
     func findMultiColor() -> [String: Double]?
     func findImage() -> [String: Any]?
     func findAllImages() -> [[String: Any]]
@@ -1014,6 +1060,10 @@ final class JSExecutionSession {
     func screenshot() -> [String: Any]
     func captureFrame() -> [String: Any]
     func cropImage() -> [String: Any]
+    func compareRegionChange() -> [String: Any]
+    func waitScreenChange() -> [String: Any]
+    func getImageSize() -> [String: Any]?
+    func resizeImage() -> [String: Any]
 }
 
 @objc final class JSImagesBridge: NSObject, JSImagesExport {
@@ -1096,6 +1146,11 @@ final class JSExecutionSession {
         return VisionEngine.getColorAtPt(x: JSArgs.double(at: 0), y: JSArgs.double(at: 1))
     }
 
+    func getColorRGB() -> [String: Any]? {
+        if session?.throwCancelledIfNeeded() == true { return nil }
+        return VisionEngine.getColorRGBAtPt(x: JSArgs.double(at: 0), y: JSArgs.double(at: 1))
+    }
+
     func matchColor() -> Bool {
         if session?.throwCancelledIfNeeded() == true { return false }
         let x = JSArgs.double(at: 0)
@@ -1103,6 +1158,68 @@ final class JSExecutionSession {
         let hex = JSArgs.string(at: 2)
         let sim = JSArgs.double(at: 3, default: 0.92)
         return VisionEngine.matchColorAtPt(x: x, y: y, hex: hex, similarity: sim)
+    }
+
+    /// JS 调用: images.matchColors([[x, y, hex], ...] 或 [{x,y,color}, ...], similarity?)
+    func matchColors() -> Bool {
+        if session?.throwCancelledIfNeeded() == true { return false }
+        guard let arrVal = JSArgs.value(at: 0), arrVal.isArray, let rawArr = arrVal.toArray() else { return false }
+        var pts: [(Double, Double, String)] = []
+        pts.reserveCapacity(rawArr.count)
+        for item in rawArr {
+            if let pair = item as? [Any], pair.count >= 3,
+               let x = (pair[0] as? NSNumber)?.doubleValue,
+               let y = (pair[1] as? NSNumber)?.doubleValue {
+                pts.append((x, y, String(describing: pair[2])))
+            } else if let dict = item as? [String: Any],
+                      let x = (dict["x"] as? NSNumber)?.doubleValue,
+                      let y = (dict["y"] as? NSNumber)?.doubleValue,
+                      let hex = (dict["color"] as? String) ?? (dict["hex"] as? String) {
+                pts.append((x, y, hex))
+            }
+        }
+        guard !pts.isEmpty else { return false }
+        var sim = 0.92
+        if let opt = JSArgs.value(at: 1) {
+            if opt.isNumber {
+                let d = opt.toDouble()
+                if d.isFinite && d > 0 { sim = d }
+            } else if opt.isObject, let sv = opt.objectForKeyedSubscript("similarity"), sv.isNumber {
+                let d = sv.toDouble()
+                if d.isFinite && d > 0 { sim = d }
+            }
+        }
+        return VisionEngine.matchColorsAtPts(points: pts, similarity: sim)
+    }
+
+    /// JS 调用: images.findAllColors(hex, options?)
+    func findAllColors() -> [[String: Any]] {
+        if session?.throwCancelledIfNeeded() == true { return [] }
+        let hex = JSArgs.string(at: 0)
+        guard !hex.isEmpty else { return [] }
+        let optVal = JSArgs.value(at: 1)
+        let (region, sim, step) = parseColorOptions(from: optVal)
+        var maxResults = 50
+        var clusterRadius = 10.0
+        if let opt = optVal, opt.isObject {
+            if let lim = opt.objectForKeyedSubscript("limit"), lim.isNumber {
+                maxResults = max(1, Int(lim.toInt32()))
+            } else if let mr = opt.objectForKeyedSubscript("maxResults"), mr.isNumber {
+                maxResults = max(1, Int(mr.toInt32()))
+            }
+            if let cr = opt.objectForKeyedSubscript("clusterRadius"), cr.isNumber {
+                let d = cr.toDouble()
+                if d.isFinite && d >= 0 { clusterRadius = d }
+            }
+        }
+        return VisionEngine.findAllColors(
+            hex: hex,
+            regionPt: region,
+            similarity: sim,
+            stepPt: step,
+            maxResults: maxResults,
+            clusterRadiusPt: clusterRadius
+        )
     }
 
     func findColor() -> [String: Double]? {
@@ -1255,6 +1372,113 @@ final class JSExecutionSession {
         let savePath = JSArgs.optString(at: 5)
         return VisionEngine.cropImage(sourcePath: src, regionPt: NodeRect(x: x, y: y, width: w, height: h), saveRelPath: savePath)
     }
+
+    /// JS 调用: images.compareRegionChange(regionOrNull?, prevToken?, pixelDiffThreshold?)
+    func compareRegionChange() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["ok": false, "percent": 0.0, "changed": false, "error": "cancelled"] }
+        let region = JSArgs.rect(from: JSArgs.value(at: 0))
+        let prevToken = JSArgs.optString(at: 1)
+        let thr = JSArgs.int(at: 2, default: 18)
+        return VisionEngine.compareRegionChange(regionPt: region, prevToken: prevToken, pixelDiffThreshold: thr)
+    }
+
+    /// JS 调用: images.waitScreenChange(regionOrOpts?, timeoutMs?, minPercent?)
+    func waitScreenChange() -> [String: Any] {
+        guard let session = session, !session.throwCancelledIfNeeded() else {
+            return ["changed": false, "percent": 0.0, "costMs": 0]
+        }
+        var region: NodeRect?
+        var timeoutMs = 10_000
+        var intervalMs = 250
+        var minPercent = 1.5
+        var pixelDiffThreshold = 18
+
+        let arg0 = JSArgs.value(at: 0)
+        if let a0 = arg0 {
+            if a0.isNumber {
+                timeoutMs = max(100, Int(a0.toInt32()))
+                minPercent = max(0.1, JSArgs.double(at: 1, default: 1.5))
+            } else if a0.isArray {
+                region = JSArgs.rect(from: a0)
+                timeoutMs = max(100, JSArgs.int(at: 1, default: 10_000))
+                minPercent = max(0.1, JSArgs.double(at: 2, default: 1.5))
+            } else if a0.isObject {
+                if let rVal = a0.objectForKeyedSubscript("region"), !rVal.isUndefined, !rVal.isNull {
+                    region = JSArgs.rect(from: rVal)
+                } else {
+                    region = JSArgs.rect(from: a0)
+                }
+                if let tVal = a0.objectForKeyedSubscript("timeoutMs"), tVal.isNumber {
+                    timeoutMs = max(100, Int(tVal.toInt32()))
+                } else if let tArg = JSArgs.value(at: 1), tArg.isNumber {
+                    timeoutMs = max(100, Int(tArg.toInt32()))
+                }
+                if let iv = a0.objectForKeyedSubscript("intervalMs"), iv.isNumber {
+                    intervalMs = max(80, Int(iv.toInt32()))
+                }
+                if let mp = a0.objectForKeyedSubscript("minPercent"), mp.isNumber {
+                    let d = mp.toDouble()
+                    if d.isFinite && d > 0 { minPercent = d }
+                } else if let mpArg = JSArgs.value(at: 2), mpArg.isNumber {
+                    let d = mpArg.toDouble()
+                    if d.isFinite && d > 0 { minPercent = d }
+                }
+                if let pt = a0.objectForKeyedSubscript("pixelDiffThreshold"), pt.isNumber {
+                    pixelDiffThreshold = max(1, Int(pt.toInt32()))
+                }
+            }
+        } else {
+            timeoutMs = max(100, JSArgs.int(at: 1, default: 10_000))
+            minPercent = max(0.1, JSArgs.double(at: 2, default: 1.5))
+        }
+
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        let base = VisionEngine.compareRegionChange(regionPt: region, prevToken: nil, pixelDiffThreshold: pixelDiffThreshold)
+        guard (base["ok"] as? Bool) == true, let baseToken = base["token"] as? String else {
+            return ["changed": false, "percent": 0.0, "costMs": 0, "error": base["error"] ?? "初始采样失败"]
+        }
+
+        let deadline = startUptime + Double(timeoutMs) / 1000.0
+        var lastPct = 0.0
+        while ProcessInfo.processInfo.systemUptime < deadline && !session.isCancelled {
+            session.interruptibleSleep(ms: intervalMs)
+            if session.throwCancelledIfNeeded() {
+                return ["changed": false, "percent": lastPct, "costMs": Int((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0)]
+            }
+            let cur = VisionEngine.compareRegionChange(regionPt: region, prevToken: baseToken, pixelDiffThreshold: pixelDiffThreshold)
+            let pct = (cur["percent"] as? Double) ?? 0.0
+            lastPct = pct
+            if pct >= minPercent {
+                return [
+                    "changed": true,
+                    "percent": pct,
+                    "costMs": Int((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0)
+                ]
+            }
+        }
+        return [
+            "changed": false,
+            "percent": lastPct,
+            "costMs": Int((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0)
+        ]
+    }
+
+    /// JS 调用: images.getImageSize(path)
+    func getImageSize() -> [String: Any]? {
+        if session?.throwCancelledIfNeeded() == true { return nil }
+        return VisionEngine.getImageSize(path: JSArgs.string(at: 0))
+    }
+
+    /// JS 调用: images.resizeImage(srcPath, dstPath, width, height, quality?)
+    func resizeImage() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["ok": false, "error": "cancelled"] }
+        let src = JSArgs.string(at: 0)
+        let dst = JSArgs.string(at: 1)
+        let w = JSArgs.int(at: 2, default: 0)
+        let h = JSArgs.int(at: 3, default: 0)
+        let q = JSArgs.double(at: 4, default: 0.88)
+        return VisionEngine.resizeImage(sourcePath: src, destRelPath: dst, targetWidth: w, targetHeight: h, quality: q)
+    }
 }
 
 // MARK: - 7. 全局弹窗守护器 (watcher)
@@ -1313,7 +1537,7 @@ struct WatcherRule {
     }
 }
 
-// MARK: - 8. 多线程安全原子 JSON 键值持久化数据库 (storage，落盘于 Documents/data/storage/<namespace>.json)
+// MARK: - 8. 多线程安全原子 JSON 键值持久化数据库 (storage，紧凑 JSON + 200ms 防抖刷盘，落盘于 Documents/data/storage/<namespace>.json)
 
 @objc protocol JSStorageExport: JSExport {
     func open(_ namespace: String) -> JSStorageBridge
@@ -1325,11 +1549,18 @@ struct WatcherRule {
     func all() -> [String: Any]
     func remove(_ key: String)
     func clear()
+    func flush() -> Bool
 }
 
 @objc final class JSStorageBridge: NSObject, JSStorageExport {
     private static let storeLock = NSRecursiveLock()
+    private static let diskWriteLock = NSLock()
+    private static let persistQueue = DispatchQueue(label: "com.iautojs.storage.persist", qos: .utility)
     private static var memoryNamespaces: [String: [String: Any]] = [:]
+    private static var dirtyNamespaces: Set<String> = []
+    private static var flushScheduled: Bool = false
+    private static var lifecycleHookInstalled: Bool = false
+
     private let legacyPrefix = "com.iautojs.script.storage."
     private let namespace: String
 
@@ -1345,10 +1576,68 @@ struct WatcherRule {
             .replacingOccurrences(of: "\\", with: "_")
         self.namespace = cleaned.isEmpty ? "default" : String(cleaned.prefix(64))
         super.init()
+        Self.installLifecycleFlushHooksIfNeeded()
+    }
+
+    private static func installLifecycleFlushHooksIfNeeded() {
+        storeLock.lock()
+        let already = lifecycleHookInstalled
+        lifecycleHookInstalled = true
+        storeLock.unlock()
+        guard !already else { return }
+
+        let nc = NotificationCenter.default
+        let names: [Notification.Name] = [
+            UIApplication.willResignActiveNotification,
+            UIApplication.didEnterBackgroundNotification,
+            UIApplication.willTerminateNotification
+        ]
+        for n in names {
+            nc.addObserver(forName: n, object: nil, queue: nil) { _ in
+                _ = JSStorageBridge.flushAllPending()
+            }
+        }
+    }
+
+    /// 同步排空所有待落盘的脏命名空间（严格遵循 diskWriteLock -> storeLock 锁序，绝无死锁与旧快照反覆覆盖）
+    @discardableResult
+    static func flushAllPending() -> Bool {
+        diskWriteLock.lock()
+        defer { diskWriteLock.unlock() }
+
+        storeLock.lock()
+        let toFlush = Array(dirtyNamespaces)
+        dirtyNamespaces.removeAll()
+        flushScheduled = false
+        var snapshots: [(String, [String: Any])] = []
+        snapshots.reserveCapacity(toFlush.count)
+        for ns in toFlush {
+            if let dict = memoryNamespaces[ns] {
+                snapshots.append((ns, dict))
+            }
+        }
+        storeLock.unlock()
+
+        var allOk = true
+        for (ns, dict) in snapshots {
+            guard JSONSerialization.isValidJSONObject(dict),
+                  let data = try? JSONSerialization.data(withJSONObject: dict, options: []) else {
+                allOk = false
+                continue
+            }
+            if !JSFileSystemBridge.writeRawData(relativePath: "storage/\(ns).json", data: data) {
+                allOk = false
+            }
+        }
+        return allOk
     }
 
     func open(_ namespace: String) -> JSStorageBridge {
         JSStorageBridge(namespace: namespace)
+    }
+
+    func flush() -> Bool {
+        Self.flushAllPending()
     }
 
     private var storageRelativePath: String {
@@ -1371,12 +1660,16 @@ struct WatcherRule {
 
     @discardableResult
     private func saveNamespaceDictLocked(_ dict: [String: Any]) -> Bool {
+        guard JSONSerialization.isValidJSONObject(dict) else { return false }
         Self.memoryNamespaces[namespace] = dict
-        guard JSONSerialization.isValidJSONObject(dict),
-              let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) else {
-            return false
+        Self.dirtyNamespaces.insert(namespace)
+        if !Self.flushScheduled {
+            Self.flushScheduled = true
+            Self.persistQueue.asyncAfter(deadline: .now() + 0.20) {
+                _ = Self.flushAllPending()
+            }
         }
-        return JSFileSystemBridge.writeRawData(relativePath: storageRelativePath, data: data)
+        return true
     }
 
     private static func sanitizeJSONValue(_ raw: Any?) -> Any? {
@@ -1405,8 +1698,8 @@ struct WatcherRule {
 
     func get() -> Any? {
         let key = JSArgs.string(at: 0)
-        let defVal = JSArgs.value(at: 1)
-        let fallback: Any? = (defVal != nil && !defVal!.isUndefined) ? defVal!.toObject() : nil
+        let defVal = JSArgs.rawValue(at: 1)
+        let fallback: Any? = defVal.map { $0.isNull ? NSNull() : ($0.toObject() as Any) }
         guard !key.isEmpty else { return fallback }
 
         Self.storeLock.lock()
@@ -1429,7 +1722,8 @@ struct WatcherRule {
     func set() -> Bool {
         let key = JSArgs.string(at: 0)
         guard !key.isEmpty else { return false }
-        guard let rawVal = JSArgs.value(at: 1), !rawVal.isUndefined else {
+        // 使用 rawValue 保留 JS null 语义；仅未传或显式 undefined 时删除键
+        guard let rawVal = JSArgs.rawValue(at: 1) else {
             remove(key)
             return true
         }
@@ -1514,20 +1808,91 @@ struct WatcherRule {
     }
 }
 
-// MARK: - 9. 同步 HTTP 客户端与大文件流式下载 (http)
+// MARK: - 9. 独立会话全功能同步/并发 HTTP 客户端与文件上传下载 (http)
+
+private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
 
 @objc protocol JSHttpExport: JSExport {
+    func request() -> [String: Any]
     func get() -> [String: Any]
     func postJSON() -> [String: Any]
+    func postForm() -> [String: Any]
+    func put() -> [String: Any]
+    func delete() -> [String: Any]
+    func patch() -> [String: Any]
+    func head() -> [String: Any]
+    func uploadFile() -> [String: Any]
+    func batch() -> [[String: Any]]
     func download() -> [String: Any]
 }
 
 @objc final class JSHttpBridge: NSObject, JSHttpExport {
+    private static let noRedirectDelegate = NoRedirectSessionDelegate()
+
+    private static let cookieSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
+
+    private static let ephemeralSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
+
+    private static let noRedirectCookieSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
+    }()
+
+    private static let noRedirectEphemeralSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
+    }()
+
     private weak var session: JSExecutionSession?
     init(session: JSExecutionSession? = nil) { self.session = session }
 
+    private static func selectSession(useCookies: Bool, followRedirects: Bool) -> URLSession {
+        if followRedirects {
+            return useCookies ? cookieSession : ephemeralSession
+        }
+        return useCookies ? noRedirectCookieSession : noRedirectEphemeralSession
+    }
+
     private static func parseHeaders(_ jsVal: JSValue?) -> [String: String] {
         guard let v = jsVal, v.isObject, let rawDict = v.toDictionary() else { return [:] }
+        return parseHeadersDict(rawDict)
+    }
+
+    private static func parseHeadersDict(_ rawDict: [AnyHashable: Any]) -> [String: String] {
         var out: [String: String] = [:]
         for (k, val) in rawDict {
             if val is NSNull { continue }
@@ -1536,49 +1901,327 @@ struct WatcherRule {
         return out
     }
 
+    private static func encodeJSONJSValue(_ payloadVal: JSValue?) -> Data? {
+        guard let v = payloadVal, !v.isUndefined else { return nil }
+        if v.isString {
+            return v.toString()?.data(using: .utf8)
+        } else if v.isNull {
+            return Data("null".utf8)
+        } else if v.isBoolean {
+            return Data((v.toBool() ? "true" : "false").utf8)
+        } else if v.isNumber, let num = v.toNumber() {
+            return Data(num.stringValue.utf8)
+        } else if let obj = v.toObject(), JSONSerialization.isValidJSONObject(obj) {
+            return try? JSONSerialization.data(withJSONObject: obj, options: [])
+        }
+        return nil
+    }
+
+    private static func encodeJSONAny(_ obj: Any?) -> Data? {
+        guard let val = obj else { return nil }
+        if val is NSNull { return Data("null".utf8) }
+        if let s = val as? String { return Data(s.utf8) }
+        if let b = val as? Bool { return Data((b ? "true" : "false").utf8) }
+        if let n = val as? NSNumber { return Data(n.stringValue.utf8) }
+        if JSONSerialization.isValidJSONObject(val) {
+            return try? JSONSerialization.data(withJSONObject: val, options: [])
+        }
+        return nil
+    }
+
+    private static func formURLEncode(_ dict: [AnyHashable: Any]) -> Data {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let pairs: [String] = dict.compactMap { k, v in
+            if v is NSNull { return nil }
+            let ks = String(describing: k).addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+            let vs = String(describing: v).addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+            return "\(ks)=\(vs)"
+        }
+        return Data(pairs.joined(separator: "&").utf8)
+    }
+
+    private static func inferMimeType(for fileName: String) -> String {
+        switch (fileName as NSString).pathExtension.lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "mp4": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "mp3": return "audio/mpeg"
+        case "wav": return "audio/wav"
+        case "json": return "application/json"
+        case "txt", "log", "csv": return "text/plain; charset=utf-8"
+        case "pdf": return "application/pdf"
+        case "zip": return "application/zip"
+        default: return "application/octet-stream"
+        }
+    }
+
+    /// 通用全方法请求: http.request({ url, method?, headers?, body?, json?, form?, timeoutMs?, useCookies?, followRedirects?, maxBytes? })
+    func request() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["status": 0, "ok": false, "body": "", "error": "cancelled"] }
+        guard let optVal = JSArgs.value(at: 0), optVal.isObject, let optDict = optVal.toDictionary() else {
+            return ["status": 0, "ok": false, "body": "", "error": "http.request 参数必须为配置对象"]
+        }
+        return executeRequestSpec(optDict)
+    }
+
+    private func executeRequestSpec(_ spec: [AnyHashable: Any]) -> [String: Any] {
+        let urlStr = (spec["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let method = ((spec["method"] as? String) ?? "GET").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        var headers = (spec["headers"] as? [AnyHashable: Any]).map(Self.parseHeadersDict) ?? [:]
+        let timeoutMs = max(500, (spec["timeoutMs"] as? NSNumber)?.intValue ?? 10_000)
+        let useCookies = (spec["useCookies"] as? Bool) ?? true
+        let followRedirects = (spec["followRedirects"] as? Bool) ?? true
+        let maxBytes = max(4096, min(32 * 1024 * 1024, (spec["maxBytes"] as? NSNumber)?.intValue ?? (8 * 1024 * 1024)))
+
+        var bodyData: Data?
+        if let jsonVal = spec["json"] {
+            bodyData = Self.encodeJSONAny(jsonVal)
+            if !headers.keys.contains(where: { $0.lowercased() == "content-type" }) {
+                headers["Content-Type"] = "application/json; charset=utf-8"
+            }
+        } else if let formDict = spec["form"] as? [AnyHashable: Any] {
+            bodyData = Self.formURLEncode(formDict)
+            if !headers.keys.contains(where: { $0.lowercased() == "content-type" }) {
+                headers["Content-Type"] = "application/x-www-form-urlencoded; charset=utf-8"
+            }
+        } else if let bodyVal = spec["body"] {
+            if let str = bodyVal as? String {
+                bodyData = Data(str.utf8)
+            } else if !(bodyVal is NSNull) {
+                bodyData = Self.encodeJSONAny(bodyVal)
+            }
+        }
+
+        return performRequest(
+            urlStr: urlStr,
+            method: method.isEmpty ? "GET" : method,
+            body: bodyData,
+            headers: headers,
+            timeoutMs: timeoutMs,
+            useCookies: useCookies,
+            followRedirects: followRedirects,
+            maxBytes: maxBytes
+        )
+    }
+
     func get() -> [String: Any] {
         if session?.throwCancelledIfNeeded() == true { return ["status": 0, "ok": false, "body": "", "error": "cancelled"] }
         let urlStr = JSArgs.string(at: 0)
         let headers = Self.parseHeaders(JSArgs.value(at: 1))
-        let timeoutMs = max(500, JSArgs.int(at: 2, default: 10000))
+        let timeoutMs = max(500, JSArgs.int(at: 2, default: 10_000))
         return performRequest(urlStr: urlStr, method: "GET", body: nil, headers: headers, timeoutMs: timeoutMs)
     }
 
-    func postJSON() -> [String: Any] {
+    func head() -> [String: Any] {
         if session?.throwCancelledIfNeeded() == true { return ["status": 0, "ok": false, "body": "", "error": "cancelled"] }
         let urlStr = JSArgs.string(at: 0)
-        var jsonData: Data?
-        if let payloadVal = JSArgs.value(at: 1) {
-            if payloadVal.isString {
-                jsonData = payloadVal.toString()?.data(using: .utf8)
-            } else if payloadVal.isNull {
-                jsonData = Data("null".utf8)
-            } else if payloadVal.isBoolean {
-                jsonData = Data((payloadVal.toBool() ? "true" : "false").utf8)
-            } else if payloadVal.isNumber, let num = payloadVal.toNumber() {
-                jsonData = Data(num.stringValue.utf8)
-            } else if let obj = payloadVal.toObject(), JSONSerialization.isValidJSONObject(obj) {
-                jsonData = try? JSONSerialization.data(withJSONObject: obj, options: [])
+        let headers = Self.parseHeaders(JSArgs.value(at: 1))
+        let timeoutMs = max(500, JSArgs.int(at: 2, default: 10_000))
+        return performRequest(urlStr: urlStr, method: "HEAD", body: nil, headers: headers, timeoutMs: timeoutMs)
+    }
+
+    func delete() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["status": 0, "ok": false, "body": "", "error": "cancelled"] }
+        let urlStr = JSArgs.string(at: 0)
+        let headers = Self.parseHeaders(JSArgs.value(at: 1))
+        let timeoutMs = max(500, JSArgs.int(at: 2, default: 10_000))
+        return performRequest(urlStr: urlStr, method: "DELETE", body: nil, headers: headers, timeoutMs: timeoutMs)
+    }
+
+    func postJSON() -> [String: Any] {
+        performJSONMethod("POST")
+    }
+
+    func put() -> [String: Any] {
+        performJSONMethod("PUT")
+    }
+
+    func patch() -> [String: Any] {
+        performJSONMethod("PATCH")
+    }
+
+    private func performJSONMethod(_ method: String) -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["status": 0, "ok": false, "body": "", "error": "cancelled"] }
+        let urlStr = JSArgs.string(at: 0)
+        // 使用 rawValue 保留 null 语义，http.postJSON(url, null) 精准发送 "null"
+        let jsonData = Self.encodeJSONJSValue(JSArgs.rawValue(at: 1))
+        var headers = Self.parseHeaders(JSArgs.value(at: 2))
+        if !headers.keys.contains(where: { $0.lowercased() == "content-type" }) {
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        }
+        let timeoutMs = max(500, JSArgs.int(at: 3, default: 10_000))
+        return performRequest(urlStr: urlStr, method: method, body: jsonData, headers: headers, timeoutMs: timeoutMs)
+    }
+
+    /// 表单提交: http.postForm(url, formObj, headers?, timeoutMs?)
+    func postForm() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["status": 0, "ok": false, "body": "", "error": "cancelled"] }
+        let urlStr = JSArgs.string(at: 0)
+        var bodyData: Data?
+        if let fVal = JSArgs.value(at: 1) {
+            if fVal.isString {
+                bodyData = fVal.toString()?.data(using: .utf8)
+            } else if fVal.isObject, let dict = fVal.toDictionary() {
+                bodyData = Self.formURLEncode(dict)
             }
         }
         var headers = Self.parseHeaders(JSArgs.value(at: 2))
-        let hasCT = headers.keys.contains { $0.lowercased() == "content-type" }
-        if !hasCT {
-            headers["Content-Type"] = "application/json; charset=utf-8"
+        if !headers.keys.contains(where: { $0.lowercased() == "content-type" }) {
+            headers["Content-Type"] = "application/x-www-form-urlencoded; charset=utf-8"
         }
-        let timeoutMs = max(500, JSArgs.int(at: 3, default: 10000))
-        return performRequest(urlStr: urlStr, method: "POST", body: jsonData, headers: headers, timeoutMs: timeoutMs)
+        let timeoutMs = max(500, JSArgs.int(at: 3, default: 10_000))
+        return performRequest(urlStr: urlStr, method: "POST", body: bodyData, headers: headers, timeoutMs: timeoutMs)
     }
 
-    /// 流式下载远程文件到沙盒 Documents/data/<saveRelPath>（零内存膨胀，支持 80ms 极速停止响应，保护苹果 7 2GB RAM）
-    /// JS 调用: http.download(url, saveRelPath, timeoutMs?)
+    /// multipart/form-data 文件上传: http.uploadFile(url, fieldName, relFilePath, opts?)
+    func uploadFile() -> [String: Any] {
+        if session?.throwCancelledIfNeeded() == true { return ["status": 0, "ok": false, "body": "", "error": "cancelled"] }
+        let urlStr = JSArgs.string(at: 0)
+        let fieldName = JSArgs.string(at: 1, default: "file")
+        let relPath = JSArgs.string(at: 2)
+        guard !relPath.isEmpty,
+              let fileURL = JSFileSystemBridge.resolveSafeDataURL(relPath),
+              FileManager.default.fileExists(atPath: fileURL.path) else {
+            return ["status": 0, "ok": false, "body": "", "error": "待上传文件不存在: \(relPath)"]
+        }
+        let fileSize = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size]) as? NSNumber)?.intValue ?? 0
+        guard fileSize <= 25 * 1024 * 1024 else {
+            return ["status": 0, "ok": false, "body": "", "error": "单次上传文件超过 25MB 内存保护上限"]
+        }
+        guard let fileData = try? Data(contentsOf: fileURL) else {
+            return ["status": 0, "ok": false, "body": "", "error": "读取待上传文件失败: \(relPath)"]
+        }
+
+        var headers: [String: String] = [:]
+        var extraFields: [String: String] = [:]
+        var fileName = fileURL.lastPathComponent
+        var mimeType = Self.inferMimeType(for: fileName)
+        var timeoutMs = 30_000
+        var useCookies = true
+
+        if let optVal = JSArgs.value(at: 3), optVal.isObject, let optDict = optVal.toDictionary() {
+            if let hdrs = optDict["headers"] as? [AnyHashable: Any] {
+                headers = Self.parseHeadersDict(hdrs)
+            }
+            if let flds = optDict["fields"] as? [AnyHashable: Any] {
+                extraFields = Self.parseHeadersDict(flds)
+            }
+            if let fn = optDict["fileName"] as? String, !fn.isEmpty { fileName = fn }
+            if let mt = optDict["mimeType"] as? String, !mt.isEmpty { mimeType = mt }
+            if let t = (optDict["timeoutMs"] as? NSNumber)?.intValue { timeoutMs = max(1000, t) }
+            if let uc = optDict["useCookies"] as? Bool { useCookies = uc }
+        }
+
+        let boundary = "----iAutoJSBoundary\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        var body = Data()
+        for (k, v) in extraFields {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(k)\"\r\n\r\n".utf8))
+            body.append(Data("\(v)\r\n".utf8))
+        }
+        let safeField = fieldName.isEmpty ? "file" : fieldName
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"\(safeField)\"; filename=\"\(fileName)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        body.append(fileData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        headers["Content-Type"] = "multipart/form-data; boundary=\(boundary)"
+        return performRequest(
+            urlStr: urlStr,
+            method: "POST",
+            body: body,
+            headers: headers,
+            timeoutMs: timeoutMs,
+            useCookies: useCookies
+        )
+    }
+
+    /// 原生 GCD 并发批量 HTTP 请求: http.batch([{ url, method?, headers?, json?, timeoutMs? }, ...], { concurrency?: 4 })
+    func batch() -> [[String: Any]] {
+        if session?.throwCancelledIfNeeded() == true { return [] }
+        guard let arrVal = JSArgs.value(at: 0), arrVal.isArray, let rawItems = arrVal.toArray(), !rawItems.isEmpty else {
+            return []
+        }
+        var concurrency = 4
+        if let optVal = JSArgs.value(at: 1) {
+            if optVal.isNumber {
+                concurrency = max(1, min(8, Int(optVal.toInt32())))
+            } else if optVal.isObject, let c = optVal.objectForKeyedSubscript("concurrency"), c.isNumber {
+                concurrency = max(1, min(8, Int(c.toInt32())))
+            }
+        }
+
+        let specs: [[AnyHashable: Any]] = rawItems.map { item in
+            if let dict = item as? [AnyHashable: Any] {
+                return dict
+            }
+            if let s = item as? String {
+                return ["url": s, "method": "GET"]
+            }
+            return [:]
+        }
+
+        var results = Array<[String: Any]>(repeating: ["status": 0, "ok": false, "body": "", "error": "unexecuted"], count: specs.count)
+        let resLock = NSLock()
+        let group = DispatchGroup()
+        let gate = DispatchSemaphore(value: concurrency)
+        let workQueue = DispatchQueue(label: "com.iautojs.http.batch", qos: .userInitiated, attributes: .concurrent)
+
+        for (idx, spec) in specs.enumerated() {
+            if session?.isCancelled == true { break }
+            gate.wait()
+            if session?.isCancelled == true {
+                gate.signal()
+                break
+            }
+            group.enter()
+            workQueue.async { [weak self] in
+                defer {
+                    gate.signal()
+                    group.leave()
+                }
+                guard let self = self else { return }
+                let resp: [String: Any]
+                if self.session?.isCancelled == true {
+                    resp = ["status": 0, "ok": false, "body": "", "error": "cancelled"]
+                } else {
+                    resp = self.executeRequestSpec(spec)
+                }
+                resLock.lock()
+                results[idx] = resp
+                resLock.unlock()
+            }
+        }
+        group.wait()
+        _ = session?.throwCancelledIfNeeded()
+        return results
+    }
+
+    /// 流式下载远程文件到沙盒 Documents/data/<saveRelPath>（零内存膨胀，支持自定义 headers 与极速停止）
+    /// JS 调用: http.download(url, saveRelPath, timeoutMsOrOpts?)
     func download() -> [String: Any] {
         if session?.throwCancelledIfNeeded() == true {
             return ["ok": false, "status": 0, "error": "cancelled"]
         }
         let urlStr = JSArgs.string(at: 0)
         let saveRelPath = JSArgs.string(at: 1)
-        let timeoutMs = max(1000, JSArgs.int(at: 2, default: 60_000))
+        var timeoutMs = 60_000
+        var customHeaders: [String: String] = [:]
+        var useCookies = true
+        if let arg2 = JSArgs.value(at: 2) {
+            if arg2.isNumber {
+                timeoutMs = max(1000, Int(arg2.toInt32()))
+            } else if arg2.isObject, let opt = arg2.toDictionary() {
+                if let t = (opt["timeoutMs"] as? NSNumber)?.intValue { timeoutMs = max(1000, t) }
+                if let h = opt["headers"] as? [AnyHashable: Any] { customHeaders = Self.parseHeadersDict(h) }
+                if let uc = opt["useCookies"] as? Bool { useCookies = uc }
+            }
+        }
 
         guard let url = URL(string: urlStr) else {
             return ["ok": false, "status": 0, "error": "无效的下载 URL: \(urlStr)"]
@@ -1597,8 +2240,12 @@ struct WatcherRule {
 
         var req = URLRequest(url: url, timeoutInterval: Double(timeoutMs) / 1000.0)
         req.httpMethod = "GET"
+        for (k, v) in customHeaders {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
 
-        let task = URLSession.shared.downloadTask(with: req) { tmpURL, resp, err in
+        let urlSession = Self.selectSession(useCookies: useCookies, followRedirects: true)
+        let task = urlSession.downloadTask(with: req) { tmpURL, resp, err in
             lock.lock()
             if let httpResp = resp as? HTTPURLResponse {
                 statusCode = httpResp.statusCode
@@ -1636,7 +2283,7 @@ struct WatcherRule {
                 task.cancel()
                 return ["ok": false, "status": 0, "path": saveRelPath, "bytes": 0, "error": "cancelled"]
             }
-            if sem.wait(timeout: .now() + 0.08) == .success {
+            if sem.wait(timeout: .now() + 0.05) == .success {
                 finished = true
                 break
             }
@@ -1673,10 +2320,13 @@ struct WatcherRule {
         method: String,
         body: Data?,
         headers: [String: String],
-        timeoutMs: Int
+        timeoutMs: Int,
+        useCookies: Bool = true,
+        followRedirects: Bool = true,
+        maxBytes: Int = 8 * 1024 * 1024
     ) -> [String: Any] {
         guard let url = URL(string: urlStr) else {
-            return ["status": 0, "ok": false, "body": "", "error": "无效的 URL: \(urlStr)"]
+            return ["status": 0, "ok": false, "body": "", "headers": [:], "error": "无效的 URL: \(urlStr)"]
         }
         var req = URLRequest(url: url, timeoutInterval: Double(timeoutMs) / 1000.0)
         req.httpMethod = method
@@ -1689,16 +2339,35 @@ struct WatcherRule {
         let lock = NSLock()
         var statusCode = 0
         var respBody = ""
+        var respHeaders: [String: String] = [:]
+        var finalURLStr = urlStr
+        var respByteCount = 0
+        var truncated = false
         var errMsg = ""
 
-        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+        let urlSession = Self.selectSession(useCookies: useCookies, followRedirects: followRedirects)
+        let task = urlSession.dataTask(with: req) { data, resp, err in
             lock.lock()
             if let httpResp = resp as? HTTPURLResponse {
                 statusCode = httpResp.statusCode
+                if let u = httpResp.url?.absoluteString {
+                    finalURLStr = u
+                }
+                for (k, v) in httpResp.allHeaderFields {
+                    respHeaders[String(describing: k)] = String(describing: v)
+                }
             }
             if let data = data {
-                respBody = String(data: data, encoding: .utf8)
-                    ?? String(data: data, encoding: .isoLatin1)
+                respByteCount = data.count
+                let slice: Data
+                if data.count > maxBytes {
+                    slice = data.prefix(maxBytes)
+                    truncated = true
+                } else {
+                    slice = data
+                }
+                respBody = String(data: slice, encoding: .utf8)
+                    ?? String(data: slice, encoding: .isoLatin1)
                     ?? ""
             }
             if let err = err {
@@ -1714,9 +2383,9 @@ struct WatcherRule {
         while ProcessInfo.processInfo.systemUptime < deadline {
             if session?.throwCancelledIfNeeded() == true {
                 task.cancel()
-                return ["status": 0, "ok": false, "body": "", "error": "cancelled"]
+                return ["status": 0, "ok": false, "body": "", "headers": [:], "error": "cancelled"]
             }
-            if sem.wait(timeout: .now() + 0.08) == .success {
+            if sem.wait(timeout: .now() + 0.05) == .success {
                 finished = true
                 break
             }
@@ -1733,14 +2402,24 @@ struct WatcherRule {
         lock.lock()
         let finalStatus = statusCode
         let finalBody = respBody
+        let finalHeaders = respHeaders
+        let finalURL = finalURLStr
+        let finalBytes = respByteCount
+        let finalTrunc = truncated
         let finalErr = errMsg
         lock.unlock()
 
         var out: [String: Any] = [
             "status": finalStatus,
             "ok": (200...299).contains(finalStatus) && finalErr.isEmpty,
-            "body": finalBody
+            "body": finalBody,
+            "headers": finalHeaders,
+            "finalURL": finalURL,
+            "bytes": finalBytes
         ]
+        if finalTrunc {
+            out["truncated"] = true
+        }
         if !finalErr.isEmpty {
             out["error"] = finalErr
         }
@@ -1778,6 +2457,7 @@ struct WatcherRule {
     private let childSession: JSExecutionSession
     private weak var parentSession: JSExecutionSession?
     private let stateLock = NSLock()
+    private let finishSignal = DispatchSemaphore(value: 0)
     private var aliveFlag: Bool = true
 
     init(id: Int, childSession: JSExecutionSession, parentSession: JSExecutionSession?) {
@@ -1788,8 +2468,12 @@ struct WatcherRule {
 
     func markFinished() {
         stateLock.lock()
+        let wasAlive = aliveFlag
         aliveFlag = false
         stateLock.unlock()
+        if wasAlive {
+            finishSignal.signal()
+        }
     }
 
     func isAlive() -> Bool {
@@ -1810,15 +2494,26 @@ struct WatcherRule {
     func join() -> Bool {
         let timeoutMs = JSArgs.int(at: 0, default: 0)
         let hasTimeout = timeoutMs > 0
-        let deadline = Date().addingTimeInterval(Double(max(0, timeoutMs)) / 1000.0)
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(max(0, timeoutMs)) / 1000.0
         while isAlive() {
             if parentSession?.throwCancelledIfNeeded() == true {
                 return false
             }
-            if hasTimeout && Date() >= deadline {
-                return false
+            if hasTimeout {
+                let rem = deadline - ProcessInfo.processInfo.systemUptime
+                if rem <= 0 { return false }
+                let waitSec = min(0.08, rem)
+                if finishSignal.wait(timeout: .now() + waitSec) == .success {
+                    // 归还信号防止重复 join 阻塞
+                    finishSignal.signal()
+                    return true
+                }
+            } else {
+                if finishSignal.wait(timeout: .now() + 0.08) == .success {
+                    finishSignal.signal()
+                    return true
+                }
             }
-            Thread.sleep(forTimeInterval: 0.05)
         }
         return true
     }
@@ -2092,6 +2787,7 @@ final class JSRuntime: ObservableObject {
                 NodeSnapshotCache.shared.resetAllLocks()
                 VisionEngine.resetAllScreenLocks()
                 VisionEngine.activePackageImagesDirectory = nil
+                JSStorageBridge.flushAllPending()
 
                 self.stateLock.lock()
                 let ctxToCollect = self.activeMainContext
@@ -2516,6 +3212,9 @@ final class JSRuntime: ObservableObject {
         sysBridge.isCancelledCheck = { [weak session] in
             session?.throwCancelledIfNeeded() ?? false
         }
+        sysBridge.onSuppressVolumeStop = { [weak self] sec in
+            self?.keepAliveManager?.suppressVolumeEmergencyStop(seconds: sec)
+        }
 
         context.setObject(JSGestureBridge(session: session), forKeyedSubscript: "gesture" as NSString)
         context.setObject(JSAppBridge(session: session), forKeyedSubscript: "app" as NSString)
@@ -2653,6 +3352,7 @@ final class JSRuntime: ObservableObject {
                 stateLock.unlock()
                 evalSession.cancelAllChildren()
                 evalSession.clearWatcherRules()
+                JSStorageBridge.flushAllPending()
                 JSGarbageCollect(context.jsGlobalContextRef)
             }
 
