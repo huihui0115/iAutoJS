@@ -1331,7 +1331,7 @@ private final class SoundAlertPlayer {
     func sha1(_ text: String) -> String
     func sha256(_ text: String) -> String
     func sha512(_ text: String) -> String
-    func hash() -> String
+    func digest() -> String
     func hmacSHA256() -> String
     func base64Encode(_ text: String) -> String
     func base64Decode(_ b64: String) -> String
@@ -1406,8 +1406,8 @@ private final class SoundAlertPlayer {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// 通用哈希函数: crypto.hash(alg, text)，支持 md5 / sha1 / sha256 / sha384 / sha512
-    func hash() -> String {
+    /// 通用哈希函数: crypto.digest(alg, text) / crypto.hash(alg, text)，支持 md5 / sha1 / sha256 / sha384 / sha512
+    func digest() -> String {
         let args = (JSContext.currentArguments() as? [JSValue]) ?? []
         guard args.count >= 2 else { return "" }
         let alg = (args[0].toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

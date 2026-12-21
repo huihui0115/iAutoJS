@@ -3226,6 +3226,7 @@ final class JSRuntime: ObservableObject {
         context.setObject(JSPiPBridge(runtime: self), forKeyedSubscript: "pip" as NSString)
         context.setObject(sysBridge, forKeyedSubscript: "sys" as NSString)
         context.setObject(JSCryptoBridge(), forKeyedSubscript: "crypto" as NSString)
+        _ = context.evaluateScript("if (typeof crypto === 'object' && typeof crypto.digest === 'function') { crypto.hash = function(alg, text) { return crypto.digest(alg, text); }; }")
         context.setObject(JSThreadsNativeBridge(session: session, runtime: self), forKeyedSubscript: "__threadsNative" as NSString)
         context.setObject(fsBridge, forKeyedSubscript: "__fsNative" as NSString)
     }
