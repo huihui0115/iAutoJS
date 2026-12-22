@@ -796,7 +796,7 @@ final class LocalServer: ObservableObject {
 
         // 实时画面、节点树、OCR、取色、框选截小图模板与 Accelerate 找图测试
         case ("GET", "/api/nodes"):
-            guard nodeTreeSemaphore.wait(timeout: .now() + 8.0) == .success else {
+            guard nodeTreeSemaphore.wait(timeout: .now() + 11.0) == .success else {
                 sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "节点树查询繁忙，请稍候重试"])
                 return
             }
@@ -2101,7 +2101,7 @@ final class LocalServer: ObservableObject {
     async function fetchNodes() {
       const box = document.getElementById('treeList');
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 9000);
+      const timer = setTimeout(() => ctrl.abort(), 12000);
       try {
         const resp = await fetch('/api/nodes?maxDepth=28&maxNodes=650', { signal: ctrl.signal });
         const r = await resp.json();

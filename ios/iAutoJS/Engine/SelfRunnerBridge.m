@@ -42,7 +42,7 @@ static BOOL sAXSubsystemLoaded = NO;
 static BOOL sPreferDaemonSessionXPC = YES;
 static BOOL sAuthorizationLostFlag = NO;
 static BOOL sWaitForQuiescence = NO;
-static double sSnapshotTimeoutSec = 1.8;
+static double sSnapshotTimeoutSec = 6.0;
 static BOOL sHasExplicitAXTimeout = NO;
 static double sAppliedAXTimeoutSec = -1.0;
 static NSInteger sActiveMaxChildrenLimit = 80;
@@ -839,7 +839,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     if (axClient != nil) {
         [self ensureAXCacheInitialized];
         [sAXElementCacheLock lock];
-        double desiredTimeout = sHasExplicitAXTimeout ? sSnapshotTimeoutSec : 2.0;
+        double desiredTimeout = sHasExplicitAXTimeout ? sSnapshotTimeoutSec : 6.0;
         [sAXElementCacheLock unlock];
         if (fabs(sAppliedAXTimeoutSec - desiredTimeout) > 0.05) {
             static SEL setTimeoutSel = NULL;
@@ -1735,7 +1735,8 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             return @{ @"ok": @NO, @"message": @"DaemonSession 不可用" };
         }
 
-        // 1. 仅在首次未加载无障碍子系统时请求加载一次（避免每次抓树额外增加 XPC 往返耗时）
+        // 1. 确保已应用零确认延迟与 6.0s 安全 AXTimeout（彻底防止 iOS 15 默认 2.0s 过早掐断 TikTok 18 层骨架快照导致 kAXErrorIPCTimeout）
+        [self configureFastEventSynthesisAndTimeouts];
         if (!sAXSubsystemLoaded) {
             SEL loadAXSel = NSSelectorFromString(@"loadAccessibilityWithTimeout:reply:");
             if ([session respondsToSelector:loadAXSel]) {
@@ -1896,10 +1897,15 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
         for (id elem in rootElems) {
             NSInteger stage1Depth = MIN(reqDepth, kStage1BaseDepth);
-            id snapResult = fetchSnap(elem, stage1Depth, 3.2);
+            id snapResult = fetchSnap(elem, stage1Depth, 6.2);
+            if (snapResult == nil && stage1Depth > 16) {
+                // TikTok 首页 d=16 (TTKFeedTableViewService) 仅需 ~55ms，降级到 16 层可跳过离屏 Cell 瞬间拿到骨架容器
+                stage1Depth = 16;
+                snapResult = fetchSnap(elem, stage1Depth, 3.0);
+            }
             if (snapResult == nil && stage1Depth > 12) {
                 stage1Depth = 12;
-                snapResult = fetchSnap(elem, stage1Depth, 2.0);
+                snapResult = fetchSnap(elem, stage1Depth, 2.2);
             }
             if (snapResult == nil) {
                 continue;
@@ -1959,7 +1965,7 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 
                     NSUInteger maxDrill = MIN((NSUInteger)2, stage1Candidates.count);
                     for (NSUInteger ci = 0; ci < maxDrill; ci++) {
-                        if ((NSInteger)nodes.count >= reqNodes || [[NSDate date] timeIntervalSinceDate:start] > 5.0) {
+                        if ((NSInteger)nodes.count >= reqNodes || [[NSDate date] timeIntervalSinceDate:start] > 8.0) {
                             break;
                         }
                         NSMutableDictionary<NSString *, id> *cNode = stage1Candidates[ci][@"node"];
@@ -1974,12 +1980,12 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                         NSInteger usedStep = fullRemain;
                         BOOL usedFallbackHalf = NO;
                         // 首选对单个可见容器一次性穿透 12 层（总深度达 29 层，完整覆盖所有小图标、点赞/评论/收藏/分享/作者/文案）
-                        id subSnap = fetchSnap(cAxElem, usedStep + 1, 3.0);
+                        id subSnap = fetchSnap(cAxElem, usedStep + 1, 4.5);
                         if (subSnap == nil && fullRemain > 5) {
                             // 极端复杂视图超时自适应拆半推进（5 层 + 5 层）
                             usedStep = 5;
                             usedFallbackHalf = YES;
-                            subSnap = fetchSnap(cAxElem, usedStep + 1, 1.8);
+                            subSnap = fetchSnap(cAxElem, usedStep + 1, 2.8);
                         }
                         if (subSnap != nil && [subSnap respondsToSelector:snapChildrenSel]) {
                             id rawChildren = ((id (*)(id, SEL))objc_msgSend)(subSnap, snapChildrenSel);
