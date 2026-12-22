@@ -1924,32 +1924,44 @@ def _load_cached_lockdown_pair_record(udid: str) -> Optional[dict]:
     return None
 
 
-async def _assist_ios15_wireless_self_activation(phone_ip: str, quiet: bool = False) -> None:
+async def _assist_ios15_wireless_self_activation(phone_ip: str, quiet: bool = False) -> bool:
     """
     针对 iOS 15/16 (如 iPhone 6s Plus / iPhone 7)：
     当手机冷启动向 :9101 发起 lockdownd:62078 无线自激活请求时，利用服务端标准 OpenSSL 栈纯无线免 USB 秒级完成 testmanagerd DTX 授权，
     彻底规避 iOS 15 testmanagerd.lockdown.secure SecureTransport 对移动端 rustls 扩展的兼容性断连！
     """
     if phone_ip in _ACTIVE_IOS15_WIRELESS_JOBS:
-        return
+        # 若已有同 IP 并发无线激活协程在跑，等待其完成再返回，避免手机端提前跌落到 10.7.0.1 超时路径
+        for _ in range(50):
+            if phone_ip not in _ACTIVE_IOS15_WIRELESS_JOBS:
+                break
+            await asyncio.sleep(0.2)
+        try:
+            st_chk = await asyncio.to_thread(_relay_phone_http_json, phone_ip, "GET", "/api/status", None, 2.0)
+            return bool(isinstance(st_chk, dict) and st_chk.get("driverActive"))
+        except Exception:
+            return False
+
     _ACTIVE_IOS15_WIRELESS_JOBS.add(phone_ip)
     try:
-        # 手机冷启动时 didBecomeActive 可能比 NWListener(:8900) 就绪早 100~300ms，执行短退避重试等待 :8900 端口监听就绪
+        # 手机杀后台极速重开时旧 socket TIME_WAIT 最长可持续 25~60s，后台协程耐心轮询最长 ~72s，确保 :8900 一恢复即刻秒激活！
         st: Optional[dict] = None
-        for _ in range(10):
+        for _ in range(180):
             try:
-                st = await asyncio.to_thread(_relay_phone_http_json, phone_ip, "GET", "/api/status", None, 2.0)
+                st = await asyncio.to_thread(_relay_phone_http_json, phone_ip, "GET", "/api/status", None, 1.5)
                 if isinstance(st, dict):
                     break
             except Exception:
-                await asyncio.sleep(0.25)
-        if not isinstance(st, dict) or st.get("driverActive"):
-            return
+                await asyncio.sleep(0.4)
+        if not isinstance(st, dict):
+            return False
+        if st.get("driverActive"):
+            return True
         pid = int(st.get("pid") or 0)
         sys_ver = str(st.get("systemVersion") or "15.0").split(".")[0]
         major = int(sys_ver) if sys_ver.isdigit() else 15
         if pid <= 0 or major >= 17:
-            return
+            return False
 
         from typing import cast
         from pymobiledevice3.dtx import NSUUID
@@ -2026,7 +2038,7 @@ async def _assist_ios15_wireless_self_activation(phone_ip: str, quiet: bool = Fa
                     )
                     auth_ok = await ctrl_daemon.authorize_test(major, pid)
                     if not auth_ok:
-                        return
+                        return False
                     await asyncio.to_thread(
                         _relay_phone_http_json, phone_ip, "POST", "/api/probe/xctest", {"sessionUUID": sid_str}, 8.0
                     )
@@ -2047,11 +2059,13 @@ async def _assist_ios15_wireless_self_activation(phone_ip: str, quiet: bool = Fa
                     )
                     if not quiet:
                         print(f"🎉 [iOS {major} 纯无线秒级自激活成功] 手机 {phone_ip} (UDID:{udid[:10]}..., PID={pid}) 驱动已就绪！")
+                    return True
         finally:
             await ld.close()
     except Exception as exc:
         if not quiet:
             print(f"⚠️ [iOS 15/16 无线代激活提示] {phone_ip}: {exc}")
+        return False
     finally:
         _ACTIVE_IOS15_WIRELESS_JOBS.discard(phone_ip)
 
@@ -2152,8 +2166,23 @@ async def handle_self_activate_relay_client(
 
         writer.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
         await writer.drain()
+
         if target_port == 62078:
-            asyncio.create_task(_assist_ios15_wireless_self_activation(_normalize_ip_str(target_ip), quiet=quiet))
+            # 针对 iOS 15/16：立即派发独立后台任务（用 asyncio.wait 而非 wait_for，超时绝不 cancel 后台任务，
+            # 确保就算杀后台重开 :8900 经历 27s TIME_WAIT 也能在恢复瞬间 100% 完成无线激活！）
+            assist_task = asyncio.create_task(
+                _assist_ios15_wireless_self_activation(_normalize_ip_str(target_ip), quiet=quiet)
+            )
+            done, _ = await asyncio.wait({assist_task}, timeout=16.0)
+            if done:
+                try:
+                    if assist_task.result():
+                        return
+                except Exception:
+                    pass
+            else:
+                return
+
         if not quiet:
             tag = "RPPairing握手" if target_port == 49152 else f"CDTunnel隧道({target_port})"
             print(f"⚡ [无线重开自激活反射] 手机 {_normalize_ip_str(peer_ip)} -> {target_ip}:{target_port} [{tag}] 已接通")
@@ -2187,13 +2216,45 @@ def is_local_port_listening(port: int) -> bool:
 
 
 def ensure_relay_daemon_in_background(relay_port: int = 9101) -> bool:
-    """在电脑后台静默启动零弹窗 :9101 无线重开自激活反射守护进程（若已运行则直接返回 True）"""
+    """在电脑后台静默启动零弹窗且完全脱离父终端 Job Object 的 :9101 无线重开自激活反射守护进程"""
     if is_local_port_listening(relay_port):
         return True
+    py_exe = Path(sys.executable)
+    pyw_exe = py_exe.with_name("pythonw.exe")
+    runner_exe = str(pyw_exe if (os.name == "nt" and pyw_exe.is_file()) else py_exe)
+    script_path = str(Path(__file__).resolve())
+
+    # Windows 下优先通过 WMI Win32_Process.Create 由系统 WmiPrvSE 托管启动，100% 脱离任何 CLI / IDE 临时终端 Job 生命周期！
+    if os.name == "nt":
+        try:
+            cmd_str = f'"{runner_exe}" "{script_path}" --relay-only --relay-port {int(relay_port)} --quiet'
+            subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    f"Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{cmd_str}'; CurrentDirectory = '{str(PROJECT_ROOT)}' }} | Out-Null",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            for _ in range(15):
+                if is_local_port_listening(relay_port):
+                    return True
+                time.sleep(0.12)
+        except Exception:
+            pass
+
     creation_flags = 0
     if os.name == "nt":
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        creation_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
         )
     popen_kwargs: Dict[str, Any] = dict(
         cwd=str(PROJECT_ROOT),
@@ -2208,8 +2269,8 @@ def ensure_relay_daemon_in_background(relay_port: int = 9101) -> bool:
     try:
         subprocess.Popen(
             [
-                sys.executable,
-                str(Path(__file__).resolve()),
+                runner_exe,
+                script_path,
                 "--relay-only",
                 "--relay-port",
                 str(relay_port),

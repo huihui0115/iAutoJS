@@ -686,7 +686,7 @@ final class SelfPairingController: ObservableObject {
             }
 
             // 第二阶段：若无电脑/户外 4G&5G 未连通且非外部激活期，立即拉起单包内置 TunnelProv 10.7.0.1 瞬时自回环（多端口并发竞速）
-            let skipBuiltinForExternal = silentAuto && (self.appController?.jsRuntime.driver.isActive == true || self.isExternalActivationRecent)
+            let skipBuiltinForExternal = (self.appController?.jsRuntime.driver.isActive == true) || (silentAuto && self.isExternalActivationRecent)
             if finalRc != 0 && skipBuiltinForExternal {
                 Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
                 DispatchQueue.main.async {
@@ -753,7 +753,11 @@ final class SelfPairingController: ObservableObject {
 
             DispatchQueue.main.async {
                 self.releaseBusy()
-                if finalRc == 0 && probeOk {
+                if self.appController?.jsRuntime.driver.isActive == true {
+                    let msg = "本机自动激活成功 [局域网无线直通]"
+                    LogStore.shared.info(msg)
+                    self.phase = .activated(msg)
+                } else if finalRc == 0 && probeOk {
                     if hitPort > 0 {
                         UserDefaults.standard.set(Int(hitPort), forKey: Self.cachedRpPortKey)
                     }
@@ -815,12 +819,12 @@ final class SelfPairingController: ObservableObject {
             var hitChannel = "局域网/回环"
 
             for (host, port) in candidates {
-                if silentAuto, (self.appController?.jsRuntime.driver.isActive == true || self.isExternalActivationRecent) {
+                if self.appController?.jsRuntime.driver.isActive == true || (silentAuto && self.isExternalActivationRecent) {
                     Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
                     DispatchQueue.main.async {
                         self.releaseBusy()
                         if self.appController?.jsRuntime.driver.isActive == true {
-                            self.phase = .activated("驱动已由外部激活通道就绪")
+                            self.phase = .activated("本机自动激活成功 [局域网无线直通]")
                         } else {
                             self.phase = .idle
                         }
@@ -856,7 +860,7 @@ final class SelfPairingController: ObservableObject {
                 }
             }
 
-            let skipBuiltinForExternal = silentAuto && (self.appController?.jsRuntime.driver.isActive == true || self.isExternalActivationRecent)
+            let skipBuiltinForExternal = (self.appController?.jsRuntime.driver.isActive == true) || (silentAuto && self.isExternalActivationRecent)
             if finalRc != 0 && skipBuiltinForExternal {
                 Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
                 DispatchQueue.main.async {
@@ -921,7 +925,11 @@ final class SelfPairingController: ObservableObject {
 
             DispatchQueue.main.async {
                 self.releaseBusy()
-                if finalRc == 0 && probeOk {
+                if self.appController?.jsRuntime.driver.isActive == true {
+                    let msg = "本机自动激活成功 [局域网无线直通]"
+                    LogStore.shared.info(msg)
+                    self.phase = .activated(msg)
+                } else if finalRc == 0 && probeOk {
                     let msg = "本机自动激活成功 [\(hitChannel)] (Session:\(finalUuid.prefix(8)))"
                     LogStore.shared.info(msg)
                     self.phase = .activated(msg)

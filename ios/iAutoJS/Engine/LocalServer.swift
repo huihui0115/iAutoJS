@@ -252,7 +252,10 @@ final class LocalServer: ObservableObject {
                 guard let self = self else { return }
                 switch state {
                 case .ready:
-                    DispatchQueue.main.async { self.isListening = true }
+                    DispatchQueue.main.async {
+                        self.isListening = true
+                        self.controller.attemptAutoSelfActivationOnLaunch()
+                    }
                     let ip = SelfRunnerBridge.localWiFiIPAddress()
                     LogStore.shared.info("iAutoJS Web Studio v1.0.1 已启动: http://\(ip):\(self.port)")
                 case .failed(let err):
