@@ -335,6 +335,24 @@ def sync_pairing_record_to_phone(
         if not raw_plist:
             return
 
+        # 同步缓存一份至本地 .iauto/lockdown_cache/<udid>.plist 及 IP->UDID 快速索引，供 :9101 无线自激活守护 0.15s 免插线秒级激活
+        try:
+            cache_dir = Path(__file__).resolve().parent.parent / ".iauto" / "lockdown_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (cache_dir / f"{udid}.plist").write_bytes(raw_plist)
+            if phone_wifi_ip and phone_wifi_ip != "127.0.0.1":
+                idx_file = cache_dir / "ip_index.json"
+                idx_map: dict = {}
+                if idx_file.is_file():
+                    try:
+                        idx_map = json.loads(idx_file.read_text("utf-8"))
+                    except Exception:
+                        idx_map = {}
+                idx_map[phone_wifi_ip] = udid
+                idx_file.write_text(json.dumps(idx_map, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
         req = urllib.request.Request(
             f"http://127.0.0.1:{local_port}/api/pair/import?kind=lockdown",
             data=raw_plist,

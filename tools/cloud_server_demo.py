@@ -1886,6 +1886,165 @@ def _is_allowed_relay_target(
     return False
 
 
+import urllib.request
+
+_ACTIVE_IOS15_WIRELESS_JOBS: set[str] = set()
+_IOS15_IP_TO_UDID_CACHE: dict[str, str] = {}
+_DIRECT_RELAY_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _relay_phone_http_json(phone_ip: str, method: str, path: str, body: Optional[dict] = None, timeout: float = 12.0) -> dict:
+    url = f"http://{phone_ip}:8900{path}"
+    raw_body = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if raw_body is not None else {}
+    req = urllib.request.Request(url, data=raw_body, headers=headers, method=method)
+    with _DIRECT_RELAY_HTTP_OPENER.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _load_cached_lockdown_pair_record(udid: str) -> Optional[dict]:
+    if not udid:
+        return None
+    import plistlib
+
+    candidates = [
+        Path(__file__).resolve().parent.parent / ".iauto" / "lockdown_cache" / f"{udid}.plist",
+        Path(os.environ.get("ALLUSERSPROFILE", r"C:\ProgramData")) / "Apple" / "Lockdown" / f"{udid}.plist",
+        Path("/var/db/lockdown") / f"{udid}.plist",
+        Path("/var/lib/lockdown") / f"{udid}.plist",
+    ]
+    for p in candidates:
+        try:
+            if p.is_file():
+                obj = plistlib.loads(p.read_bytes())
+                if isinstance(obj, dict) and obj.get("HostCertificate"):
+                    return obj
+        except Exception:
+            pass
+    return None
+
+
+async def _assist_ios15_wireless_self_activation(phone_ip: str, quiet: bool = False) -> None:
+    """
+    针对 iOS 15/16 (如 iPhone 6s Plus / iPhone 7)：
+    当手机冷启动向 :9101 发起 lockdownd:62078 无线自激活请求时，利用服务端标准 OpenSSL 栈纯无线免 USB 秒级完成 testmanagerd DTX 授权，
+    彻底规避 iOS 15 testmanagerd.lockdown.secure SecureTransport 对移动端 rustls 扩展的兼容性断连！
+    """
+    if phone_ip in _ACTIVE_IOS15_WIRELESS_JOBS:
+        return
+    _ACTIVE_IOS15_WIRELESS_JOBS.add(phone_ip)
+    try:
+        # 手机冷启动时 didBecomeActive 可能比 NWListener(:8900) 就绪早 100~300ms，执行短退避重试等待 :8900 端口监听就绪
+        st: Optional[dict] = None
+        for _ in range(10):
+            try:
+                st = await asyncio.to_thread(_relay_phone_http_json, phone_ip, "GET", "/api/status", None, 2.0)
+                if isinstance(st, dict):
+                    break
+            except Exception:
+                await asyncio.sleep(0.25)
+        if not isinstance(st, dict) or st.get("driverActive"):
+            return
+        pid = int(st.get("pid") or 0)
+        sys_ver = str(st.get("systemVersion") or "15.0").split(".")[0]
+        major = int(sys_ver) if sys_ver.isdigit() else 15
+        if pid <= 0 or major >= 17:
+            return
+
+        from typing import cast
+        from pymobiledevice3.dtx import NSUUID
+        from pymobiledevice3.lockdown import create_using_mobdev2, create_using_tcp
+        from pymobiledevice3.services.dvt.testmanaged.dtx_services import XCTestManager_DaemonConnectionInterface
+        from pymobiledevice3.services.dvt.testmanaged.xcuitest import ProxyIdeToDaemonService, _TestManagerProvider
+
+        cache_dir = Path(__file__).resolve().parent.parent / ".iauto" / "lockdown_cache"
+        idx_file = cache_dir / "ip_index.json"
+        cached_udid = _IOS15_IP_TO_UDID_CACHE.get(phone_ip, "")
+        if not cached_udid and idx_file.is_file():
+            try:
+                cached_udid = str(json.loads(idx_file.read_text("utf-8")).get(phone_ip) or "")
+            except Exception:
+                cached_udid = ""
+
+        ld = None
+        if cached_udid:
+            try:
+                pr = _load_cached_lockdown_pair_record(cached_udid)
+                ld = await asyncio.wait_for(
+                    create_using_tcp(hostname=phone_ip, identifier=cached_udid, pair_record=pr, autopair=False),
+                    timeout=3.5,
+                )
+            except Exception:
+                ld = None
+
+        # 若手机换了 DHCP 新 IP，优先仅在 .iauto/lockdown_cache/*.plist 专属设备池中快速匹配（0.1s 级，免扫系统上百个历史无关 plist），未命中再走 mobdev2 全量匹配
+        if ld is None and cache_dir.is_dir():
+            import plistlib
+            for p_file in cache_dir.glob("*.plist"):
+                cand_udid = p_file.stem
+                if cand_udid == cached_udid:
+                    continue
+                try:
+                    pr_cand = plistlib.loads(p_file.read_bytes())
+                    ld = await asyncio.wait_for(
+                        create_using_tcp(hostname=phone_ip, identifier=cand_udid, pair_record=pr_cand, autopair=False),
+                        timeout=2.5,
+                    )
+                    cached_udid = cand_udid
+                    break
+                except Exception:
+                    ld = None
+
+        if ld is None:
+            ld = await asyncio.wait_for(create_using_mobdev2(hostname=phone_ip), timeout=25.0)
+
+        udid = str(ld.udid or cached_udid or "")
+        if udid:
+            _IOS15_IP_TO_UDID_CACHE[phone_ip] = udid
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                idx_map = json.loads(idx_file.read_text("utf-8")) if idx_file.is_file() else {}
+                if idx_map.get(phone_ip) != udid:
+                    idx_map[phone_ip] = udid
+                    idx_file.write_text(json.dumps(idx_map, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        try:
+            sid = NSUUID.uuid4()
+            sid_str = str(sid).upper()
+            ctrl_tm = _TestManagerProvider(ld)
+            main_tm = _TestManagerProvider(ld)
+            async with ctrl_tm, main_tm:
+                ctrl_proxy = ProxyIdeToDaemonService(ctrl_tm)
+                main_proxy = ProxyIdeToDaemonService(main_tm)
+                async with ctrl_proxy, main_proxy:
+                    ctrl_daemon = cast(XCTestManager_DaemonConnectionInterface, ctrl_proxy.service.remote_service)
+                    main_daemon = cast(XCTestManager_DaemonConnectionInterface, main_proxy.service.remote_service)
+                    await ctrl_daemon.init_ctrl_session(major)
+                    await main_daemon._IDE_initiateSessionWithIdentifier_forClient_atPath_protocolVersion_(
+                        sid, "iAutoJS", "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild", 36
+                    )
+                    auth_ok = await ctrl_daemon.authorize_test(major, pid)
+                    if not auth_ok:
+                        return
+                    await asyncio.to_thread(
+                        _relay_phone_http_json, phone_ip, "POST", "/api/probe/xctest", {"sessionUUID": sid_str}, 8.0
+                    )
+                    await asyncio.to_thread(_relay_phone_http_json, phone_ip, "POST", "/api/probe/session", {}, 6.0)
+                    await asyncio.to_thread(
+                        _relay_phone_http_json, phone_ip, "POST", "/api/probe/enable-automation", {}, 15.0
+                    )
+                    if not quiet:
+                        print(f"🎉 [iOS {major} 纯无线秒级自激活成功] 手机 {phone_ip} (UDID:{udid[:10]}..., PID={pid}) 驱动已就绪！")
+        finally:
+            await ld.close()
+    except Exception as exc:
+        if not quiet:
+            print(f"⚠️ [iOS 15/16 无线代激活提示] {phone_ip}: {exc}")
+    finally:
+        _ACTIVE_IOS15_WIRELESS_JOBS.discard(phone_ip)
+
+
 async def _pipe_tcp_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         while True:
@@ -1982,6 +2141,8 @@ async def handle_self_activate_relay_client(
 
         writer.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
         await writer.drain()
+        if target_port == 62078:
+            asyncio.create_task(_assist_ios15_wireless_self_activation(_normalize_ip_str(target_ip), quiet=quiet))
         if not quiet:
             tag = "RPPairing握手" if target_port == 49152 else f"CDTunnel隧道({target_port})"
             print(f"⚡ [无线重开自激活反射] 手机 {_normalize_ip_str(peer_ip)} -> {target_ip}:{target_port} [{tag}] 已接通")
