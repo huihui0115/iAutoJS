@@ -13,11 +13,14 @@ final class LocalServer: ObservableObject {
     @Published private(set) var port: UInt16 = 8900
 
     private var listener: NWListener?
+    private var shouldKeepListening: Bool = false
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private let ioQueue = DispatchQueue(label: "com.iautojs.httpserver.io", qos: .userInitiated)
     private let workerQueue = DispatchQueue(label: "com.iautojs.httpserver.worker", qos: .userInitiated, attributes: .concurrent)
-    /// 限制重计算/慢耗时路由最大并发数（覆盖截屏/节点树/OCR/找图/下载），防 2GB 老机型爆内存与 /api/js/stop 饥饿
+    /// 独立拆分截屏、节点树与视觉重计算信号量：彻底消除 Web Studio 点击『刷新画面&节点』时 /api/screenshot 与 /api/nodes 互相抢锁弹 429 裂图
     private let slowRouteSemaphore = DispatchSemaphore(value: 3)
+    private let screenshotSemaphore = DispatchSemaphore(value: 2)
+    private let nodeTreeSemaphore = DispatchSemaphore(value: 1)
     private let heavyVisionSemaphore = DispatchSemaphore(value: 2)
     private let broadcastHub = ScreenBroadcastHub()
     private unowned let controller: AppController
@@ -227,7 +230,15 @@ final class LocalServer: ObservableObject {
     }
 
     func start() {
-        guard listener == nil else { return }
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.shouldKeepListening = true
+            self.startListenerOnIOQueue()
+        }
+    }
+
+    private func startListenerOnIOQueue() {
+        guard listener == nil, shouldKeepListening else { return }
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             LogStore.shared.error("无效的 HTTP 端口: \(port)")
             return
@@ -237,7 +248,7 @@ final class LocalServer: ObservableObject {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
             let newListener = try NWListener(using: params, on: nwPort)
-            newListener.stateUpdateHandler = { [weak self] state in
+            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
                 guard let self = self else { return }
                 switch state {
                 case .ready:
@@ -246,7 +257,16 @@ final class LocalServer: ObservableObject {
                     LogStore.shared.info("iAutoJS Web Studio v1.0.1 已启动: http://\(ip):\(self.port)")
                 case .failed(let err):
                     DispatchQueue.main.async { self.isListening = false }
-                    LogStore.shared.error("HTTP 服务启动失败: \(err.localizedDescription)")
+                    LogStore.shared.error("HTTP 服务监听异常 (\(err.localizedDescription))，将在 0.8s 后自动恢复...")
+                    if self.listener === newListener {
+                        newListener?.cancel()
+                        self.listener = nil
+                    }
+                    if self.shouldKeepListening {
+                        self.ioQueue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                            self?.startListenerOnIOQueue()
+                        }
+                    }
                 case .cancelled:
                     DispatchQueue.main.async { self.isListening = false }
                 default:
@@ -267,6 +287,7 @@ final class LocalServer: ObservableObject {
         broadcastHub.stopAll()
         ioQueue.async { [weak self] in
             guard let self = self else { return }
+            self.shouldKeepListening = false
             self.listener?.cancel()
             self.listener = nil
             let conns = Array(self.activeConnections.values)
@@ -775,11 +796,11 @@ final class LocalServer: ObservableObject {
 
         // 实时画面、节点树、OCR、取色、框选截小图模板与 Accelerate 找图测试
         case ("GET", "/api/nodes"):
-            guard heavyVisionSemaphore.wait(timeout: .now() + 2.5) == .success else {
+            guard nodeTreeSemaphore.wait(timeout: .now() + 8.0) == .success else {
                 sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "节点树查询繁忙，请稍候重试"])
                 return
             }
-            defer { heavyVisionSemaphore.signal() }
+            defer { nodeTreeSemaphore.signal() }
             let maxDepth = Int(query["maxDepth"] ?? "28") ?? 28
             let maxNodes = Int(query["maxNodes"] ?? "600") ?? 600
             let maxChildren = Int(query["maxChildren"] ?? "80") ?? 80
@@ -792,11 +813,11 @@ final class LocalServer: ObservableObject {
             )
             sendJSON(connection: connection, object: res)
         case ("GET", "/api/screenshot"):
-            guard heavyVisionSemaphore.wait(timeout: .now() + 2.0) == .success else {
+            guard screenshotSemaphore.wait(timeout: .now() + 5.0) == .success else {
                 sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "截屏队列繁忙"])
                 return
             }
-            defer { heavyVisionSemaphore.signal() }
+            defer { screenshotSemaphore.signal() }
             let q = Double(query["q"] ?? "0.62") ?? 0.62
             do {
                 let data = try SelfRunnerBridge.captureScreenshotJPEG(quality: q)
@@ -1448,7 +1469,7 @@ final class LocalServer: ObservableObject {
           <label style="font-weight:400;color:var(--sub);cursor:pointer;" title="开启后每 0.55 秒自动同步手机画面">
             <input type="checkbox" id="chkLive" onchange="toggleLiveStream()" /> 实时流
           </label>
-          <button class="xs" onclick="refreshSnapshotAndTree()">🔄 刷新画面&amp;节点</button>
+          <button id="btnRefreshAll" class="xs" onclick="refreshSnapshotAndTree()">🔄 刷新画面&amp;节点</button>
         </div>
       </div>
       <div class="toolbar">
@@ -1862,6 +1883,9 @@ final class LocalServer: ObservableObject {
 
     let liveTimer = null;
     let isMjpegLive = false;
+    let statusInFlight = false;
+    let logsInFlight = false;
+    let refreshAllInFlight = false;
     let scriptsList = [];
     let currentScriptId = '';
     let dragStart = null;
@@ -1903,11 +1927,15 @@ final class LocalServer: ObservableObject {
     }
 
     async function fetchStatus() {
+      if (statusInFlight) return;
+      statusInFlight = true;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 4500);
       try {
-        const r = await fetch('/api/status').then(x => x.json());
+        const r = await fetch('/api/status', { signal: ctrl.signal }).then(x => x.json());
         r.loaded = true;
         deviceStatus = r;
-        document.getElementById('verBadge').textContent = 'v' + (r.appVersion || '0.5.0');
+        document.getElementById('verBadge').textContent = 'v' + (r.appVersion || '1.0.1');
         const drv = document.getElementById('drvBadge');
         drv.textContent = r.driverActive ? ('已激活 · ' + (r.foregroundApp || '就绪')) : '驱动未激活';
         drv.className = 'badge ' + (r.driverActive ? 'ok' : 'err');
@@ -1920,7 +1948,16 @@ final class LocalServer: ObservableObject {
         kaBtn.textContent = '后台保活: ' + (r.keepAliveActive ? '开' : '关');
         kaBtn.classList.toggle('active', !!r.keepAliveActive);
         syncCanvasSize();
-      } catch (e) {}
+      } catch (e) {
+        const drv = document.getElementById('drvBadge');
+        if (drv) {
+          drv.textContent = '连接已断开 · 请在手机打开 iAutoJS';
+          drv.className = 'badge err';
+        }
+      } finally {
+        clearTimeout(timer);
+        statusInFlight = false;
+      }
     }
 
     function syncOffscreenFromImg() {
@@ -2013,7 +2050,7 @@ final class LocalServer: ObservableObject {
       if (stageEl) new ResizeObserver(() => syncCanvasSize()).observe(stageEl);
     }
 
-    function refreshScreenshotOnly() {
+    function refreshScreenshotOnly(retried) {
       return new Promise((resolve) => {
         const img = document.getElementById('screenImg');
         isMjpegLive = false;
@@ -2027,7 +2064,11 @@ final class LocalServer: ObservableObject {
           resolve();
         };
         img.onerror = () => {
-          img.title = '截屏失败 (503/429)：请确认手机已解锁且驱动已激活';
+          if (!retried) {
+            setTimeout(() => { refreshScreenshotOnly(true).then(resolve); }, 350);
+            return;
+          }
+          img.title = '截屏失败：请确认手机未锁屏、iAutoJS 正在运行且驱动已激活';
           const badge = document.getElementById('nodeCount');
           if (badge && !badge.textContent.includes('截屏受阻')) {
             badge.textContent = (badge.textContent || '0') + ' · 截屏受阻';
@@ -2039,29 +2080,54 @@ final class LocalServer: ObservableObject {
     }
 
     async function refreshSnapshotAndTree() {
-      imageMatches = [];
-      colorHitMarker = null;
-      sliderGapMarker = null;
-      if (!deviceStatus.loaded) await fetchStatus();
-      await Promise.all([refreshScreenshotOnly(), fetchNodes()]);
-      syncCanvasSize();
+      if (refreshAllInFlight) return;
+      refreshAllInFlight = true;
+      const btn = document.getElementById('btnRefreshAll');
+      if (btn) { btn.disabled = true; btn.textContent = '⏳ 获取中...'; }
+      try {
+        imageMatches = [];
+        colorHitMarker = null;
+        sliderGapMarker = null;
+        if (!deviceStatus.loaded) await fetchStatus();
+        await Promise.all([refreshScreenshotOnly(false), fetchNodes()]);
+        syncCanvasSize();
+        fetchStatus();
+      } finally {
+        refreshAllInFlight = false;
+        if (btn) { btn.disabled = false; btn.textContent = '🔄 刷新画面&节点'; }
+      }
     }
 
     async function fetchNodes() {
+      const box = document.getElementById('treeList');
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 9000);
       try {
-        const r = await fetch('/api/nodes?maxDepth=30&maxNodes=750').then(x => x.json());
+        const resp = await fetch('/api/nodes?maxDepth=28&maxNodes=650', { signal: ctrl.signal });
+        const r = await resp.json();
         allNodes = r.nodes || [];
         nodesByUid = {};
         allNodes.forEach(n => { nodesByUid[n.uid] = n; });
         document.getElementById('nodeCount').textContent = allNodes.length + (r.costMs ? ` (${r.costMs}ms)` : '');
-        renderTree();
+        if (!allNodes.length && box) {
+          const reason = r.error || r.message || (Array.isArray(r.errors) && r.errors.length ? r.errors.join('; ') : '当前屏幕未返回节点（请确认手机已解锁且驱动已激活）');
+          box.innerHTML = `<div style="padding:10px;color:#ff7b72;">⚠️ 未获取到节点: ${escapeHtml(reason)}</div>`;
+        } else {
+          renderTree();
+        }
         if (selectedNode) {
           const updated = allNodes.find(n => n.uid === selectedNode.uid);
           if (updated) selectedNode = updated;
           evaluateNodeMatchesLive();
         }
         drawOverlay();
-      } catch (e) {}
+      } catch (e) {
+        if (box) {
+          box.innerHTML = `<div style="padding:10px;color:#ff7b72;">⚠️ 节点请求失败 (${escapeHtml(e.message || String(e))})：请确认手机上 iAutoJS 正在后台运行且处于同一局域网</div>`;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     function startPollingFallbackLive() {
@@ -3534,15 +3600,23 @@ final class LocalServer: ObservableObject {
     }
 
     async function fetchLogs() {
+      if (logsInFlight) return;
+      logsInFlight = true;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 4000);
       try {
-        const r = await fetch('/api/logs?limit=180').then(x => x.json());
+        const r = await fetch('/api/logs?limit=180', { signal: ctrl.signal }).then(x => x.json());
         const box = document.getElementById('logBox');
         const atBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 40;
         box.innerHTML = (r.logs || []).map(x =>
           `<div class="log-${x.level}">[${escapeHtml(x.timestamp)}] [${x.level}] ${escapeHtml(x.message)}</div>`
         ).join('');
         if (atBottom) box.scrollTop = box.scrollHeight;
-      } catch (e) {}
+      } catch (e) {
+      } finally {
+        clearTimeout(timer);
+        logsInFlight = false;
+      }
     }
 
     function escapeHtml(s) {

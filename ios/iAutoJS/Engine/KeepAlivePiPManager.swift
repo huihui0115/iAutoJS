@@ -87,6 +87,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     private var audioWanted: Bool = false
     private var locationWanted: Bool = false
     private var hasLoggedLocationDeniedWarn: Bool = false
+    private var isAppInForeground: Bool = true
     private var bannerSnapshot: String = "待命"
     private var silentPlayer: AVAudioPlayer?
     private var audioWatchdogTimer: DispatchSourceTimer?
@@ -152,6 +153,18 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             self,
             selector: #selector(handleDidEnterBackground(_:)),
             name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive(_:)),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleWillResignActive(_:)),
+            name: UIApplication.willResignActiveNotification,
             object: nil
         )
         nc.addObserver(
@@ -296,17 +309,25 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     @discardableResult
     private func configureAudioSession(forPiP: Bool = false) -> Bool {
         let session = AVAudioSession.sharedInstance()
-        do {
-            stateLock.lock()
-            ignoreVolumeUntilUptime = max(ignoreVolumeUntilUptime, ProcessInfo.processInfo.systemUptime + 0.8)
-            stateLock.unlock()
-            // 苹果 AVKit 铁律：带 .mixWithOthers 会导致 startPictureInPicture 直接报 AVKitErrorDomain -1001；
-            // 开启或准备画中画时必须使用 .playback + .moviePlayback + 空 options！
-            if forPiP || autoStartPiPOnBackground || isPiPActive {
+        stateLock.lock()
+        ignoreVolumeUntilUptime = max(ignoreVolumeUntilUptime, ProcessInfo.processInfo.systemUptime + 0.8)
+        let inForeground = isAppInForeground
+        stateLock.unlock()
+
+        // 苹果 AVKit 铁律：前台启动或维持画中画时需 .playback + .moviePlayback + 空 options；
+        // 但一旦 App 已在后台且画中画未开启（或前台 TikTok 正在播放有声视频抢占独占通道），必须立即使用 [.mixWithOthers] 混音保活，否则后台 setActive 会报 CannotInterruptOthers 导致进程 22s 后被挂起断连！
+        let wantExclusiveMovie = forPiP || isPiPActive || (autoStartPiPOnBackground && inForeground)
+        if wantExclusiveMovie {
+            do {
                 try session.setCategory(.playback, mode: .moviePlayback, options: [])
-            } else {
-                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+                return true
+            } catch {
+                // 若前台其它 App 正在独占发声导致无 mixWithOthers 激活失败，自动回退混音保活保住进程不死
             }
+        }
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
             return true
         } catch {
@@ -425,13 +446,41 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
         }
     }
 
+    @objc private func handleWillResignActive(_ notification: Notification) {
+        stateLock.lock()
+        isAppInForeground = false
+        stateLock.unlock()
+    }
+
+    @objc private func handleDidBecomeActive(_ notification: Notification) {
+        stateLock.lock()
+        isAppInForeground = true
+        stateLock.unlock()
+    }
+
     @objc private func handleDidEnterBackground(_ notification: Notification) {
+        stateLock.lock()
+        isAppInForeground = false
+        stateLock.unlock()
         guard isAudioWanted || (isScriptRunningProvider?() ?? false) else { return }
         beginTransientBackgroundShield(reason: "EnterBackgroundRelay")
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             if self.isAudioWanted && self.silentPlayer?.isPlaying != true {
                 self.startSilentAudioOnAudioQueue(rebuildPlayer: false)
+            }
+        }
+        // 退入后台 1.2s 后若画中画未处于活跃态（如 iOS 15 未弹出或用户手动关闭悬浮窗），自动切回 [.mixWithOthers] 无感混音模式，确保前台刷有声 TikTok 绝不打断后台 :8900 服务
+        audioQueue.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self = self, self.isAudioWanted else { return }
+            self.stateLock.lock()
+            let bg = !self.isAppInForeground
+            self.stateLock.unlock()
+            if bg && !self.isPiPActive {
+                _ = self.configureAudioSession(forPiP: false)
+                if self.silentPlayer == nil || self.silentPlayer?.isPlaying != true {
+                    self.startSilentAudioOnAudioQueue(rebuildPlayer: false)
+                }
             }
         }
     }
@@ -1208,10 +1257,20 @@ extension KeepAlivePiPManager: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         stateLock.lock()
         stashGeneration &+= 1
+        let bg = !isAppInForeground
         stateLock.unlock()
         stopRenderLoop()
         DispatchQueue.main.async { self.isPiPActive = false }
-        LogStore.shared.info("画中画悬浮窗已收起（已自动停止渲染循环以节省显存）")
+        if bg && isAudioWanted {
+            audioQueue.async { [weak self] in
+                guard let self = self, self.isAudioWanted else { return }
+                _ = self.configureAudioSession(forPiP: false)
+                if self.silentPlayer?.isPlaying != true {
+                    self.startSilentAudioOnAudioQueue(rebuildPlayer: false)
+                }
+            }
+        }
+        LogStore.shared.info("画中画悬浮窗已收起（已自动切换后台无感混音保活并停止渲染循环以节省显存）")
     }
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {

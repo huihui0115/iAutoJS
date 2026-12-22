@@ -84,6 +84,8 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         // 各 Tab 子视图已各自持有独立的 @ObservedObject，此处不再全量级联转发 6 个子对象的 objectWillChange（显著降低 iPhone 7 无效 SwiftUI 重绘与发热）
         refreshDeviceState()
         localServer.start()
+        // 启动即默认激活微幅无感后台保活，确保用户切到 TikTok 使用电脑 Web Studio (:8900) 抓节点与投屏时永不被后台挂起断连
+        keepAliveManager.setBackgroundAudioEnabled(true)
 
         // 杀后台重进 App 全自动无感自激活：冷启动 0.8s 首次触发 + 用户点完首次『允许本地网络』系统弹窗切回前台时立即自动触发 + 6s 温和兜底复查
         didBecomeActiveObserver = NotificationCenter.default.addObserver(
@@ -91,7 +93,11 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.attemptAutoSelfActivationOnLaunch()
+            guard let self = self else { return }
+            if !self.localServer.isListening {
+                self.localServer.start()
+            }
+            self.attemptAutoSelfActivationOnLaunch()
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
