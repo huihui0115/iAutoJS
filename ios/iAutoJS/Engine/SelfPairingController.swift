@@ -794,21 +794,24 @@ final class SelfPairingController: ObservableObject {
         if let manualEp = manual {
             candidates = [manualEp]
         } else {
-            candidates.append(("10.7.0.1", UInt16(62078)))
+            // iOS 15/16 lockdownd:62078 硬绑定在物理 en0 Wi-Fi 网卡上，优先直走局域网 :9101 反射一击即中（免等 10.7.0.1 超时）
             for spec in buildRelayHostSpecs(localWiFiIP: wifiIP) {
                 candidates.append((spec, UInt16(62078)))
             }
+            candidates.append(("10.7.0.1", UInt16(62078)))
             candidates.append(("127.0.0.1", UInt16(62078)))
             if wifiIP != "127.0.0.1" {
                 candidates.append((wifiIP, UInt16(62078)))
             }
         }
+        let hasExplicitManual = (manual != nil)
         let retainedCtx = Unmanaged.passRetained(self).toOpaque()
 
         Self.spawnLargeStackRustThread(name: "com.iautojs.rust.ldself") {
             var finalRc: Int32 = 1
             var finalUuid = ""
             var finalErr = ""
+            var bestProtocolErr = ""
             var hitChannel = "局域网/回环"
 
             for (host, port) in candidates {
@@ -841,7 +844,11 @@ final class SelfPairingController: ObservableObject {
                 }
                 finalRc = rc
                 finalUuid = Self.readCStr(res.session_uuid)
-                finalErr = Self.readCStr(res.error)
+                let curErr = Self.readCStr(res.error)
+                finalErr = curErr
+                if !curErr.isEmpty && !curErr.hasPrefix("连接 lockdownd") {
+                    bestProtocolErr = curErr
+                }
                 iauto_result_free(&res)
                 if rc == 0 {
                     hitChannel = host.hasPrefix("via:") ? "局域网反射" : (host == "10.7.0.1" ? "10.7.0.1回环" : "本机直连")
@@ -863,8 +870,8 @@ final class SelfPairingController: ObservableObject {
                 return
             }
 
-            // 若常规通道未通且全权限单包内嵌了 TunnelProv.appex，则按需拉起内置 10.7.0.1 回环激活完即关
-            if finalRc != 0 && BuiltinLoopbackTunnel.shared.hasEmbeddedExtensionBundle {
+            // 若常规通道未通且非手动单端点调试、且内嵌了 TunnelProv.appex，则按需尝试内置 10.7.0.1 回环
+            if finalRc != 0 && !hasExplicitManual && BuiltinLoopbackTunnel.shared.hasEmbeddedExtensionBundle {
                 DispatchQueue.main.async {
                     self.phase = .activating("正在启动单包内置瞬时回环自激活...")
                 }
@@ -894,14 +901,20 @@ final class SelfPairingController: ObservableObject {
                     }
                     finalRc = rc
                     finalUuid = Self.readCStr(res.session_uuid)
-                    finalErr = Self.readCStr(res.error)
-                    iauto_result_free(&res)
+                    let tunErr = Self.readCStr(res.error)
                     if rc == 0 {
+                        finalErr = ""
                         hitChannel = "单包内置回环"
+                    } else if bestProtocolErr.isEmpty {
+                        finalErr = tunErr
                     }
+                    iauto_result_free(&res)
                 } else {
                     LogStore.shared.warn("内置回环未启动: \(tunMsg)")
                 }
+            }
+            if finalRc != 0 && !bestProtocolErr.isEmpty {
+                finalErr = bestProtocolErr
             }
             Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
             let (probeOk, probeErr) = self.consumeAuthorizedProbeResult()

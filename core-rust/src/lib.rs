@@ -9,7 +9,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::ptr;
 use std::time::Duration;
 
-use idevice::dvt::{message::AuxValue, remote_server::RemoteServerClient};
+#[allow(unused_imports)]
+use idevice::dvt::message::{Aux, AuxValue, Message, MessageHeader, PayloadHeader};
 use idevice::lockdown::LockdownClient;
 use idevice::pairing_file::PairingFile;
 use idevice::remote_pairing::{
@@ -17,6 +18,7 @@ use idevice::remote_pairing::{
     RpPairingFile, RpPairingSocket,
 };
 use idevice::rsd::RsdHandshake;
+#[allow(unused_imports)]
 use idevice::{tcp, Idevice, IdeviceError, RemoteXpcClient};
 use plist::{Dictionary, Uid, Value};
 use tokio::net::{TcpListener, TcpStream};
@@ -649,9 +651,165 @@ async fn establish_tunnel_port_and_key_with_stream(
     Ok((tunnel_port, psk, Box::new(rpc)))
 }
 
+/// 轻量级直连 DTX 会话：直接按 message identifier 关联请求与回复帧，
+/// 彻底规避 RemoteServerClient 在服务端返回负 channel 号 (-1) 时将回复帧丢弃导致的 8s+8s 假超时，
+/// 并在进程内加载 XCTest 回调期间持续自动应答对端反向通道 ACK。
+struct RawDtxConn<R: idevice::ReadWrite> {
+    io: R,
+    next_id: u32,
+}
+
+impl<R: idevice::ReadWrite> RawDtxConn<R> {
+    fn new(io: R) -> Self {
+        Self { io, next_id: 1 }
+    }
+
+    async fn write_empty_ack(&mut self, incoming_id: u32, reply_wire_ch: i32) {
+        use tokio::io::AsyncWriteExt;
+        let mut ack = Vec::with_capacity(48);
+        ack.extend_from_slice(&0x1F3D5B79u32.to_le_bytes());
+        ack.extend_from_slice(&32u32.to_le_bytes());
+        ack.extend_from_slice(&0u16.to_le_bytes());
+        ack.extend_from_slice(&1u16.to_le_bytes());
+        ack.extend_from_slice(&16u32.to_le_bytes());
+        ack.extend_from_slice(&incoming_id.to_le_bytes());
+        ack.extend_from_slice(&1u32.to_le_bytes());
+        ack.extend_from_slice(&reply_wire_ch.to_le_bytes());
+        ack.extend_from_slice(&0u32.to_le_bytes());
+        ack.extend_from_slice(&[0u8; 16]);
+        let _ = self.io.write_all(&ack).await;
+        let _ = self.io.flush().await;
+    }
+
+    async fn send_fire_and_forget(
+        &mut self,
+        channel: i32,
+        method: &str,
+        args: Option<Vec<AuxValue>>,
+    ) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let id = self.next_id;
+        self.next_id += 1;
+        let hdr = MessageHeader::new(0, 1, id, 0, channel, false);
+        let msg = Message::new(
+            hdr,
+            PayloadHeader::method_invocation(),
+            args.map(Aux::from_values),
+            Some(Value::String(method.into())),
+        );
+        self.io
+            .write_all(&msg.serialize())
+            .await
+            .map_err(|e| format!("DTX 发送 {method} 失败: {e}"))?;
+        self.io
+            .flush()
+            .await
+            .map_err(|e| format!("DTX 刷新 {method} 失败: {e}"))?;
+        Ok(())
+    }
+
+    async fn call_with_reply(
+        &mut self,
+        channel: i32,
+        method: &str,
+        args: Option<Vec<AuxValue>>,
+        wait_dur: Duration,
+    ) -> Result<Message, String> {
+        use tokio::io::AsyncWriteExt;
+        let req_id = self.next_id;
+        self.next_id += 1;
+        let hdr = MessageHeader::new(0, 1, req_id, 0, channel, true);
+        let msg = Message::new(
+            hdr,
+            PayloadHeader::method_invocation(),
+            args.map(Aux::from_values),
+            Some(Value::String(method.into())),
+        );
+        self.io
+            .write_all(&msg.serialize())
+            .await
+            .map_err(|e| format!("DTX 发送 {method} 失败: {e}"))?;
+        self.io
+            .flush()
+            .await
+            .map_err(|e| format!("DTX 刷新 {method} 失败: {e}"))?;
+
+        tokio::time::timeout(wait_dur, async {
+            loop {
+                let incoming = Message::from_reader(&mut self.io)
+                    .await
+                    .map_err(|e| format!("DTX 读取 {method} 响应失败: {e}"))?;
+                let raw_hdr = incoming.message_header.serialize();
+                if raw_hdr.len() >= 32 {
+                    let in_id =
+                        u32::from_le_bytes([raw_hdr[16], raw_hdr[17], raw_hdr[18], raw_hdr[19]]);
+                    let conv_idx =
+                        u32::from_le_bytes([raw_hdr[20], raw_hdr[21], raw_hdr[22], raw_hdr[23]]);
+                    let exp_reply =
+                        u32::from_le_bytes([raw_hdr[28], raw_hdr[29], raw_hdr[30], raw_hdr[31]])
+                            == 1;
+                    if conv_idx > 0 && in_id == req_id {
+                        return Ok(incoming);
+                    }
+                    if conv_idx == 0 && exp_reply {
+                        let reply_wire_ch = -incoming.message_header.channel;
+                        self.write_empty_ack(in_id, reply_wire_ch).await;
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| format!("等待 {method} 响应超时"))?
+    }
+
+    async fn open_channel(&mut self, code: u32, identifier: &str) -> Result<i32, String> {
+        let ident_bytes = archive_to_bplist({
+            let mut objects = Vec::with_capacity(2);
+            objects.push(Value::String("$null".into()));
+            objects.push(Value::String(identifier.into()));
+            let mut top = Dictionary::new();
+            top.insert("root".into(), Value::Uid(Uid::new(1)));
+            let mut archive = Dictionary::new();
+            archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+            archive.insert("$objects".into(), Value::Array(objects));
+            archive.insert("$top".into(), Value::Dictionary(top));
+            archive.insert("$version".into(), Value::Integer(100000u64.into()));
+            Value::Dictionary(archive)
+        })?;
+        let args = vec![AuxValue::U32(code), AuxValue::Array(ident_bytes)];
+        let _ = self
+            .call_with_reply(
+                0,
+                "_requestChannelWithCode:identifier:",
+                Some(args),
+                Duration::from_secs(6),
+            )
+            .await?;
+        Ok(code as i32)
+    }
+
+    async fn pump_until_cancelled(mut self) {
+        while let Ok(incoming) = Message::from_reader(&mut self.io).await {
+            let raw_hdr = incoming.message_header.serialize();
+            if raw_hdr.len() >= 32 {
+                let in_id =
+                    u32::from_le_bytes([raw_hdr[16], raw_hdr[17], raw_hdr[18], raw_hdr[19]]);
+                let conv_idx =
+                    u32::from_le_bytes([raw_hdr[20], raw_hdr[21], raw_hdr[22], raw_hdr[23]]);
+                let exp_reply =
+                    u32::from_le_bytes([raw_hdr[28], raw_hdr[29], raw_hdr[30], raw_hdr[31]]) == 1;
+                if conv_idx == 0 && exp_reply {
+                    let reply_wire_ch = -incoming.message_header.channel;
+                    self.write_empty_ack(in_id, reply_wire_ch).await;
+                }
+            }
+        }
+    }
+}
+
 async fn announce_dtx_capabilities<R: idevice::ReadWrite>(
-    client: &mut RemoteServerClient<R>,
-) -> Result<(), IdeviceError> {
+    conn: &mut RawDtxConn<R>,
+) -> Result<(), String> {
     let mut caps = Dictionary::new();
     caps.insert(
         "com.apple.private.DTXBlockCompression".into(),
@@ -661,87 +819,79 @@ async fn announce_dtx_capabilities<R: idevice::ReadWrite>(
         "com.apple.private.DTXConnection".into(),
         Value::Integer(1i64.into()),
     );
-    client
-        .root_channel()
-        .call_method(
-            Some("_notifyOfPublishedCapabilities:"),
-            Some(vec![AuxValue::archived_value(Value::Dictionary(caps))]),
-            false,
-        )
-        .await
+    conn.send_fire_and_forget(
+        0,
+        "_notifyOfPublishedCapabilities:",
+        Some(vec![AuxValue::archived_value(Value::Dictionary(caps))]),
+    )
+    .await
 }
 
-async fn authorize_pid_over_dtx<R1: idevice::ReadWrite, R2: idevice::ReadWrite>(
-    ctrl_client: &mut RemoteServerClient<R1>,
-    main_client: &mut RemoteServerClient<R2>,
+async fn authorize_pid_over_dtx<
+    R1: idevice::ReadWrite + 'static,
+    R2: idevice::ReadWrite + 'static,
+>(
+    ctrl_io: R1,
+    main_io: R2,
     ios_major_version: u8,
     target_pid: u32,
     auth_cb: &AuthCallback,
 ) -> Result<String, String> {
-    announce_dtx_capabilities(ctrl_client)
-        .await
-        .map_err(|e| format!("ctrl DTX capabilities 协商失败: {e}"))?;
-    announce_dtx_capabilities(main_client)
-        .await
-        .map_err(|e| format!("main DTX capabilities 协商失败: {e}"))?;
+    let mut ctrl_conn = RawDtxConn::new(ctrl_io);
+    let mut main_conn = RawDtxConn::new(main_io);
+
+    announce_dtx_capabilities(&mut ctrl_conn).await?;
+    announce_dtx_capabilities(&mut main_conn).await?;
 
     let proxy_ident = "dtxproxy:XCTestManager_IDEInterface:XCTestManager_DaemonConnectionInterface";
-    let mut ctrl_ch = ctrl_client
-        .make_channel(proxy_ident)
-        .await
-        .map_err(|e| format!("打开 ctrl testmanagerd 通道失败: {e}"))?;
-    let mut main_ch = main_client
-        .make_channel(proxy_ident)
-        .await
-        .map_err(|e| format!("打开 main testmanagerd 通道失败: {e}"))?;
+    let ctrl_ch = ctrl_conn.open_channel(1, proxy_ident).await?;
+    let main_ch = main_conn.open_channel(1, proxy_ident).await?;
 
     let session_uuid = Uuid::new_v4();
     let session_upper = session_uuid.to_string().to_uppercase();
 
-    // 1. 初始化 Control Session
+    // 1. 初始化 Control Session（按 message identifier 精确收取回复，毫秒级返回）
     if ios_major_version >= 17 {
         let empty_caps = archive_xct_capabilities(&[])?;
-        ctrl_ch
-            .call_method(
-                Some("_IDE_initiateControlSessionWithCapabilities:"),
+        let _ = ctrl_conn
+            .call_with_reply(
+                ctrl_ch,
+                "_IDE_initiateControlSessionWithCapabilities:",
                 Some(vec![AuxValue::Array(empty_caps)]),
-                true,
+                Duration::from_secs(6),
             )
-            .await
-            .map_err(|e| format!("调用 initControlSession 失败: {e}"))?;
-        let _ = tokio::time::timeout(Duration::from_secs(8), ctrl_ch.read_message()).await;
+            .await?;
     } else {
-        ctrl_ch
-            .call_method(
-                Some("_IDE_initiateControlSessionWithProtocolVersion:"),
+        let _ = ctrl_conn
+            .call_with_reply(
+                ctrl_ch,
+                "_IDE_initiateControlSessionWithProtocolVersion:",
                 Some(vec![AuxValue::archived_value(Value::Integer(36i64.into()))]),
-                true,
+                Duration::from_secs(6),
             )
-            .await
-            .map_err(|e| format!("调用 initControlSession(v36) 失败: {e}"))?;
-        let _ = tokio::time::timeout(Duration::from_secs(8), ctrl_ch.read_message()).await;
+            .await?;
     }
 
     // 2. 初始化 Main Session (绑定 SessionUUID)
     let uuid_bytes = archive_nsuuid(&session_uuid)?;
     if ios_major_version >= 17 {
         let ide_caps = archive_xct_capabilities(&[("XCTIssue capability", Value::Boolean(true))])?;
-        main_ch
-            .call_method(
-                Some("_IDE_initiateSessionWithIdentifier:capabilities:"),
+        let _ = main_conn
+            .call_with_reply(
+                main_ch,
+                "_IDE_initiateSessionWithIdentifier:capabilities:",
                 Some(vec![
                     AuxValue::Array(uuid_bytes),
                     AuxValue::Array(ide_caps),
                 ]),
-                true,
+                Duration::from_secs(6),
             )
-            .await
-            .map_err(|e| format!("调用 initiateSessionWithIdentifier 失败: {e}"))?;
-        let _ = tokio::time::timeout(Duration::from_secs(8), main_ch.read_message()).await;
+            .await?;
     } else {
-        main_ch
-            .call_method(
-                Some("_IDE_initiateSessionWithIdentifier:forClient:atPath:protocolVersion:"),
+        let _ = main_conn
+            .call_with_reply(
+                main_ch,
+                "_IDE_initiateSessionWithIdentifier:forClient:atPath:protocolVersion:",
                 Some(vec![
                     AuxValue::Array(uuid_bytes),
                     AuxValue::archived_value(Value::String("iAutoJS".into())),
@@ -750,46 +900,51 @@ async fn authorize_pid_over_dtx<R1: idevice::ReadWrite, R2: idevice::ReadWrite>(
                     )),
                     AuxValue::archived_value(Value::Integer(36i64.into())),
                 ]),
-                true,
+                Duration::from_secs(6),
             )
-            .await
-            .map_err(|e| format!("调用 initiateSession(iOS 15-16) 失败: {e}"))?;
-        let _ = tokio::time::timeout(Duration::from_secs(8), main_ch.read_message()).await;
+            .await?;
     }
 
     // 3. 授权主 App 进程 PID
-    ctrl_ch
-        .call_method(
-            Some("_IDE_authorizeTestSessionWithProcessID:"),
+    let auth_reply = ctrl_conn
+        .call_with_reply(
+            ctrl_ch,
+            "_IDE_authorizeTestSessionWithProcessID:",
             Some(vec![AuxValue::archived_value(Value::Integer(
                 (target_pid as i64).into(),
             ))]),
-            true,
+            Duration::from_secs(8),
         )
-        .await
-        .map_err(|e| format!("调用 authorizeTestSession(PID={target_pid}) 失败: {e}"))?;
-
-    let auth_reply = tokio::time::timeout(Duration::from_secs(10), ctrl_ch.read_message())
-        .await
-        .map_err(|_| "等待 testmanagerd PID 授权响应超时".to_string())?
-        .map_err(|e| format!("读取 PID 授权响应失败: {e}"))?;
+        .await?;
 
     match &auth_reply.data {
         Some(Value::Boolean(false)) => {
             return Err("testmanagerd 拒绝授权当前进程 PID (返回 false)".to_string());
         }
-        Some(Value::Dictionary(dict)) if dict.contains_key("NSLocalizedDescription") || dict.contains_key("error") => {
+        Some(Value::Dictionary(dict))
+            if dict.contains_key("NSLocalizedDescription") || dict.contains_key("error") =>
+        {
             return Err(format!("testmanagerd 返回错误拒绝 PID 授权: {dict:?}"));
         }
         _ => {}
     }
 
-    // 4. 在保持 DTX 会话不断开的同一刻，回调 Swift 进程内加载 XCTest 并建立 DaemonSession 握手
+    // 4. 在后台保持两条 DTX 通道存活并自动回 ACK，同时在 spawn_blocking 中回调 Swift 执行 XCTest 加载与握手
+    let ctrl_pump = tokio::spawn(ctrl_conn.pump_until_cancelled());
+    let main_pump = tokio::spawn(main_conn.pump_until_cancelled());
+
     if let Some(cb) = auth_cb.cb {
         if let Ok(uuid_c) = CString::new(session_upper.as_str()) {
-            cb(uuid_c.as_ptr(), auth_cb.ctx);
+            let ctx_bits = auth_cb.ctx as usize;
+            let _ = tokio::task::spawn_blocking(move || {
+                cb(uuid_c.as_ptr(), ctx_bits as *mut c_void);
+            })
+            .await;
         }
     }
+
+    ctrl_pump.abort();
+    main_pump.abort();
 
     Ok(session_upper)
 }
@@ -863,12 +1018,9 @@ async fn self_activate_rp_flow_with_stream(
         .await
         .map_err(|e| format!("连接 testmanagerd(main) 失败: {e}"))?;
 
-    let mut ctrl_client = RemoteServerClient::with_label(ctrl_stream, "iauto-tm-ctrl");
-    let mut main_client = RemoteServerClient::with_label(main_stream, "iauto-tm-main");
-
     let session_uuid = authorize_pid_over_dtx(
-        &mut ctrl_client,
-        &mut main_client,
+        ctrl_stream,
+        main_stream,
         ios_major_version,
         target_pid,
         auth_cb,
@@ -876,8 +1028,6 @@ async fn self_activate_rp_flow_with_stream(
     .await?;
 
     // 保持 handle 与 RPPairing 控制连接直至授权回调完成后再释放
-    drop(ctrl_client);
-    drop(main_client);
     drop(handle);
     drop(rpc_guard);
 
@@ -1118,7 +1268,7 @@ pub unsafe extern "C" fn iauto_self_activate_lockdown(
 
         match rt.block_on(async {
             tokio::time::timeout(
-                Duration::from_secs(18),
+                Duration::from_secs(24),
                 self_activate_lockdown_flow(
                     host_addr,
                     port,
@@ -1129,7 +1279,7 @@ pub unsafe extern "C" fn iauto_self_activate_lockdown(
                 ),
             )
             .await
-            .map_err(|_| "本机 Lockdown 自激活总耗时超过 18s 超时，已安全中止".to_string())?
+            .map_err(|_| "本机 Lockdown 自激活总耗时超过 24s 超时，已安全中止".to_string())?
         }) {
             Ok(session_uuid) => {
                 (*out).session_uuid = to_cstr(session_uuid);
@@ -1156,12 +1306,12 @@ async fn open_lockdown_dtx(
     pf: &PairingFile,
     service_name: &str,
     label: &str,
-) -> Result<RemoteServerClient<Box<dyn idevice::ReadWrite>>, String> {
+) -> Result<Box<dyn idevice::ReadWrite>, String> {
     let sock = connect_endpoint(host, lockdown_port, 0)
         .await
         .map_err(|e| format!("连接 lockdownd ({host}:{lockdown_port}) 失败: {e}"))?;
     let mut ld = LockdownClient::new(Idevice::new(Box::new(sock), label));
-    let legacy = ld
+    let _ = ld
         .start_session(pf)
         .await
         .map_err(|e| format!("lockdownd TLS 会话启动失败: {e}"))?;
@@ -1176,14 +1326,12 @@ async fn open_lockdown_dtx(
         .map_err(|e| format!("连接服务端口 {svc_port} 失败: {e}"))?;
     let mut idev = Idevice::new(Box::new(svc_sock), label);
     if use_ssl {
-        idev.start_session(pf, legacy)
+        idev.start_session(pf, false)
             .await
             .map_err(|e| format!("服务 TLS 握手失败: {e}"))?;
     }
-    let raw = idev
-        .get_socket()
-        .ok_or_else(|| "无法提取底层传输流".to_string())?;
-    Ok(RemoteServerClient::with_label(raw, label))
+    idev.get_socket()
+        .ok_or_else(|| "无法提取底层传输流".to_string())
 }
 
 async fn self_activate_lockdown_flow(
@@ -1203,12 +1351,12 @@ async fn self_activate_lockdown_flow(
         "com.apple.testmanagerd.lockdown"
     };
 
-    let mut ctrl_client = open_lockdown_dtx(&host, port, &pf, svc_name, "iauto-ld-ctrl").await?;
-    let mut main_client = open_lockdown_dtx(&host, port, &pf, svc_name, "iauto-ld-main").await?;
+    let ctrl_io = open_lockdown_dtx(&host, port, &pf, svc_name, "iauto-ld-ctrl").await?;
+    let main_io = open_lockdown_dtx(&host, port, &pf, svc_name, "iauto-ld-main").await?;
 
     authorize_pid_over_dtx(
-        &mut ctrl_client,
-        &mut main_client,
+        ctrl_io,
+        main_io,
         ios_major_version,
         target_pid,
         &auth_cb,

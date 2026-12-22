@@ -3369,50 +3369,163 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 + (NSDictionary<NSString *, id> *)pressHardwareButtonNamed:(NSString *)buttonName {
     [self ensureAXCacheInitialized];
     [self invalidateForegroundInfoMicroCache];
+    NSString *lower = [[buttonName ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+
+    // 映射标准 IOHIDUsageTables Consumer Page (0x0C) 硬件按键码与 XCUIDeviceButton 枚举
+    unsigned int hidPage = 0x0C;
+    unsigned int hidUsage = 0;
+    NSInteger btnCode = 0;
+    NSInteger repeatCount = 1;
+    BOOL isLockButton = NO;
+
+    if ([lower isEqualToString:@"home"]) {
+        hidUsage = 0x40; // kHIDUsage_Csmr_Menu (Home)
+        btnCode = 1;
+    } else if ([lower isEqualToString:@"double_home"] || [lower isEqualToString:@"appswitcher"]) {
+        hidUsage = 0x40;
+        btnCode = 1;
+        repeatCount = 2;
+    } else if ([lower isEqualToString:@"volumeup"] || [lower isEqualToString:@"volume_up"]) {
+        hidUsage = 0xE9; // kHIDUsage_Csmr_VolumeIncrement
+        btnCode = 2;
+    } else if ([lower isEqualToString:@"volumedown"] || [lower isEqualToString:@"volume_down"]) {
+        hidUsage = 0xEA; // kHIDUsage_Csmr_VolumeDecrement
+        btnCode = 3;
+    } else if ([lower isEqualToString:@"lock"]) {
+        hidUsage = 0x30; // kHIDUsage_Csmr_Power
+        btnCode = 4;
+        isLockButton = YES;
+    } else {
+        return @{ @"ok": @NO, @"button": lower, @"message": [NSString stringWithFormat:@"不支持的物理按键名: %@", buttonName] };
+    }
+
+    // 通道 1：首选免主线程 HID 直发 (XCDeviceEvent + XCTRunnerDaemonSession.performDeviceEvent:completion:)
+    // 彻底避免后台线程调用 XCUIDevice.pressButton: 触发 "runActivityNamed:inScope must be called from the main thread." 异常
     [sXCTestDriverLock lock];
+    __block BOOL lockHeld = YES;
     @try {
-        id dev = [self sharedXCUIDevice];
-        if (dev == nil) {
-            return @{ @"ok": @NO, @"message": @"XCUIDevice.sharedDevice 不可用" };
-        }
-        NSString *lower = [[buttonName ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
-        if ([lower isEqualToString:@"lock"]) {
-            SEL lockSel = NSSelectorFromString(@"pressLockButton");
-            if ([dev respondsToSelector:lockSel]) {
-                ((void (*)(id, SEL))objc_msgSend)(dev, lockSel);
-                return @{ @"ok": @YES, @"button": @"lock" };
+        [self configureFastEventSynthesisAndTimeouts];
+        Class evCls = NSClassFromString(@"XCDeviceEvent");
+        id session = [self sharedDaemonSession];
+        SEL createEvSel = NSSelectorFromString(@"deviceEventWithPage:usage:duration:");
+        SEL perfEvSel = NSSelectorFromString(@"performDeviceEvent:completion:");
+        if (evCls != Nil && [evCls respondsToSelector:createEvSel] &&
+            session != nil && [session respondsToSelector:perfEvSel]) {
+            NSInteger argCnt = [self expectedCompletionBlockArgCountForTarget:session selector:perfEvSel];
+            BOOL allSentOk = YES;
+            NSString *lastHidErr = @"";
+
+            for (NSInteger rep = 0; rep < repeatCount; rep++) {
+                if (rep > 0) {
+                    [NSThread sleepForTimeInterval:0.055];
+                }
+                NSTimeInterval holdDur = (repeatCount > 1) ? 0.04 : 0.05;
+                id devEv = ((id (*)(id, SEL, unsigned int, unsigned int, double))objc_msgSend)(
+                    evCls, createEvSel, hidPage, hidUsage, holdDur
+                );
+                if (devEv == nil) {
+                    allSentOk = NO;
+                    break;
+                }
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block BOOL stepOk = NO;
+                __block NSString *stepErr = @"";
+                if (argCnt == 2) {
+                    void (^comp2)(BOOL, NSError * _Nullable) = ^(BOOL res, NSError * _Nullable err) {
+                        stepOk = res && (err == nil);
+                        stepErr = err ? (err.localizedDescription ?: [err description]) : @"";
+                        dispatch_semaphore_signal(sem);
+                    };
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(session, perfEvSel, devEv, comp2);
+                } else if (argCnt == 1) {
+                    void (^comp1)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+                        stepOk = (err == nil);
+                        stepErr = err ? (err.localizedDescription ?: [err description]) : @"";
+                        dispatch_semaphore_signal(sem);
+                    };
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(session, perfEvSel, devEv, comp1);
+                } else {
+                    void (^compSafe)(uintptr_t) = ^(uintptr_t a1) {
+                        stepOk = (a1 == 0 || a1 == 1);
+                        stepErr = stepOk ? @"" : @"performDeviceEvent 返回非成功状态";
+                        dispatch_semaphore_signal(sem);
+                    };
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(session, perfEvSel, devEv, compSafe);
+                }
+                long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)));
+                if (waited != 0 || !stepOk) {
+                    allSentOk = NO;
+                    lastHidErr = (waited != 0) ? @"performDeviceEvent 等待超时" : stepErr;
+                    break;
+                }
             }
-            // iOS 15-27 备选私有静音按键 selector (_silentPressButton: 4 = Lock/Power)
-            SEL silentSel = NSSelectorFromString(@"_silentPressButton:");
-            if ([dev respondsToSelector:silentSel]) {
-                ((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, silentSel, 4);
-                return @{ @"ok": @YES, @"button": @"lock", @"via": @"_silentPressButton" };
+            if (allSentOk) {
+                return @{ @"ok": @YES, @"button": lower, @"via": @"DaemonSessionHID" };
             }
-            return @{ @"ok": @NO, @"button": @"lock", @"message": @"当前系统 XCUIDevice 不支持锁屏键合成" };
+            [self checkAndMarkAuthorizationLost:lastHidErr];
         }
 
-        // XCUIDeviceButton: 1=home, 2=volumeUp, 3=volumeDown
-        NSInteger btnCode = 0;
-        if ([lower isEqualToString:@"home"]) {
-            btnCode = 1;
-        } else if ([lower isEqualToString:@"volumeup"] || [lower isEqualToString:@"volume_up"]) {
-            btnCode = 2;
-        } else if ([lower isEqualToString:@"volumedown"] || [lower isEqualToString:@"volume_down"]) {
-            btnCode = 3;
+        // 通道 2：先释放驱动锁再切主线程调用 XCUIDevice.sharedDevice（满足 XCTContext 主线程要求且杜绝死锁）
+        [sXCTestDriverLock unlock];
+        lockHeld = NO;
+
+        __block BOOL mainOk = NO;
+        __block NSString *mainErr = @"";
+        void (^pressOnMain)(void) = ^{
+            @try {
+                id dev = [self sharedXCUIDevice];
+                if (dev == nil) {
+                    mainErr = @"XCUIDevice.sharedDevice 不可用";
+                    return;
+                }
+                if (isLockButton) {
+                    SEL lockSel = NSSelectorFromString(@"pressLockButton");
+                    SEL silentSel = NSSelectorFromString(@"_silentPressButton:");
+                    if ([dev respondsToSelector:lockSel]) {
+                        ((void (*)(id, SEL))objc_msgSend)(dev, lockSel);
+                        mainOk = YES;
+                    } else if ([dev respondsToSelector:silentSel]) {
+                        ((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, silentSel, 4);
+                        mainOk = YES;
+                    } else {
+                        mainErr = @"当前系统 XCUIDevice 不支持锁屏键合成";
+                    }
+                    return;
+                }
+                SEL pressSel = NSSelectorFromString(@"pressButton:");
+                if ([dev respondsToSelector:pressSel]) {
+                    for (NSInteger rep = 0; rep < repeatCount; rep++) {
+                        ((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, pressSel, btnCode);
+                    }
+                    mainOk = YES;
+                } else {
+                    mainErr = @"XCUIDevice 不响应 pressButton:";
+                }
+            } @catch (NSException *ex) {
+                mainErr = ex.reason ?: ex.name ?: @"XCUIDevice 按键异常";
+            }
+        };
+
+        if ([NSThread isMainThread]) {
+            pressOnMain();
         } else {
-            return @{ @"ok": @NO, @"button": lower, @"message": [NSString stringWithFormat:@"不支持的物理按键名: %@", buttonName] };
+            dispatch_semaphore_t mainSem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                pressOnMain();
+                dispatch_semaphore_signal(mainSem);
+            });
+            long mw = dispatch_semaphore_wait(mainSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)));
+            if (mw != 0) {
+                mainErr = @"主线程物理按键派发超时";
+            }
         }
-
-        SEL pressSel = NSSelectorFromString(@"pressButton:");
-        if ([dev respondsToSelector:pressSel]) {
-            ((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, pressSel, btnCode);
-            return @{ @"ok": @YES, @"button": lower, @"code": @(btnCode) };
-        }
-        return @{ @"ok": @NO, @"message": @"XCUIDevice 不响应 pressButton:" };
+        return @{ @"ok": @(mainOk), @"button": lower, @"via": @"XCUIDeviceMain", @"error": mainErr };
     } @catch (NSException *exception) {
         return @{ @"ok": @NO, @"message": exception.reason ?: exception.name };
     } @finally {
-        [sXCTestDriverLock unlock];
+        if (lockHeld) {
+            [sXCTestDriverLock unlock];
+        }
     }
 }
 
