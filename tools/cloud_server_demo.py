@@ -2030,6 +2030,17 @@ async def _assist_ios15_wireless_self_activation(phone_ip: str, quiet: bool = Fa
                     await asyncio.to_thread(
                         _relay_phone_http_json, phone_ip, "POST", "/api/probe/xctest", {"sessionUUID": sid_str}, 8.0
                     )
+                    try:
+                        await asyncio.to_thread(
+                            _relay_phone_http_json,
+                            phone_ip,
+                            "POST",
+                            "/api/eval",
+                            {"code": "setDriverSettings({ waitForQuiescence: false, snapshotTimeoutMs: 6000 })"},
+                            5.0,
+                        )
+                    except Exception:
+                        pass
                     await asyncio.to_thread(_relay_phone_http_json, phone_ip, "POST", "/api/probe/session", {}, 6.0)
                     await asyncio.to_thread(
                         _relay_phone_http_json, phone_ip, "POST", "/api/probe/enable-automation", {}, 15.0

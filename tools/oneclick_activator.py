@@ -456,6 +456,16 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
 
                         print("[5/6] 触发手机进程内加载 XCTest 全家桶与本地 XPC 握手...")
                         xc_res = http_json(local_port, "POST", "/api/probe/xctest", {"sessionUUID": sid_str})
+                        try:
+                            http_json(
+                                local_port,
+                                "POST",
+                                "/api/eval",
+                                {"code": "setDriverSettings({ waitForQuiescence: false, snapshotTimeoutMs: 6000 })"},
+                                timeout=5,
+                            )
+                        except Exception:
+                            pass
                         sess_res = http_json(local_port, "POST", "/api/probe/session")
                         auto_res = http_json(local_port, "POST", "/api/probe/enable-automation", timeout=30)
                         print(
