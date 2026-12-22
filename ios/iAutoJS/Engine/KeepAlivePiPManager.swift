@@ -86,6 +86,7 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
     private let audioQueue = DispatchQueue(label: "com.iautojs.keepalive.audio", qos: .utility)
     private var audioWanted: Bool = false
     private var locationWanted: Bool = false
+    private var hasLoggedLocationDeniedWarn: Bool = false
     private var bannerSnapshot: String = "待命"
     private var silentPlayer: AVAudioPlayer?
     private var audioWatchdogTimer: DispatchSourceTimer?
@@ -111,12 +112,16 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
 
     private static let sharedTimeFormatter: DateFormatter = {
         let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "HH:mm:ss"
         return fmt
     }()
 
     private static let sharedMinuteFormatter: DateFormatter = {
         let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "HH:mm"
         return fmt
     }()
@@ -533,8 +538,13 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
 
     func setLocationKeepAliveEnabled(_ enabled: Bool) {
         stateLock.lock()
+        let wasWanted = locationWanted
         locationWanted = enabled
         stateLock.unlock()
+
+        if !enabled && !wasWanted && !isLocationKeepAliveActive {
+            return
+        }
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
@@ -580,12 +590,22 @@ final class KeepAlivePiPManager: NSObject, ObservableObject {
             mgr.requestAlwaysAuthorization()
             LogStore.shared.info("已请求后台基站辅助保活权限（选择『始终允许』可在 TikTok 独占麦克风时依然保持后台不死）")
         case .authorizedAlways, .authorizedWhenInUse:
+            self.stateLock.lock()
+            self.hasLoggedLocationDeniedWarn = false
+            self.stateLock.unlock()
             mgr.startUpdatingLocation()
             self.isLocationKeepAliveActive = true
             LogStore.shared.info("苹果 7 双重保活已开启：3km 粗略基站保活生效（零 GPS 耗电）")
         default:
+            self.stateLock.lock()
+            self.locationWanted = false
+            let shouldWarn = !self.hasLoggedLocationDeniedWarn
+            self.hasLoggedLocationDeniedWarn = true
+            self.stateLock.unlock()
             self.isLocationKeepAliveActive = false
-            LogStore.shared.warn("位置权限未开启，仅使用无声混音单通道保活（可在系统设置中开启位置权限以启用双保险）")
+            if shouldWarn {
+                LogStore.shared.warn("位置权限未开启，仅使用无声混音单通道保活（可在系统设置中开启位置权限以启用双保险）")
+            }
         }
     }
 
@@ -1157,6 +1177,9 @@ extension KeepAlivePiPManager: CLLocationManagerDelegate {
             status = CLLocationManager.authorizationStatus()
         }
         if status == .authorizedAlways || status == .authorizedWhenInUse {
+            stateLock.lock()
+            hasLoggedLocationDeniedWarn = false
+            stateLock.unlock()
             manager.startUpdatingLocation()
             DispatchQueue.main.async { self.isLocationKeepAliveActive = true }
             LogStore.shared.info("位置授权已生效，3km 粗略基站辅助保活已自动启动")

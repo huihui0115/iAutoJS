@@ -1,5 +1,5 @@
 /**
- * iAutoJS v1.0.0 生产级全量 TypeScript 类型声明文件
+ * iAutoJS v1.0.1 生产级全量 TypeScript 类型声明文件
  * 涵盖：
  * 1. 多文件加密工程 `require` / 手机动态参数界面 `ui.getConfig()` / 真·原生独立 VM 多线程 `threads.*`
  * 2. 毫秒级 VPN 检测与双通道一键开关 (`isVpnActive` / `vpnOn` / `vpnOff` / `resetCellularIP`)
@@ -950,7 +950,7 @@ interface SystemAPI {
 }
 
 // ============================================================================
-// 10. iAutoJS v1.0.0 工作室全套实战实用函数声明（50+ 扩展工具）
+// 10. iAutoJS v1.0.1 工作室全套实战实用函数声明（50+ 扩展工具）
 // ============================================================================
 
 /** XPath 原生节点查询，支持 //Button[@label="Follow"]、//Table/Cell[1]//Button、[contains(@text,"...")]、[last()]、and/or/not、.. */

@@ -610,6 +610,12 @@ final class SelfPairingController: ObservableObject {
             }
             guard tryAcquireBusy() else { return }
             DispatchQueue.main.async { self.phase = .activating("正在通过本机 Lockdown 自动激活驱动...") }
+            // 在 iOS 15/16 上同样触发一次非阻塞轻量 Bonjour 探测，确保新装机首次启动能主动唤起 iOS『允许本地网络』系统弹窗
+            let probeResolver = RemotedBonjourResolver()
+            self.bonjourResolver = probeResolver
+            probeResolver.discover(preferLocalIPv4: SelfRunnerBridge.localWiFiIPAddress(), timeout: 0.30) { [weak self] _ in
+                self?.bonjourResolver = nil
+            }
             runLockdownSelfActivation(silentAuto: silentAuto)
             return
         }
@@ -803,8 +809,21 @@ final class SelfPairingController: ObservableObject {
             var finalRc: Int32 = 1
             var finalUuid = ""
             var finalErr = ""
+            var hitChannel = "局域网/回环"
 
             for (host, port) in candidates {
+                if silentAuto, (self.appController?.jsRuntime.driver.isActive == true || self.isExternalActivationRecent) {
+                    Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
+                    DispatchQueue.main.async {
+                        self.releaseBusy()
+                        if self.appController?.jsRuntime.driver.isActive == true {
+                            self.phase = .activated("驱动已由外部激活通道就绪")
+                        } else {
+                            self.phase = .idle
+                        }
+                    }
+                    return
+                }
                 var res = IAutoFFIResult()
                 let rc = host.withCString { hostC in
                     pairPath.withCString { pathC in
@@ -824,16 +843,38 @@ final class SelfPairingController: ObservableObject {
                 finalUuid = Self.readCStr(res.session_uuid)
                 finalErr = Self.readCStr(res.error)
                 iauto_result_free(&res)
-                if rc == 0 { break }
+                if rc == 0 {
+                    hitChannel = host.hasPrefix("via:") ? "局域网反射" : (host == "10.7.0.1" ? "10.7.0.1回环" : "本机直连")
+                    break
+                }
+            }
+
+            let skipBuiltinForExternal = silentAuto && (self.appController?.jsRuntime.driver.isActive == true || self.isExternalActivationRecent)
+            if finalRc != 0 && skipBuiltinForExternal {
+                Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
+                DispatchQueue.main.async {
+                    self.releaseBusy()
+                    if self.appController?.jsRuntime.driver.isActive == true {
+                        self.phase = .activated("驱动已由外部激活通道就绪")
+                    } else {
+                        self.phase = .idle
+                    }
+                }
+                return
             }
 
             // 若常规通道未通且全权限单包内嵌了 TunnelProv.appex，则按需拉起内置 10.7.0.1 回环激活完即关
             if finalRc != 0 && BuiltinLoopbackTunnel.shared.hasEmbeddedExtensionBundle {
-                let (tOk, mgr, _) = BuiltinLoopbackTunnel.shared.ensureConnectedSync(timeoutSeconds: silentAuto ? 8.0 : 18.0)
+                DispatchQueue.main.async {
+                    self.phase = .activating("正在启动单包内置瞬时回环自激活...")
+                }
+                LogStore.shared.info("正在启动单包内置 10.7.0.1 瞬时自回环隧道 (iOS \(major) Lockdown)...")
+                let (tOk, mgr, tunMsg) = BuiltinLoopbackTunnel.shared.ensureConnectedSync(timeoutSeconds: silentAuto ? 10.0 : 18.0)
                 if tOk {
                     defer {
                         if let m = mgr, BuiltinLoopbackTunnel.shared.autoDisconnectAfterActivate {
                             BuiltinLoopbackTunnel.shared.disconnect(m)
+                            LogStore.shared.info("单包内置瞬时回环已断开释放")
                         }
                     }
                     var res = IAutoFFIResult()
@@ -855,6 +896,11 @@ final class SelfPairingController: ObservableObject {
                     finalUuid = Self.readCStr(res.session_uuid)
                     finalErr = Self.readCStr(res.error)
                     iauto_result_free(&res)
+                    if rc == 0 {
+                        hitChannel = "单包内置回环"
+                    }
+                } else {
+                    LogStore.shared.warn("内置回环未启动: \(tunMsg)")
                 }
             }
             Unmanaged<SelfPairingController>.fromOpaque(retainedCtx).release()
@@ -863,7 +909,7 @@ final class SelfPairingController: ObservableObject {
             DispatchQueue.main.async {
                 self.releaseBusy()
                 if finalRc == 0 && probeOk {
-                    let msg = "本机自动激活成功 (Session:\(finalUuid.prefix(8)))"
+                    let msg = "本机自动激活成功 [\(hitChannel)] (Session:\(finalUuid.prefix(8)))"
                     LogStore.shared.info(msg)
                     self.phase = .activated(msg)
                 } else {

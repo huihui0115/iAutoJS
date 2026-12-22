@@ -51,6 +51,8 @@ final class ScriptStore: ObservableObject {
 
     private static func nowString() -> String {
         let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return fmt.string(from: Date())
     }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v1.0.0 标准 MCP Server (stdio JSON-RPC 2.0)
+iAutoJS v1.0.1 标准 MCP Server (stdio JSON-RPC 2.0)
 兼容所有主流 AI 客户端：OpenAI Codex CLI、Claude Code、VS Code Cline/Roo Code (DeepSeek)、Cursor、Continue、Antigravity。
 同时自适应支持 newline-delimited JSON (MCP 2024-11-05+) 与分片安全的 Content-Length 帧头模式，并复用持久 USB/Wi-Fi 连接通道。
 """
@@ -25,7 +25,7 @@ from iauto_project import (
 
 SERVER_INFO = {
     "name": "iautojs-mcp",
-    "version": "1.0.0",
+    "version": "1.0.1",
 }
 
 _CLIENT_POOL: Dict[str, IAutoClient] = {}
@@ -89,7 +89,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "expression": {"type": "string", "description": "JavaScript expression using iAutoJS v1.0.0 Prelude API."},
+                "expression": {"type": "string", "description": "JavaScript expression using iAutoJS v1.0.1 Prelude API."},
                 "host": {"type": "string"}
             },
             "required": ["expression"],
@@ -182,7 +182,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "iauto_project_init",
-        "description": "Initialize or load a multi-file iAutoJS v1.0.0 project folder (`project.json`, `src/main.js`, `images/`, `ui/ui.json`, `jsconfig.json`) without overwriting existing files.",
+        "description": "Initialize or load a multi-file iAutoJS v1.0.1 project folder (`project.json`, `src/main.js`, `images/`, `ui/ui.json`, `jsconfig.json`) without overwriting existing files.",
         "inputSchema": {
             "type": "object",
             "properties": {

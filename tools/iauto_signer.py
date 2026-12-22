@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v1.0.0 Windows 全权限双重签名、苹果 API 自动加机与多机批量装机引擎
+iAutoJS v1.0.1 Windows 全权限双重签名、苹果 API 自动加机与多机批量装机引擎
 核心能力：
 1. 自动生成本地私钥与 CSR 证书请求文件 (`certs/iauto_dev.csr`)，无需 Mac 钥匙串；
 2. 自动将苹果后台下载的 `development.cer` 与本地私钥合成为标准 `.p12` 证书（也支持现成 `.p12`）；
@@ -701,7 +701,7 @@ def export_apple_bulk_register_txt(devices: List[Dict[str, str]]) -> Path:
 
 async def cmd_list_usb_devices() -> int:
     print("========================================================")
-    print("   📱 iAutoJS v1.0.0 已连接 USB 手机 UDID 扫描与授权核对")
+    print("   📱 iAutoJS v1.0.1 已连接 USB 手机 UDID 扫描与授权核对")
     print("========================================================")
     provisioned_set = set()
     try:
@@ -884,8 +884,23 @@ def sign_full_permission_ipa(
         if tmp_out.exists():
             tmp_out.unlink()
         raise RuntimeError(f"zsign 签名失败:\n{res.stdout}\n{res.stderr}")
-    tmp_out.replace(output_ipa)
-    return output_ipa
+    # Windows 下 Defender 实时扫描刚生成的 IPA 可能短暂持锁几十毫秒，执行退避重试并在极端占用时使用备用输出路径
+    last_replace_err: Optional[Exception] = None
+    for attempt in range(8):
+        try:
+            if output_ipa.exists():
+                try:
+                    os.chmod(output_ipa, 0o666)
+                except Exception:
+                    pass
+            tmp_out.replace(output_ipa)
+            return output_ipa
+        except PermissionError as exc:
+            last_replace_err = exc
+            time.sleep(0.2 * (attempt + 1))
+    fallback_ipa = output_ipa.with_name(f"{output_ipa.stem}-{os.getpid()}.ipa")
+    tmp_out.replace(fallback_ipa)
+    return fallback_ipa
 
 
 async def sign_install_and_activate(
@@ -896,7 +911,7 @@ async def sign_install_and_activate(
     target_udid: str = "",
 ) -> int:
     print("========================================================")
-    print("   🔐 iAutoJS v1.0.0 全权限单包签名 & 多机批量装机激活引擎")
+    print("   🔐 iAutoJS v1.0.1 全权限单包签名 & 多机批量装机激活引擎")
     print("========================================================")
     ensure_csr_and_key(force_new=False)
 
@@ -1024,8 +1039,10 @@ async def sign_install_and_activate(
             if rc == 0:
                 summary.append((title, udid, True, "安装 + 永久脱机自激活成功"))
             else:
+                print(f"      ❌ 激活未通过 (返回码 {rc})")
                 summary.append((title, udid, False, f"激活返回码 {rc}"))
         except Exception as act_exc:
+            print(f"      ❌ 激活未通过: {act_exc}")
             summary.append((title, udid, False, f"激活异常: {act_exc}"))
 
     if total > 1:
@@ -1040,7 +1057,7 @@ async def sign_install_and_activate(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="iAutoJS v1.0.0 Windows 全权限双重签名、苹果 API 自动加机与批量安装激活工具")
+    ap = argparse.ArgumentParser(description="iAutoJS v1.0.1 Windows 全权限双重签名、苹果 API 自动加机与批量安装激活工具")
     ap.add_argument("--gen-csr", action="store_true", help="仅在 certs/ 目录生成苹果开发者 CSR 请求文件与本地私钥")
     ap.add_argument("--force-new-key", action="store_true", help="强制重新生成新私钥与 CSR")
     ap.add_argument("--list-devices", action="store_true", help="扫描所有 USB 手机 UDID 并核对证书授权状态、导出批量注册文件")

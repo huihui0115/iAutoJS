@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v1.0.0 通用命令行工具 (CLI)
+iAutoJS v1.0.1 通用命令行工具 (CLI)
 供开发者、VS Code 任务以及任何命令行 AI Agent (Codex / Claude Code / DeepSeek / Aider) 直接控制真机、找图测试、多文件工程热推与加密打包。
 """
 
@@ -85,7 +85,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
             save_connection_config(cfg)
             print(f"已绑定 {mode_desc}")
             print(
-                f"✓ 连通成功 [{st['_channel']}] -> iAutoJS v{st.get('appVersion', '1.0.0')} | "
+                f"✓ 连通成功 [{st['_channel']}] -> iAutoJS v{st.get('appVersion', '1.0.1')} | "
                 f"{real_label} | 驱动激活={st.get('driverActive')}"
             )
     except Exception:
@@ -419,7 +419,7 @@ def cmd_project(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="iauto", description="iAutoJS v1.0.0 真机控制、节点探查、高速找图、多文件工程热推与加密打包 CLI 工具")
+    p = argparse.ArgumentParser(prog="iauto", description="iAutoJS v1.0.1 真机控制、节点探查、高速找图、多文件工程热推与加密打包 CLI 工具")
     p.add_argument("--host", default="", help="可选：临时指定手机 Wi-Fi IP 或 'usb'")
     sub = p.add_subparsers(dest="cmd", required=True)
 

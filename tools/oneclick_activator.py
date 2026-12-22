@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v1.0.0 Windows 全自动一键激活核心引擎
+iAutoJS v1.0.1 Windows 全自动一键激活核心引擎
 流程：识别 USB 真机 -> 自动检查/挂载 DDI -> 拉起手机 iAutoJS -> testmanagerd 授权 PID
      -> 手机进程内加载 XCTest 与 DaemonSession 握手 -> 脱机态原生节点树验收
 """
@@ -351,7 +351,7 @@ def sync_pairing_record_to_phone(
 
 async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb_studio: bool) -> int:
     print("========================================================")
-    print("   ⚡ iAutoJS v1.0.0 一键脱机激活引擎 (iOS 15 - 27)")
+    print("   ⚡ iAutoJS v1.0.1 一键脱机激活引擎 (iOS 15 - 27)")
     print("========================================================")
     print("[1/6] 正在扫描 USB 连接的 iOS 真机...")
     udid, bundle_id, dev_info, pair_record, rp_plist_bytes = await detect_device_and_bundle(udid, bundle_id)
@@ -448,7 +448,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
                 await provider_conn.close()
 
         print("[6/6] 已断开电脑 DTX 控制通道，正在验证【拔线脱机态】节点树与真机截屏闭环...")
-        time.sleep(0.8)
+        time.sleep(0.5)
         offline = {}
         for attempt in range(2):
             try:
@@ -458,10 +458,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
             except Exception as exc:
                 offline = {"ok": False, "error": str(exc)}
             if attempt == 0:
-                try:
-                    http_json(local_port, "POST", "/api/probe/enable-automation", timeout=30)
-                except Exception:
-                    pass
+                # 注意：[5/6] DTX 存活期已完成 enable-automation，断开 DTX 后切勿在 iOS 15 上重复调用以免触发 60s 等待
                 time.sleep(0.6)
 
         if not offline.get("ok"):
@@ -518,7 +515,7 @@ async def activate_pipeline(udid: str, bundle_id: str, local_port: int, keep_usb
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="iAutoJS v1.0.0 Windows 一键脱机激活引擎")
+    parser = argparse.ArgumentParser(description="iAutoJS v1.0.1 Windows 一键脱机激活引擎")
     parser.add_argument("--udid", default="", help="指定设备 UDID")
     parser.add_argument("--bundle-id", default="", help="指定 iAutoJS Bundle ID")
     parser.add_argument("--local-port", type=int, default=18900, help="USB 本地映射端口")

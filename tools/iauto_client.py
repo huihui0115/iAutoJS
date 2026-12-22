@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-iAutoJS v1.0.0 电脑端核心通信与编排客户端 (供 CLI / MCP Server / VS Code 插件共同调用)
+iAutoJS v1.0.1 电脑端核心通信与编排客户端 (供 CLI / MCP Server / VS Code 插件共同调用)
 支持：
 1. Wi-Fi 无线直连 & USB 自动端口转发双通道真实 HTTP 存活探测与无感切换；
 2. 多文件工程局域网直发手机内存运行 (`/api/project/debug-run`) 与加密脚本包安装 (`/api/packages/install`)；

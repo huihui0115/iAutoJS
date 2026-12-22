@@ -1,6 +1,6 @@
 //
 //  AppController.swift
-//  iAutoJS v1.0.0 应用核心协调器
+//  iAutoJS v1.0.1 应用核心协调器
 //  （冷启动全自动无感自激活、URL Scheme 快捷指令唤醒、双击音量键急停、每日多时段定时调度、加密脚本包运行、跨 App Toast、四重保活与云控底座）
 //
 
@@ -463,9 +463,11 @@ final class AppController: NSObject, ObservableObject, UNUserNotificationCenterD
         LogStore.shared.info("已开启每日定时任务，设定时刻: \(slots.isEmpty ? "(未配置有效 HH:mm)" : slots.joined(separator: ", "))")
 
         let fmtDayMin = DateFormatter()
+        fmtDayMin.calendar = Calendar(identifier: .gregorian)
         fmtDayMin.locale = Locale(identifier: "en_US_POSIX")
         fmtDayMin.dateFormat = "yyyy-MM-dd HH:mm"
         let fmtHHMM = DateFormatter()
+        fmtHHMM.calendar = Calendar(identifier: .gregorian)
         fmtHHMM.locale = Locale(identifier: "en_US_POSIX")
         fmtHHMM.dateFormat = "HH:mm"
 

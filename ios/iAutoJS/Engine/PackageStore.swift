@@ -1253,6 +1253,8 @@ final class PackageStore: ObservableObject {
             }
 
             let formatter = DateFormatter()
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
             let manifest = InstalledPackageManifest(
                 formatVersion: 2,

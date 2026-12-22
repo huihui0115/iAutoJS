@@ -73,6 +73,43 @@
 			</array>
 		</dict>
 	</array>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>snssdk1233</string>
+		<string>snssdk1180</string>
+		<string>tiktok</string>
+		<string>musically</string>
+		<string>TikTokCreator</string>
+		<string>shadowrocket</string>
+		<string>quantumult-x</string>
+		<string>surge</string>
+		<string>stash</string>
+		<string>loon</string>
+		<string>sing-box</string>
+		<string>v2box</string>
+		<string>streisand</string>
+		<string>karing</string>
+		<string>instagram</string>
+		<string>youtube</string>
+		<string>fb</string>
+		<string>fb-messenger</string>
+		<string>whatsapp</string>
+		<string>tg</string>
+		<string>twitter</string>
+		<string>snapchat</string>
+		<string>barcelona</string>
+		<string>pinterest</string>
+		<string>reddit</string>
+		<string>discord</string>
+		<string>line</string>
+		<string>kakaotalk</string>
+		<string>capcut</string>
+		<string>lemon8</string>
+		<string>googlegmail</string>
+		<string>googlechrome</string>
+		<string>shortcuts</string>
+		<string>photos-redirect</string>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

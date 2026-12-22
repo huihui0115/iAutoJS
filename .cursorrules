@@ -1,4 +1,4 @@
-# Cursor AI Rules for iAutoJS v1.0.0
+# Cursor AI Rules for iAutoJS v1.0.1
 
 Follow `AGENTS.md` and `types/iauto.d.ts` strictly:
 - Always inspect live UI first via `iautojs` MCP (`iauto_inspect_ui`, `iauto_eval`, `iauto_crop_template`, `iauto_find_image`, `iauto_find_slider_gap`, `iauto_project_run`) or `.\iauto.cmd inspect`.

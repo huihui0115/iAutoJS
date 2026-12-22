@@ -34,6 +34,8 @@ final class LogStore: ObservableObject {
 
     private init() {
         let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "HH:mm:ss.SSS"
         self.formatter = fmt
     }
