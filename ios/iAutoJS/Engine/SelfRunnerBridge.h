@@ -83,6 +83,19 @@ NS_ASSUME_NONNULL_BEGIN
                                              includeSpringBoard:(BOOL)includeSpringBoard
     NS_SWIFT_NAME(dumpForegroundNodes(maxDepth:maxNodes:maxChildren:includeSpringBoard:));
 
+/// 框选范围原生极速节点抓取（基于区域自适应网格 requestElementAtPoint + 局部微快照，自动兼容 0~1 跨机型比例范围与逻辑 pt，彻底避开 TikTok 全屏深层遍历卡死）
++ (NSDictionary<NSString *, id> *)dumpNodesInRegionX:(double)rx
+                                                   y:(double)ry
+                                               width:(double)rw
+                                              height:(double)rh
+                                            maxNodes:(NSInteger)maxNodes
+    NS_SWIFT_NAME(dumpNodesInRegion(x:y:width:height:maxNodes:));
+
+/// 单坐标 / 多坐标批量原生极速节点识别（自动兼容 0~1 跨机型比例坐标与逻辑 pt，支持一次传入多个坐标点去重识别并一一映射命中控件）
++ (NSDictionary<NSString *, id> *)dumpNodesAtPoints:(NSArray<NSArray<NSNumber *> *> *)points
+                                      maxLocalDepth:(NSInteger)maxLocalDepth
+    NS_SWIFT_NAME(dumpNodes(atPoints:maxLocalDepth:));
+
 /// 通过无障碍语义动作 (AXPress / 2010) 直接触发指定快照节点的点击
 + (NSDictionary<NSString *, id> *)performSemanticClickWithNodeUID:(NSString *)nodeUID
     NS_SWIFT_NAME(performSemanticClick(nodeUID:));

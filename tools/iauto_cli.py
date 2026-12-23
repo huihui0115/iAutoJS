@@ -137,8 +137,37 @@ def cmd_activate(_args: argparse.Namespace) -> int:
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
+    region_vals = None
+    if getattr(args, "region", ""):
+        parts = [float(x.strip()) for x in args.region.replace("[", "").replace("]", "").split(",") if x.strip()]
+        if len(parts) < 4:
+            print("--region 格式应为 x,y,w,h（支持 0~1 屏幕比例或逻辑 pt）", file=sys.stderr)
+            return 1
+        region_vals = parts[:4]
+
+    points_vals = None
+    if getattr(args, "points", ""):
+        pts = []
+        for seg in args.points.split(";"):
+            seg = seg.strip()
+            if not seg:
+                continue
+            xy = [float(v.strip()) for v in seg.split(",") if v.strip()]
+            if len(xy) >= 2:
+                pts.append([xy[0], xy[1]])
+        if not pts:
+            print("--points 格式应为 x1,y1;x2,y2（支持 0~1 屏幕比例或逻辑 pt）", file=sys.stderr)
+            return 1
+        points_vals = pts
+
     with IAutoClient(host_override=args.host) as client:
-        snap = client.capture_inspection(include_ocr=args.ocr, save_files=True)
+        snap = client.capture_inspection(
+            include_ocr=args.ocr,
+            save_files=True,
+            region=region_vals,
+            points=points_vals,
+            screen_only=getattr(args, "screen_only", False),
+        )
         if args.json:
             print(json.dumps(snap, ensure_ascii=False, indent=2))
             return 0
@@ -443,7 +472,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_act = sub.add_parser("activate", help="USB 一键挂载 DDI 并激活手机脱机驱动")
     sp_act.set_defaults(func=cmd_activate)
 
-    sp_ins = sub.add_parser("inspect", help="抓取当前真机截图、精简原生节点树与可选 OCR")
+    sp_ins = sub.add_parser("inspect", help="抓取当前真机截图、局部范围/多坐标/全屏原生节点与可选 OCR")
+    sp_ins.add_argument("--screen-only", action="store_true", help="仅极速抓取屏幕截图，不请求节点树")
+    sp_ins.add_argument("--region", default="", help="仅极速探测指定范围节点 x,y,w,h (支持 0~1 比例或逻辑 pt)")
+    sp_ins.add_argument("--points", default="", help="多坐标批量识别节点 x1,y1;x2,y2 (支持 0~1 比例或逻辑 pt)")
     sp_ins.add_argument("--ocr", action="store_true", help="同时执行 Apple Vision OCR")
     sp_ins.add_argument("--json", action="store_true", help="输出原始 JSON")
     sp_ins.set_defaults(func=cmd_inspect)

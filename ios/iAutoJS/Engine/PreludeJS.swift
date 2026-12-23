@@ -656,6 +656,169 @@ enum PreludeJS {
     return buildSelector(target, false).findAll().length;
   }
 
+  // =========================================================================
+  // 2.1 跨机型比例自适应 Region 与局部范围 / 单坐标 / 多坐标批量极速识节点
+  // =========================================================================
+  function normalizeRegion(regionOrX, y, w, h) {
+    const sw = Math.max(1, Number(device.width) || 375);
+    const sh = Math.max(1, Number(device.height) || 667);
+    let rx = 0, ry = 0, rw = 0, rh = 0;
+    if (Array.isArray(regionOrX) && regionOrX.length >= 4) {
+      rx = Number(regionOrX[0]); ry = Number(regionOrX[1]); rw = Number(regionOrX[2]); rh = Number(regionOrX[3]);
+    } else if (regionOrX && typeof regionOrX === "object") {
+      rx = Number(regionOrX.x || 0); ry = Number(regionOrX.y || 0);
+      rw = Number(regionOrX.width ?? regionOrX.w ?? 0); rh = Number(regionOrX.height ?? regionOrX.h ?? 0);
+    } else {
+      rx = Number(regionOrX || 0); ry = Number(y || 0); rw = Number(w || 0); rh = Number(h || 0);
+    }
+    if (rx >= 0 && ry >= 0 && rw > 0 && rh > 0 && rx <= 1.02 && ry <= 1.02 && rw <= 1.05 && rh <= 1.05 && (rx + rw) <= 1.15 && (ry + rh) <= 1.15) {
+      return [Number(rx.toFixed(4)), Number(ry.toFixed(4)), Number(rw.toFixed(4)), Number(rh.toFixed(4))];
+    }
+    return [
+      Number((rx / sw).toFixed(4)),
+      Number((ry / sh).toFixed(4)),
+      Number((rw / sw).toFixed(4)),
+      Number((rh / sh).toFixed(4))
+    ];
+  }
+
+  function resolveRegion(regionOrX, y, w, h) {
+    const sw = Math.max(1, Number(device.width) || 375);
+    const sh = Math.max(1, Number(device.height) || 667);
+    let rx = 0, ry = 0, rw = 0, rh = 0;
+    if (Array.isArray(regionOrX) && regionOrX.length >= 4) {
+      rx = Number(regionOrX[0]); ry = Number(regionOrX[1]); rw = Number(regionOrX[2]); rh = Number(regionOrX[3]);
+    } else if (regionOrX && typeof regionOrX === "object") {
+      rx = Number(regionOrX.x || 0); ry = Number(regionOrX.y || 0);
+      rw = Number(regionOrX.width ?? regionOrX.w ?? 0); rh = Number(regionOrX.height ?? regionOrX.h ?? 0);
+    } else {
+      rx = Number(regionOrX || 0); ry = Number(y || 0); rw = Number(w || 0); rh = Number(h || 0);
+    }
+    if (rx >= 0 && ry >= 0 && rw > 0 && rh > 0 && rx <= 1.02 && ry <= 1.02 && rw <= 1.05 && rh <= 1.05 && (rx + rw) <= 1.15 && (ry + rh) <= 1.15) {
+      return [Math.round(rx * sw), Math.round(ry * sh), Math.round(rw * sw), Math.round(rh * sh)];
+    }
+    return [Math.round(rx), Math.round(ry), Math.round(rw), Math.round(rh)];
+  }
+
+  function __matchesCriteriaOnJsNode(n, filter) {
+    if (!n) return false;
+    if (!filter) return true;
+    if (typeof filter === "string") return nodeMatchesKeyword(n, filter);
+    if (typeof filter === "function") return Boolean(filter(n));
+    if (typeof filter === "object") {
+      if (filter.type && n.type !== String(filter.type)) return false;
+      if (filter.id !== undefined && filter.id !== "" && n.id !== String(filter.id)) return false;
+      if (filter.idContains && String(n.id || "").indexOf(String(filter.idContains)) === -1) return false;
+      const txt = String(n.text || n.label || n.title || n.value || "");
+      if (filter.text !== undefined && txt !== String(filter.text) && n.label !== String(filter.text) && n.title !== String(filter.text)) return false;
+      if (filter.textContains && txt.indexOf(String(filter.textContains)) === -1 && String(n.label || "").indexOf(String(filter.textContains)) === -1) return false;
+      if (filter.textMatches) {
+        try {
+          const rx = (filter.textMatches instanceof RegExp) ? filter.textMatches : new RegExp(String(filter.textMatches));
+          if (!rx.test(txt) && !rx.test(String(n.label || ""))) return false;
+        } catch (_) {}
+      }
+      if (filter.label !== undefined && n.label !== String(filter.label)) return false;
+      if (filter.labelContains && String(n.label || "").indexOf(String(filter.labelContains)) === -1) return false;
+      if (filter.value !== undefined && n.value !== String(filter.value)) return false;
+      if (filter.valueContains && String(n.value || "").indexOf(String(filter.valueContains)) === -1) return false;
+      if (filter.enabled !== undefined && Boolean(n.enabled) !== Boolean(filter.enabled)) return false;
+      if (filter.visible !== undefined && Boolean(n.visible) !== Boolean(filter.visible)) return false;
+      if (filter.selected !== undefined && Boolean(n.selected) !== Boolean(filter.selected)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * 框选范围原生极速获取节点（支持 [x,y,w,h] 逻辑范围与 [0.78,0.25,0.22,0.60] 跨机型比例范围，不遍历全屏树）
+   */
+  function findNodesInRegion(region, filter, maxNodes) {
+    if (!region) return [];
+    const rawList = (typeof __findNodesInRegion === "function")
+      ? __findNodesInRegion(region, maxNodes || 260)
+      : [];
+    if (!filter) return rawList;
+    const matched = [];
+    for (let i = 0; i < rawList.length; i++) {
+      if (__matchesCriteriaOnJsNode(rawList[i], filter)) matched.push(rawList[i]);
+    }
+    if (filter && typeof filter === "object" && filter.index !== undefined) {
+      const idx = filter.index < 0 ? matched.length + Number(filter.index) : Number(filter.index);
+      return (idx >= 0 && idx < matched.length) ? [matched[idx]] : [];
+    }
+    return matched;
+  }
+
+  /**
+   * 多坐标批量极速识别节点：
+   * 支持 [[x1,y1], [x2,y2], ...] 或跨机型比例坐标 [[0.912, 0.39], [0.912, 0.495], ...] 或 [{x,y}, ...]
+   * - 默认返回按坐标命中顺序排列且去重的 UINodeObject[]
+   * - 当 optionsOrFilter 为 { detailed: true } 时，返回与输入坐标一一对应的 [{ index, x, y, hit, node }]
+   */
+  function nodesAt(points, optionsOrFilter) {
+    if (!Array.isArray(points) || points.length === 0) return [];
+    // 若用户误传了单个一维坐标 [x, y]，自动包装为 [[x, y]]
+    const normPts = (typeof points[0] === "number" && points.length >= 2) ? [points] : points;
+    const isDetailed = Boolean(optionsOrFilter && typeof optionsOrFilter === "object" && optionsOrFilter.detailed === true);
+    const localDepth = (optionsOrFilter && typeof optionsOrFilter === "object" && optionsOrFilter.maxDepth) ? Number(optionsOrFilter.maxDepth) : 4;
+    const filter = (isDetailed && optionsOrFilter) ? optionsOrFilter.filter : optionsOrFilter;
+
+    const res = (typeof __recognizeNodesAtPoints === "function")
+      ? __recognizeNodesAtPoints(normPts, localDepth)
+      : { nodes: [], hits: [] };
+    const hits = Array.isArray(res && res.hits) ? res.hits : [];
+
+    if (isDetailed) {
+      return hits.map(function (h) {
+        let nd = h.node || null;
+        if (nd && filter && !__matchesCriteriaOnJsNode(nd, filter)) {
+          nd = null;
+        }
+        return {
+          index: Number(h.index || 0),
+          x: Number(h.x || 0),
+          y: Number(h.y || 0),
+          hit: Boolean(nd),
+          node: nd
+        };
+      });
+    }
+
+    const out = [];
+    const seenUids = Object.create(null);
+    for (let i = 0; i < hits.length; i++) {
+      const nd = hits[i] && hits[i].node;
+      if (!nd) continue;
+      if (filter && !__matchesCriteriaOnJsNode(nd, filter)) continue;
+      const uid = nd.uid || `${nd.type}_${nd.bounds.x}_${nd.bounds.y}`;
+      if (!seenUids[uid]) {
+        seenUids[uid] = true;
+        out.push(nd);
+      }
+    }
+    return out;
+  }
+  const recognizeNodesAtPoints = nodesAt;
+
+  /**
+   * 单坐标极速识别节点（支持逻辑坐标 nodeAt(342, 330)、比例坐标 nodeAt(0.912, 0.495) 或数组 nodeAt([0.912, 0.495])）
+   */
+  function nodeAt(xOrPoint, yOrFilter, filterArg) {
+    let pt = null;
+    let flt = filterArg;
+    if (Array.isArray(xOrPoint) && xOrPoint.length >= 2) {
+      pt = [Number(xOrPoint[0]), Number(xOrPoint[1])];
+      flt = yOrFilter;
+    } else if (xOrPoint && typeof xOrPoint === "object") {
+      pt = [Number(xOrPoint.x || 0), Number(xOrPoint.y || 0)];
+      flt = yOrFilter;
+    } else {
+      pt = [Number(xOrPoint || 0), Number(yOrFilter || 0)];
+    }
+    const list = nodesAt([pt], flt);
+    return list.length > 0 ? list[0] : null;
+  }
+
   function findAllTexts(target) {
     const list = target ? buildSelector(target, false).findAll() : node().maxDepth(22).findAll();
     const out = [];
@@ -4132,6 +4295,7 @@ enum PreludeJS {
     withSnapshot, setTreeOptions, setDriverSettings, deviceHealth, freeDiskMB, getDeviceModel,
     setPowerSave, setBrightness, getBrightness, keepScreenOn, muteDevice, gc, keepAlive,
     wait, waitExact, waitId, waitAny, waitAll, waitGone, exists, existsId, countNodes, findAllTexts, readText,
+    normalizeRegion, resolveRegion, findNodesInRegion, nodeAt, nodesAt, recognizeNodesAtPoints,
     click, clickRandom, humanTap, clickExact, clickId, clickAt, clickIf, clickAny, smartClick, longClick, doubleTap,
     capturePageFingerprint, hasPageChangedSince, waitPageChange, waitPageChangeSince,
     findRightOf, findLeftOf, findBelow, findAbove, findNear,

@@ -815,6 +815,73 @@ final class LocalServer: ObservableObject {
                 includeSpringBoard: includeSB
             )
             sendJSON(connection: connection, object: res)
+        case ("POST", "/api/nodes/region"):
+            guard nodeTreeSemaphore.wait(timeout: .now() + 10.0) == .success else {
+                sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "局部节点探测繁忙，请稍候重试"])
+                return
+            }
+            defer { nodeTreeSemaphore.signal() }
+            func parseRegionNum(_ v: Any) -> Double? {
+                if let n = v as? NSNumber { return n.doubleValue }
+                if let d = v as? Double { return d }
+                if let i = v as? Int { return Double(i) }
+                if let s = v as? String { return Double(s) }
+                return nil
+            }
+            guard let rawArr = jsonBody?["region"] as? [Any],
+                  rawArr.count >= 4,
+                  let rx = parseRegionNum(rawArr[0]),
+                  let ry = parseRegionNum(rawArr[1]),
+                  let rw = parseRegionNum(rawArr[2]),
+                  let rh = parseRegionNum(rawArr[3]),
+                  rw > 0, rh > 0 else {
+                sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "请提供有效的 region: [x, y, w, h] 参数"])
+                return
+            }
+            let maxNodes = (jsonBody?["maxNodes"] as? NSNumber)?.intValue ?? 260
+            let res = SelfRunnerBridge.dumpNodesInRegion(
+                x: rx,
+                y: ry,
+                width: rw,
+                height: rh,
+                maxNodes: maxNodes
+            )
+            sendJSON(connection: connection, object: res)
+        case ("POST", "/api/nodes/points"):
+            guard nodeTreeSemaphore.wait(timeout: .now() + 10.0) == .success else {
+                sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "多坐标节点探测繁忙，请稍候重试"])
+                return
+            }
+            defer { nodeTreeSemaphore.signal() }
+            func parsePointNum(_ v: Any?) -> Double? {
+                guard let val = v else { return nil }
+                if let n = val as? NSNumber { return n.doubleValue }
+                if let d = val as? Double { return d }
+                if let i = val as? Int { return Double(i) }
+                if let s = val as? String { return Double(s) }
+                return nil
+            }
+            var nsPoints: [[NSNumber]] = []
+            if let rawPts = jsonBody?["points"] as? [Any] {
+                for item in rawPts {
+                    if let pair = item as? [Any], pair.count >= 2,
+                       let px = parsePointNum(pair[0]), let py = parsePointNum(pair[1]) {
+                        nsPoints.append([NSNumber(value: px), NSNumber(value: py)])
+                    } else if let dict = item as? [String: Any],
+                              let px = parsePointNum(dict["x"]), let py = parsePointNum(dict["y"]) {
+                        nsPoints.append([NSNumber(value: px), NSNumber(value: py)])
+                    }
+                }
+            } else if let px = parsePointNum(jsonBody?["x"]), let py = parsePointNum(jsonBody?["y"]) {
+                nsPoints.append([NSNumber(value: px), NSNumber(value: py)])
+            }
+            guard !nsPoints.isEmpty else {
+                sendJSON(connection: connection, status: "400 Bad Request", object: ["ok": false, "error": "请提供有效的 points: [[x, y], ...] 坐标数组"])
+                return
+            }
+            let maxDepth = (jsonBody?["maxDepth"] as? NSNumber)?.intValue ?? 4
+            let res = SelfRunnerBridge.dumpNodes(atPoints: nsPoints, maxLocalDepth: maxDepth)
+            sendJSON(connection: connection, object: res)
         case ("GET", "/api/screenshot"):
             guard screenshotSemaphore.wait(timeout: .now() + 5.0) == .success else {
                 sendJSON(connection: connection, status: "429 Too Many Requests", object: ["ok": false, "error": "截屏队列繁忙"])
@@ -1358,7 +1425,7 @@ final class LocalServer: ObservableObject {
     select:focus, input[type="text"]:focus, input[type="number"]:focus { border-color:#58a6ff; }
     input[type="checkbox"] { accent-color:var(--acc); cursor:pointer; }
 
-    .workspace { flex:1; display:grid; grid-template-columns: 356px 486px 1fr; gap:1px; background:var(--bd); min-height:0; }
+    .workspace { flex:1; display:grid; grid-template-columns: 368px 488px 1fr; gap:1px; background:var(--bd); min-height:0; }
     .col { background:var(--panel); display:flex; flex-direction:column; min-height:0; overflow:hidden; }
     .col-hd { padding:6px 10px; background:var(--panel2); border-bottom:1px solid var(--bd); display:flex; align-items:center; justify-content:space-between; gap:6px; flex-shrink:0; font-weight:600; font-size:12px; }
     .toolbar { padding:5px 8px; border-bottom:1px solid var(--bd); display:flex; flex-wrap:wrap; gap:4px; align-items:center; flex-shrink:0; }
@@ -1467,23 +1534,37 @@ final class LocalServer: ObservableObject {
     <!-- ==================== 左栏：真机画面 + 8倍放大镜 + 交互模式 ==================== -->
     <div class="col">
       <div class="col-hd">
-        <span>📱 真机画面与交互</span>
-        <div style="display:flex;align-items:center;gap:8px;">
-          <label style="font-weight:400;color:var(--sub);cursor:pointer;" title="开启后每 0.55 秒自动同步手机画面">
+        <span>📱 画面</span>
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+          <label style="font-weight:400;color:var(--sub);cursor:pointer;font-size:11.5px;" title="开启后自动实时同步手机画面">
             <input type="checkbox" id="chkLive" onchange="toggleLiveStream()" /> 实时流
           </label>
-          <button id="btnRefreshAll" class="xs" onclick="refreshSnapshotAndTree()">🔄 刷新画面&amp;节点</button>
+          <button id="btnRefreshScreen" class="xs" onclick="refreshScreenOnlyManual()" title="仅极速获取真机截图 (约80ms)，绝不抓全屏节点防卡死">📷 获取画面</button>
+          <button id="btnFetchRegionNodes" class="xs ok" onclick="fetchRegionNodesManual()" title="先在画面拖拽框选大致区域，再手动点击此按钮极速抓取范围内节点">🔲 范围获取节点</button>
         </div>
       </div>
       <div class="toolbar">
-        <button id="modeInspect" class="sec active" onclick="setMode('inspect')" title="点击画面定位控件并展开多参数勾选">🎯 拾取节点</button>
+        <button id="modeInspect" class="sec active" onclick="setMode('inspect')" title="单击图标单点秒识节点；按住拖拽框选范围（松开仅画框，手动点[范围获取节点]才抓）">🎯 拾取节点</button>
+        <button id="modeMultipoint" class="sec" onclick="setMode('multipoint')" title="在画面连续左键点击标记多个坐标点（右键删点），手动点[识别坐标节点]批量识别">📍 多坐标选点</button>
         <button id="modeColor" class="sec" onclick="setMode('color')" title="在画面上连续点击多点自动生成多点找色偏移串">🎨 多点取色</button>
-        <button id="modeCrop" class="sec" onclick="setMode('crop')" title="拖拽框选查找区域 ROI 或截取保存找图小图">🔲 框选/截小图</button>
+        <button id="modeCrop" class="sec" onclick="setMode('crop')" title="拖拽框选查找区域 ROI（需手动点[范围获取节点]才抓）或截取保存找图小图">🔲 框选/截小图</button>
         <button id="modeControl" class="sec" onclick="setMode('control')" title="鼠标点击或滑动直接控制手机并录制坐标手势">👆 控屏录制</button>
+      </div>
+      <div id="multiPtBar" style="display:none;flex-direction:column;gap:4px;padding:5px 8px;border-bottom:1px solid var(--bd);background:#0f1722;flex-shrink:0;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap;">
+          <button id="btnFetchMultiPt" class="xs ok" onclick="fetchMultiPointNodesManual()" title="手动发起请求：一次性批量极速识别下方所有已标坐标点上的原生节点">📍 识别坐标节点 (<span id="multiPtCount">0</span>)</button>
+          <div style="display:flex;gap:4px;">
+            <button class="sec xs" onclick="buildMultiPointNodesCode()" title="生成跨机型比例自适应的多坐标批量识别 JS 代码">📝 多坐标代码</button>
+            <button class="sec xs" onclick="clearPickedNodePoints()" title="清空所有已标记的坐标点">清空</button>
+          </div>
+        </div>
+        <div id="multiPtChips" style="display:flex;flex-wrap:wrap;gap:4px;max-height:54px;overflow-y:auto;font:10.5px Consolas,Menlo,monospace;color:var(--sub);">
+          在下方画面左键点击标记 1~N 个坐标点（右键撤销），再点『📍 识别坐标节点』
+        </div>
       </div>
       <div class="screen-stage">
         <div class="canvas-box">
-          <img id="screenImg" crossorigin="anonymous" alt="点击上方『刷新画面&节点』获取真机画面" onload="onScreenImgLoaded()" />
+          <img id="screenImg" crossorigin="anonymous" alt="点击上方『📷 获取画面』获取真机截图" onload="onScreenImgLoaded()" />
           <canvas id="overlayCanvas"></canvas>
         </div>
         <div class="loupe-box" id="loupeBox">
@@ -1523,6 +1604,7 @@ final class LocalServer: ObservableObject {
           <input type="text" id="treeFilter" placeholder="🔍 搜索文本 / id / type / value..." style="flex:1;" oninput="renderTree()" />
           <span style="font-size:11px;color:var(--sub);">共 <b id="nodeCount" style="color:var(--tx);">0</b></span>
           <label style="font-size:11px;color:var(--sub);cursor:pointer;"><input type="checkbox" id="chkVisOnly" checked onchange="renderTree()" />仅可见</label>
+          <button id="btnFetchFullNodes" class="sec xs" onclick="fetchFullScreenNodesManual()" title="仅限普通浅层页面按需抓全屏树；TikTok 视频页请框选后点『🔲 范围获取节点』或用『📍 多坐标选点』">🌲 全屏</button>
         </div>
         <div class="chip-row" id="typeChips">
           <span class="chip active" data-t="ALL" onclick="setTypeChip('ALL')">全部</span>
@@ -1535,7 +1617,7 @@ final class LocalServer: ObservableObject {
           <span class="chip" data-t="Cell" onclick="setTypeChip('Cell')">Cell</span>
         </div>
 
-        <div class="tree-list" id="treeList">点击左上角『🔄 刷新画面&amp;节点』抓取当前屏幕节点树...</div>
+        <div class="tree-list" id="treeList">💡 极速防卡抓节点：① 左屏拖拽框选大致区域 → 手动点『🔲 范围获取节点』；② 单击画面任意图标秒识单点；③ 切『📍 多坐标选点』标记多点批量识别。</div>
 
         <!-- 多参数自由勾选构建器 -->
         <div class="builder-panel">
@@ -1591,9 +1673,12 @@ final class LocalServer: ObservableObject {
               <input type="text" id="val_value" placeholder="无 value" oninput="document.getElementById('chk_value').checked=true;onAttrChanged()" />
             </div>
             <div class="attr-row">
-              <label title="限定控件必须完全位于指定矩形 [x, y, w, h] 内"><input type="checkbox" id="chk_region" onchange="onAttrChanged()" />区域范围</label>
-              <button class="sec xs" onclick="fillNodeRegionFromCropOrBounds()" title="优先使用画面紫色框选区，否则使用当前节点外扩区域">套用区域</button>
-              <input type="text" id="val_region" placeholder="x, y, w, h (防上下同名误点)" oninput="document.getElementById('chk_region').checked=true;onAttrChanged()" />
+              <label title="限定控件位于大致区域内（图标小幅换位置仍可命中，且运行期自动走极速局部探测通道）"><input type="checkbox" id="chk_region" onchange="onAttrChanged()" />区域范围</label>
+              <button class="sec xs" onclick="fillNodeRegionFromCropOrBounds()" title="优先套用画面紫色框选区，否则使用当前节点外扩容差区域">套用区域</button>
+              <div style="display:flex;align-items:center;gap:5px;min-width:0;">
+                <input type="text" id="val_region" style="flex:1;min-width:0;" placeholder="0~1 比例或 x,y,w,h (防图标换位&极速探测)" oninput="document.getElementById('chk_region').checked=true;onAttrChanged()" />
+                <label style="flex-shrink:0;font-size:11px;color:#58a6ff;" title="勾选后输出 0~1 屏幕比例范围，跨苹果7(16:9) / 6SP / 16PM(19.5:9) 自适应完美通用"><input type="checkbox" id="chk_rel_region" checked onchange="onToggleRelRegion()" />📐比例</label>
+              </div>
             </div>
             <div class="attr-inline">
               <label title="当全屏命中多个同条件控件时，指定取第几个 (从 0 开始)"><input type="checkbox" id="chk_index" onchange="onAttrChanged()" />序号 index:</label>
@@ -1872,6 +1957,10 @@ final class LocalServer: ObservableObject {
     let colorHitMarker = null; // { x, y }
     let roiRect = null; // { x, y, w, h } 逻辑点框选区域
     let cropPreviewRect = null;
+    let pickedNodePoints = []; // [{ x, y, hitUid, hitSummary }] 多坐标批量识别选点列表
+    let pointHitByUid = {}; // { [uid]: [1, 2, ...] } 节点被哪些坐标点命中
+    let regionFetchActive = false; // 当前节点池是否来自手动框选范围探测
+    let nodeFetchInFlight = false;
     let templatesList = [];
     let selectedTemplate = '';
     let imageMatches = [];
@@ -1921,10 +2010,13 @@ final class LocalServer: ObservableObject {
     function setMode(m) {
       interactMode = m;
       cropPreviewRect = null;
-      ['Inspect','Color','Crop','Control'].forEach(k => {
-        document.getElementById('mode' + k).classList.toggle('active', k.toLowerCase() === m);
+      ['Inspect','Multipoint','Color','Crop','Control'].forEach(k => {
+        const el = document.getElementById('mode' + k);
+        if (el) el.classList.toggle('active', k.toLowerCase() === m);
       });
       if (m === 'color' && activeTab !== 'color') switchInspectorTab('color');
+      if (m === 'multipoint' && activeTab !== 'node') switchInspectorTab('node');
+      renderMultiPointBar();
       document.getElementById('loupeBox').style.display = 'none';
       drawOverlay();
     }
@@ -1996,7 +2088,7 @@ final class LocalServer: ObservableObject {
     function renderLoupe(pt) {
       if (isMjpegLive) syncOffscreenFromImg();
       const box = document.getElementById('loupeBox');
-      if (!screenPixelReady || (interactMode !== 'color' && interactMode !== 'crop')) {
+      if (!screenPixelReady || (interactMode !== 'color' && interactMode !== 'crop' && interactMode !== 'multipoint')) {
         box.style.display = 'none';
         return;
       }
@@ -2082,22 +2174,292 @@ final class LocalServer: ObservableObject {
       });
     }
 
-    async function refreshSnapshotAndTree() {
+    async function refreshScreenOnlyManual() {
       if (refreshAllInFlight) return;
       refreshAllInFlight = true;
-      const btn = document.getElementById('btnRefreshAll');
-      if (btn) { btn.disabled = true; btn.textContent = '⏳ 获取中...'; }
+      const btn = document.getElementById('btnRefreshScreen');
+      if (btn) { btn.disabled = true; btn.textContent = '⏳ 截图中...'; }
       try {
         imageMatches = [];
         colorHitMarker = null;
         sliderGapMarker = null;
         if (!deviceStatus.loaded) await fetchStatus();
-        await Promise.all([refreshScreenshotOnly(false), fetchNodes()]);
+        await refreshScreenshotOnly(false);
         syncCanvasSize();
         fetchStatus();
       } finally {
         refreshAllInFlight = false;
-        if (btn) { btn.disabled = false; btn.textContent = '🔄 刷新画面&节点'; }
+        if (btn) { btn.disabled = false; btn.textContent = '📷 获取画面'; }
+      }
+    }
+
+    async function refreshSnapshotAndTree() {
+      await refreshScreenOnlyManual();
+      if (roiRect && roiRect.w >= 6 && roiRect.h >= 6 && regionFetchActive) {
+        await fetchRegionNodesManual();
+      }
+    }
+
+    function applyFetchedNodesPayload(r, modeLabel, mergeExisting) {
+      const box = document.getElementById('treeList');
+      const incoming = Array.isArray(r.nodes) ? r.nodes : [];
+      if (mergeExisting && allNodes.length > 0 && incoming.length > 0) {
+        const seenSig = new Set(allNodes.map(n => `${n.type}|${Math.round(n.x)},${Math.round(n.y)},${Math.round(n.width)},${Math.round(n.height)}|${n.identifier||''}|${n.label||''}`));
+        for (const n of incoming) {
+          const sig = `${n.type}|${Math.round(n.x)},${Math.round(n.y)},${Math.round(n.width)},${Math.round(n.height)}|${n.identifier||''}|${n.label||''}`;
+          const existIdx = allNodes.findIndex(x => x.uid === n.uid);
+          if (existIdx >= 0) {
+            allNodes[existIdx] = n;
+          } else if (!seenSig.has(sig)) {
+            allNodes.push(n);
+            seenSig.add(sig);
+          }
+        }
+      } else {
+        allNodes = incoming;
+      }
+      nodesByUid = {};
+      allNodes.forEach(n => { nodesByUid[n.uid] = n; });
+      const tag = modeLabel ? ` · ${modeLabel}` : '';
+      document.getElementById('nodeCount').textContent = allNodes.length + (r.costMs !== undefined ? ` (${r.costMs}ms${tag})` : tag);
+      if (!allNodes.length && box) {
+        const reason = r.error || r.message || (Array.isArray(r.errors) && r.errors.length ? r.errors.join('; ') : '所选位置未探测到原生节点（请确认驱动已激活且画面未锁屏）');
+        box.innerHTML = `<div style="padding:10px;color:#ff7b72;">⚠️ 未获取到节点: ${escapeHtml(reason)}</div>`;
+      } else {
+        renderTree();
+      }
+      if (selectedNode) {
+        const updated = allNodes.find(n => n.uid === selectedNode.uid);
+        if (updated) selectedNode = updated;
+        evaluateNodeMatchesLive();
+      }
+      drawOverlay();
+    }
+
+    // 严格手动触发：仅在用户点击『🔲 范围获取节点』按钮时抓取框选区域内的节点
+    async function fetchRegionNodesManual() {
+      if (nodeFetchInFlight) return;
+      if (!roiRect || roiRect.w < 6 || roiRect.h < 6) {
+        if (activeTab !== 'node') switchInspectorTab('node');
+        if (interactMode !== 'crop' && interactMode !== 'inspect') setMode('crop');
+        const box = document.getElementById('treeList');
+        if (box) {
+          box.innerHTML = '<div style="padding:10px;color:#e3b341;">🔲 请先在左侧真机画面上按住鼠标左键拖拽框选目标大致区域（松开鼠标仅画紫框锁定范围），然后再点『🔲 范围获取节点』！</div>';
+        }
+        return;
+      }
+      nodeFetchInFlight = true;
+      const btn = document.getElementById('btnFetchRegionNodes');
+      if (btn) { btn.disabled = true; btn.textContent = '⏳ 探测中...'; }
+      if (activeTab !== 'node') switchInspectorTab('node');
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10500);
+      try {
+        const resp = await fetch('/api/nodes/region', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ region: [roiRect.x, roiRect.y, roiRect.w, roiRect.h], maxNodes: 260 }),
+          signal: ctrl.signal
+        });
+        const r = await resp.json();
+        regionFetchActive = true;
+        pointHitByUid = {};
+        applyFetchedNodesPayload(r, '局部范围', false);
+        // 自动将当前框选范围按比例/pt设置填入区域范围并勾选
+        const useRel = document.getElementById('chk_rel_region').checked;
+        document.getElementById('val_region').value = formatRegionArray([roiRect.x, roiRect.y, roiRect.w, roiRect.h], useRel);
+        document.getElementById('chk_region').checked = true;
+        if (allNodes.length > 0) {
+          const keepCur = selectedNode && allNodes.find(n => n.uid === selectedNode.uid);
+          if (keepCur) {
+            selectNode(keepCur, true);
+          } else {
+            const best = allNodes.find(n => n.visible && n.type !== 'Other' && n.type !== 'Application' && n.type !== 'Window')
+              || allNodes.find(n => n.visible)
+              || allNodes[0];
+            if (best) selectNode(best, true);
+          }
+        } else {
+          onAttrChanged();
+        }
+      } catch (e) {
+        const box = document.getElementById('treeList');
+        if (box) box.innerHTML = `<div style="padding:10px;color:#ff7b72;">⚠️ 范围节点请求失败 (${escapeHtml(e.message || String(e))})</div>`;
+      } finally {
+        clearTimeout(timer);
+        nodeFetchInFlight = false;
+        if (btn) { btn.disabled = false; btn.textContent = '🔲 范围获取节点'; }
+      }
+    }
+
+    // 拾取模式下单击未缓存坐标：单点极速探测该坐标处的节点 (<90ms)
+    async function fetchSinglePointNodeAt(pt) {
+      if (nodeFetchInFlight) return;
+      nodeFetchInFlight = true;
+      const rx = Math.round(pt.x), ry = Math.round(pt.y);
+      const badge = document.getElementById('nodeCount');
+      const prevTxt = badge ? badge.textContent : '0';
+      if (badge) badge.textContent = `单点识别 (${rx},${ry})...`;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const resp = await fetch('/api/nodes/points', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ points: [[rx, ry]], maxDepth: 4 }),
+          signal: ctrl.signal
+        });
+        const r = await resp.json();
+        applyFetchedNodesPayload(r, '单点秒识', allNodes.length > 0);
+        const hitInfo = Array.isArray(r.pointHits) && r.pointHits[0] ? r.pointHits[0] : null;
+        const targetNode = (hitInfo && hitInfo.uid && nodesByUid[hitInfo.uid])
+          ? nodesByUid[hitInfo.uid]
+          : hitTestSmallestNode(pt);
+        if (targetNode) {
+          if (activeTab !== 'node') switchInspectorTab('node');
+          selectNode(targetNode, true);
+        }
+      } catch (e) {
+        if (badge) badge.textContent = prevTxt;
+      } finally {
+        clearTimeout(timer);
+        nodeFetchInFlight = false;
+      }
+    }
+
+    function renderMultiPointBar() {
+      const bar = document.getElementById('multiPtBar');
+      const cnt = document.getElementById('multiPtCount');
+      const chips = document.getElementById('multiPtChips');
+      if (!bar || !cnt || !chips) return;
+      bar.style.display = (interactMode === 'multipoint' || pickedNodePoints.length > 0) ? 'flex' : 'none';
+      cnt.textContent = String(pickedNodePoints.length);
+      if (!pickedNodePoints.length) {
+        chips.innerHTML = '在下方画面左键点击标记 1~N 个坐标点（右键撤销），再手动点『📍 识别坐标节点』';
+        return;
+      }
+      chips.innerHTML = pickedNodePoints.map((p, i) => {
+        const hitTag = p.hitSummary ? ` <span style="color:#56d364;">→ ${escapeHtml(p.hitSummary)}</span>` : '';
+        return `<span style="background:#162234;border:1px solid #2d4263;color:#e6edf3;padding:1px 6px;border-radius:99px;display:inline-flex;align-items:center;gap:4px;">`
+          + `<b style="color:#39c5cf;">#${i + 1}</b>(${p.x},${p.y})${hitTag}`
+          + `<span onclick="removePickedNodePoint(${i})" title="删除此坐标" style="cursor:pointer;color:#ff7b72;padding-left:2px;">✕</span>`
+          + `</span>`;
+      }).join('');
+    }
+
+    function removePickedNodePoint(idx) {
+      if (idx >= 0 && idx < pickedNodePoints.length) {
+        pickedNodePoints.splice(idx, 1);
+        renderMultiPointBar();
+        drawOverlay();
+      }
+    }
+
+    function clearPickedNodePoints() {
+      pickedNodePoints = [];
+      pointHitByUid = {};
+      renderMultiPointBar();
+      renderTree();
+      drawOverlay();
+    }
+
+    function buildMultiPointNodesCode() {
+      if (activeTab !== 'node') switchInspectorTab('node');
+      const box = document.getElementById('selectorBox');
+      if (!pickedNodePoints.length) {
+        box.value = '// 请先切到『📍 多坐标选点』在左屏点击标记 1~N 个目标坐标点';
+        return;
+      }
+      const useRel = document.getElementById('chk_rel_region').checked;
+      const logical = getLogicalScreenSize();
+      const lines = pickedNodePoints.map((p, i) => {
+        const comment = p.hitSummary ? ` // #${i + 1} (${p.x}, ${p.y}) -> ${p.hitSummary}` : ` // #${i + 1} (${p.x}, ${p.y})`;
+        if (useRel) {
+          const rx = Math.max(0, Math.min(1, p.x / logical.w)).toFixed(4);
+          const ry = Math.max(0, Math.min(1, p.y / logical.h)).toFixed(4);
+          return `  [${rx}, ${ry}],${comment}`;
+        }
+        return `  [${p.x}, ${p.y}],${comment}`;
+      });
+      box.value =
+        `// 多坐标批量极速识别节点 (${useRel ? '0~1 跨机型比例自适应' : '逻辑 pt 坐标'}，不遍历全屏树)\n`
+        + `const hits = nodesAt([\n${lines.join('\n')}\n], { detailed: true });\n`
+        + 'for (const item of hits) {\n'
+        + '  if (item.node) {\n'
+        + '    log("坐标#" + (item.index + 1) + ":", item.node.type, item.node.text || item.node.id, item.node.bounds);\n'
+        + '  }\n'
+        + '}';
+    }
+
+    // 严格手动触发：一次性批量识别所有已标记坐标处的原生节点
+    async function fetchMultiPointNodesManual() {
+      if (nodeFetchInFlight) return;
+      if (!pickedNodePoints.length) {
+        setMode('multipoint');
+        const box = document.getElementById('treeList');
+        if (box) box.innerHTML = '<div style="padding:10px;color:#e3b341;">📍 请先在左侧画面上左键点击标记 1~N 个目标坐标点，然后再点『📍 识别坐标节点』！</div>';
+        return;
+      }
+      nodeFetchInFlight = true;
+      const btn = document.getElementById('btnFetchMultiPt');
+      if (btn) { btn.disabled = true; btn.innerHTML = '⏳ 批量识别中...'; }
+      if (activeTab !== 'node') switchInspectorTab('node');
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10500);
+      try {
+        const ptsPayload = pickedNodePoints.map(p => [Math.round(p.x), Math.round(p.y)]);
+        const resp = await fetch('/api/nodes/points', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ points: ptsPayload, maxDepth: 4 }),
+          signal: ctrl.signal
+        });
+        const r = await resp.json();
+        regionFetchActive = false;
+        pointHitByUid = {};
+        const hits = Array.isArray(r.pointHits) ? r.pointHits : [];
+        pickedNodePoints.forEach((p, idx) => {
+          const h = hits[idx];
+          if (h && h.matched && h.uid) {
+            p.hitUid = h.uid;
+            const shortLabel = (h.text || h.label || h.identifier || '').trim();
+            const shortSlice = shortLabel ? ` "${Array.from(shortLabel).slice(0, 12).join('')}"` : '';
+            p.hitSummary = `[${h.type || 'Node'}]${shortSlice}`;
+            if (!pointHitByUid[h.uid]) pointHitByUid[h.uid] = [];
+            pointHitByUid[h.uid].push(idx + 1);
+          } else {
+            p.hitUid = '';
+            p.hitSummary = '未命中';
+          }
+        });
+        applyFetchedNodesPayload(r, `多坐标×${pickedNodePoints.length}`, false);
+        renderMultiPointBar();
+        buildMultiPointNodesCode();
+      } catch (e) {
+        const box = document.getElementById('treeList');
+        if (box) box.innerHTML = `<div style="padding:10px;color:#ff7b72;">⚠️ 多坐标识别请求失败 (${escapeHtml(e.message || String(e))})</div>`;
+      } finally {
+        clearTimeout(timer);
+        nodeFetchInFlight = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = `📍 识别坐标节点 (<span id="multiPtCount">${pickedNodePoints.length}</span>)`;
+        }
+      }
+    }
+
+    async function fetchFullScreenNodesManual() {
+      if (nodeFetchInFlight) return;
+      nodeFetchInFlight = true;
+      const btn = document.getElementById('btnFetchFullNodes');
+      if (btn) { btn.disabled = true; btn.textContent = '⏳...'; }
+      try {
+        regionFetchActive = false;
+        pointHitByUid = {};
+        await fetchNodes();
+      } finally {
+        nodeFetchInFlight = false;
+        if (btn) { btn.disabled = false; btn.textContent = '🌲 全屏'; }
       }
     }
 
@@ -2106,27 +2468,12 @@ final class LocalServer: ObservableObject {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 12000);
       try {
-        const resp = await fetch('/api/nodes?maxDepth=28&maxNodes=650', { signal: ctrl.signal });
+        const resp = await fetch('/api/nodes?maxDepth=22&maxNodes=550', { signal: ctrl.signal });
         const r = await resp.json();
-        allNodes = r.nodes || [];
-        nodesByUid = {};
-        allNodes.forEach(n => { nodesByUid[n.uid] = n; });
-        document.getElementById('nodeCount').textContent = allNodes.length + (r.costMs ? ` (${r.costMs}ms)` : '');
-        if (!allNodes.length && box) {
-          const reason = r.error || r.message || (Array.isArray(r.errors) && r.errors.length ? r.errors.join('; ') : '当前屏幕未返回节点（请确认手机已解锁且驱动已激活）');
-          box.innerHTML = `<div style="padding:10px;color:#ff7b72;">⚠️ 未获取到节点: ${escapeHtml(reason)}</div>`;
-        } else {
-          renderTree();
-        }
-        if (selectedNode) {
-          const updated = allNodes.find(n => n.uid === selectedNode.uid);
-          if (updated) selectedNode = updated;
-          evaluateNodeMatchesLive();
-        }
-        drawOverlay();
+        applyFetchedNodesPayload(r, '全屏', false);
       } catch (e) {
         if (box) {
-          box.innerHTML = `<div style="padding:10px;color:#ff7b72;">⚠️ 节点请求失败 (${escapeHtml(e.message || String(e))})：请确认手机上 iAutoJS 正在后台运行且处于同一局域网</div>`;
+          box.innerHTML = `<div style="padding:10px;color:#ff7b72;">⚠️ 全屏节点请求超时或失败 (${escapeHtml(e.message || String(e))})：TikTok 等深层视频页请框选区域后点左上角『🔲 范围获取节点』或使用『📍 多坐标选点』！</div>`;
         }
       } finally {
         clearTimeout(timer);
@@ -2310,7 +2657,38 @@ final class LocalServer: ObservableObject {
         ctx.restore();
       }
 
-      // 6. 鼠标悬停节点 & 当前选中节点 (亮绿实线框)
+      // 6. 多坐标选点标记靶心 (#1, #2, ...)
+      if (pickedNodePoints.length > 0 && (activeTab === 'node' || interactMode === 'multipoint')) {
+        ctx.save();
+        ctx.font = 'bold 10.5px Consolas,monospace';
+        pickedNodePoints.forEach((p, idx) => {
+          const cx = p.x * sx, cy = p.y * sy;
+          const hitOk = Boolean(p.hitUid);
+          const mainCol = hitOk ? '#56d364' : '#39c5cf';
+          ctx.strokeStyle = mainCol;
+          ctx.fillStyle = hitOk ? 'rgba(86,211,100,0.22)' : 'rgba(57,197,207,0.22)';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(cx, cy, 7, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(cx - 11, cy); ctx.lineTo(cx + 11, cy);
+          ctx.moveTo(cx, cy - 11); ctx.lineTo(cx, cy + 11);
+          ctx.stroke();
+          const label = '#' + (idx + 1);
+          const tw = ctx.measureText(label).width + 6;
+          const lx = Math.min(cvs.width - tw - 2, cx + 8);
+          const ly = Math.max(13, cy - 6);
+          ctx.fillStyle = 'rgba(13,18,25,0.88)';
+          ctx.fillRect(lx - 2, ly - 10, tw, 13);
+          ctx.fillStyle = mainCol;
+          ctx.fillText(label, lx + 1, ly);
+        });
+        ctx.restore();
+      }
+
+      // 7. 鼠标悬停节点 & 当前选中节点 (亮绿实线框)
       if (hoveredNode && hoveredNode !== selectedNode && interactMode === 'inspect') {
         ctx.strokeStyle = 'rgba(88,166,255,0.88)';
         ctx.fillStyle = 'rgba(88,166,255,0.12)';
@@ -2327,8 +2705,32 @@ final class LocalServer: ObservableObject {
       }
     }
 
+    function lockRoiSelectionOnly(rx, ry, rw, rh) {
+      roiRect = { x: rx, y: ry, w: rw, h: rh };
+      document.getElementById('roiInfo').textContent = `ROI:[${rx},${ry},${rw},${rh}] · 点[🔲范围获取节点]抓取 ✕`;
+      updateCropThumbCanvas(roiRect);
+      const scaleSuffix = Math.round(deviceStatus.scale || 2) >= 3 ? '@3x' : '@2x';
+      const nameInp = document.getElementById('inpTplName');
+      if (nameInp && !nameInp.value) nameInp.value = `tpl_${Date.now() % 10000}${scaleSuffix}.png`;
+      const cropLbl = document.getElementById('cropRectLabel');
+      if (cropLbl) cropLbl.textContent = `已框选区域: [${rx}, ${ry}, ${rw}, ${rh}] pt`;
+      if (document.getElementById('chk_region').checked) {
+        const useRel = document.getElementById('chk_rel_region').checked;
+        document.getElementById('val_region').value = formatRegionArray([rx, ry, rw, rh], useRel);
+        onAttrChanged();
+      }
+      rebuildColorCode();
+      rebuildImageCode();
+      drawOverlay();
+    }
+
     // ==================== 画布鼠标交互 ====================
     const cvsEl = document.getElementById('overlayCanvas');
+    cvsEl.addEventListener('contextmenu', (e) => {
+      if (interactMode === 'multipoint' && pickedNodePoints.length > 0) {
+        e.preventDefault();
+      }
+    });
     cvsEl.addEventListener('mouseleave', () => {
       document.getElementById('loupeBox').style.display = 'none';
       if (hoveredNode) { hoveredNode = null; drawOverlay(); }
@@ -2343,31 +2745,74 @@ final class LocalServer: ObservableObject {
       }
       renderLoupe(pt);
 
+      if ((interactMode === 'crop' || interactMode === 'inspect') && dragStart) {
+        const rw = Math.round(Math.abs(pt.x - dragStart.pt.x));
+        const rh = Math.round(Math.abs(pt.y - dragStart.pt.y));
+        if (interactMode === 'crop' || rw >= 8 || rh >= 8) {
+          cropPreviewRect = {
+            x: Math.round(Math.min(dragStart.pt.x, pt.x)),
+            y: Math.round(Math.min(dragStart.pt.y, pt.y)),
+            w: rw,
+            h: rh
+          };
+          drawOverlay();
+          return;
+        }
+      }
       if (interactMode === 'inspect') {
         const hit = hitTestSmallestNode(pt);
         if (hit !== hoveredNode) { hoveredNode = hit; drawOverlay(); }
-      } else if (interactMode === 'crop' && dragStart) {
-        cropPreviewRect = {
-          x: Math.round(Math.min(dragStart.pt.x, pt.x)),
-          y: Math.round(Math.min(dragStart.pt.y, pt.y)),
-          w: Math.round(Math.abs(pt.x - dragStart.pt.x)),
-          h: Math.round(Math.abs(pt.y - dragStart.pt.y))
-        };
-        drawOverlay();
       }
     });
 
     cvsEl.addEventListener('mousedown', (e) => {
-      dragStart = { pt: clientToDevicePt(e), time: Date.now() };
+      dragStart = { pt: clientToDevicePt(e), time: Date.now(), button: e.button };
     });
 
     cvsEl.addEventListener('mouseup', async (e) => {
       const pt = clientToDevicePt(e);
+      const startInfo = dragStart;
+      dragStart = null;
+
+      if (interactMode === 'multipoint') {
+        if (e.button === 2 || e.altKey) {
+          if (pickedNodePoints.length > 0) {
+            let nearIdx = -1, nearDist = 26;
+            pickedNodePoints.forEach((p, idx) => {
+              const d = Math.hypot(p.x - pt.x, p.y - pt.y);
+              if (d < nearDist) { nearDist = d; nearIdx = idx; }
+            });
+            removePickedNodePoint(nearIdx >= 0 ? nearIdx : pickedNodePoints.length - 1);
+          }
+        } else if (e.button === 0) {
+          pickedNodePoints.push({ x: Math.round(pt.x), y: Math.round(pt.y), hitUid: '', hitSummary: '' });
+          renderMultiPointBar();
+          drawOverlay();
+        }
+        return;
+      }
+
       if (interactMode === 'inspect') {
-        const hit = hitTestSmallestNode(pt);
-        if (hit) {
-          if (activeTab !== 'node') switchInspectorTab('node');
-          selectNode(hit, true);
+        if (startInfo && startInfo.button === 0) {
+          const rx = Math.round(Math.min(startInfo.pt.x, pt.x));
+          const ry = Math.round(Math.min(startInfo.pt.y, pt.y));
+          const rw = Math.round(Math.abs(pt.x - startInfo.pt.x));
+          const rh = Math.round(Math.abs(pt.y - startInfo.pt.y));
+          cropPreviewRect = null;
+          // 拖拽超过 8pt 时：仅锁定紫色框选范围，严格绝不自动抓节点（等用户手动点『🔲 范围获取节点』）
+          if (rw >= 8 && rh >= 8) {
+            lockRoiSelectionOnly(rx, ry, rw, rh);
+            return;
+          }
+        }
+        if (e.button === 0) {
+          const hit = hitTestSmallestNode(pt);
+          if (hit) {
+            if (activeTab !== 'node') switchInspectorTab('node');
+            selectNode(hit, true);
+          } else {
+            await fetchSinglePointNodeAt(pt);
+          }
         }
       } else if (interactMode === 'color') {
         const rx = Math.round(pt.x), ry = Math.round(pt.y);
@@ -2387,33 +2832,23 @@ final class LocalServer: ObservableObject {
           rebuildColorCode();
           drawOverlay();
         }
-      } else if (interactMode === 'crop' && dragStart) {
-        const rx = Math.round(Math.min(dragStart.pt.x, pt.x));
-        const ry = Math.round(Math.min(dragStart.pt.y, pt.y));
-        const rw = Math.round(Math.abs(pt.x - dragStart.pt.x));
-        const rh = Math.round(Math.abs(pt.y - dragStart.pt.y));
+      } else if (interactMode === 'crop' && startInfo) {
+        const rx = Math.round(Math.min(startInfo.pt.x, pt.x));
+        const ry = Math.round(Math.min(startInfo.pt.y, pt.y));
+        const rw = Math.round(Math.abs(pt.x - startInfo.pt.x));
+        const rh = Math.round(Math.abs(pt.y - startInfo.pt.y));
         cropPreviewRect = null;
         if (rw >= 6 && rh >= 6) {
-          roiRect = { x: rx, y: ry, w: rw, h: rh };
-          document.getElementById('roiInfo').textContent = `ROI:[${rx},${ry},${rw},${rh}] ✕`;
-          updateCropThumbCanvas(roiRect);
-          const scaleSuffix = Math.round(deviceStatus.scale || 2) >= 3 ? '@3x' : '@2x';
-          const nameInp = document.getElementById('inpTplName');
-          if (!nameInp.value) nameInp.value = `tpl_${Date.now() % 10000}${scaleSuffix}.png`;
-          document.getElementById('cropRectLabel').textContent = `已框选区域: [${rx}, ${ry}, ${rw}, ${rh}] pt`;
-          if (document.getElementById('chk_region').checked) {
-            document.getElementById('val_region').value = `${rx}, ${ry}, ${rw}, ${rh}`;
-            onAttrChanged();
-          }
-          rebuildColorCode();
-          rebuildImageCode();
+          // 松开鼠标仅画框记录范围，严格遵循“必须手动点按钮才抓节点”
+          lockRoiSelectionOnly(rx, ry, rw, rh);
+        } else {
+          drawOverlay();
         }
-        drawOverlay();
-      } else if (interactMode === 'control' && dragStart) {
-        const x1 = Math.round(dragStart.pt.x), y1 = Math.round(dragStart.pt.y);
+      } else if (interactMode === 'control' && startInfo) {
+        const x1 = Math.round(startInfo.pt.x), y1 = Math.round(startInfo.pt.y);
         const x2 = Math.round(pt.x), y2 = Math.round(pt.y);
         const dist = Math.hypot(x2 - x1, y2 - y1);
-        const dt = Math.max(40, Date.now() - dragStart.time);
+        const dt = Math.max(40, Date.now() - startInfo.time);
         if (dist > 18) {
           const dur = Math.min(800, Math.max(220, dt));
           lastGesture = { type: 'swipe', x1, y1, x2, y2, durationMs: dur };
@@ -2435,11 +2870,9 @@ final class LocalServer: ObservableObject {
           });
         }
         setTimeout(() => {
-          if (isSmartRecording) refreshSnapshotAndTree();
-          else refreshScreenshotOnly();
-        }, isSmartRecording ? 560 : 360);
+          refreshScreenshotOnly();
+        }, 360);
       }
-      dragStart = null;
     });
 
     // ==================== Tab 1: 节点树渲染 & 多参数自由勾选生成器 ====================
@@ -2508,8 +2941,12 @@ final class LocalServer: ObservableObject {
         const twisty = hasKids
           ? `<span class="tree-twisty" data-uid="${safeUid}" onclick="toggleCollapseNode(event, this.dataset.uid)">${collapsedUids.has(n.uid) ? '▸' : '▾'}</span>`
           : `<span class="tree-twisty"></span>`;
+        const ptBadges = pointHitByUid[n.uid]
+          ? `<span style="background:#153629;color:#56d364;border:1px solid #2b634a;border-radius:4px;padding:0 4px;font-size:10px;flex-shrink:0;">📍#${pointHitByUid[n.uid].join(',#')}</span>`
+          : '';
         return `<div class="tree-row${selCls}${hitCls}" data-uid="${safeUid}" style="padding-left:${pad}px" onclick="onTreeRowClick(this.dataset.uid)" onmouseenter="onTreeRowHover(this.dataset.uid)">`
           + twisty
+          + ptBadges
           + `<span class="tree-type">[${escapeHtml(n.type)}]</span>`
           + (shortTxt ? `<span class="tree-txt">"${escapeHtml(shortTxt)}"</span>` : '')
           + (n.identifier ? `<span class="tree-id">#${escapeHtml(n.identifier)}</span>` : '')
@@ -2528,6 +2965,82 @@ final class LocalServer: ObservableObject {
         hoveredNode = hit;
         drawOverlay();
       }
+    }
+
+    function isNormalizedRegionArray(reg) {
+      if (!Array.isArray(reg) || reg.length < 4) return false;
+      const [rx, ry, rw, rh] = reg;
+      return rx >= 0 && ry >= 0 && rw > 0 && rh > 0
+        && rx <= 1.0001 && ry <= 1.0001 && rw <= 1.0001 && rh <= 1.0001;
+    }
+
+    function resolveRegionToPt(reg) {
+      if (!Array.isArray(reg) || reg.length < 4) return null;
+      if (isNormalizedRegionArray(reg)) {
+        const logical = getLogicalScreenSize();
+        return [
+          reg[0] * logical.w,
+          reg[1] * logical.h,
+          reg[2] * logical.w,
+          reg[3] * logical.h
+        ];
+      }
+      return reg.slice(0, 4);
+    }
+
+    function formatRegionArray(ptArr, useRel) {
+      if (!Array.isArray(ptArr) || ptArr.length < 4) return '';
+      const [x, y, w, h] = ptArr;
+      if (!useRel) {
+        return `${Math.round(x)}, ${Math.round(y)}, ${Math.round(w)}, ${Math.round(h)}`;
+      }
+      const logical = getLogicalScreenSize();
+      const clamp01 = (v) => Math.max(0, Math.min(1, v));
+      const rx = Number(clamp01(x / logical.w).toFixed(4));
+      const ry = Number(clamp01(y / logical.h).toFixed(4));
+      const rw = Number(Math.max(0.0001, clamp01(w / logical.w)).toFixed(4));
+      const rh = Number(Math.max(0.0001, clamp01(h / logical.h)).toFixed(4));
+      return `${rx}, ${ry}, ${rw}, ${rh}`;
+    }
+
+    function onToggleRelRegion() {
+      const inp = document.getElementById('val_region');
+      const useRel = document.getElementById('chk_rel_region').checked;
+      const cur = parseRegionInput(inp.value);
+      if (cur) {
+        const ptArr = resolveRegionToPt(cur);
+        if (ptArr) inp.value = formatRegionArray(ptArr, useRel);
+      }
+      onAttrChanged();
+      if (pickedNodePoints.length > 0 && !selectedNode) {
+        buildMultiPointNodesCode();
+      }
+    }
+
+    function nodeMatchesRegionSmart(n, rawReg, logical) {
+      const ptReg = resolveRegionToPt(rawReg);
+      if (!ptReg || n.width <= 0 || n.height <= 0) return false;
+      const [rx, ry, rw, rh] = ptReg;
+      const scrArea = Math.max(1, logical.w * logical.h);
+      const regArea = rw * rh;
+      const nodeArea = n.width * n.height;
+      // 剔除占满全屏 >= 88% 的透明背景容器壳
+      if (regArea < scrArea * 0.85 && nodeArea >= scrArea * 0.88) return false;
+      const tol = 5.0;
+      const ex0 = rx - tol, ey0 = ry - tol, ex1 = rx + rw + tol, ey1 = ry + rh + tol;
+      // 1) 完全在 5pt 外扩容差框内
+      if (n.x >= ex0 && n.y >= ey0 && (n.x + n.width) <= ex1 && (n.y + n.height) <= ey1) return true;
+      // 2) 控件中心落在容差框内（解决跨机型 16:9 / 19.5:9 按比例换算边缘压线 1~3pt 问题）
+      const cx = n.x + n.width * 0.5, cy = n.y + n.height * 0.5;
+      if (cx >= ex0 && cx <= ex1 && cy >= ey0 && cy <= ey1) return true;
+      // 3) 交集面积占控件自身面积 >= 45%
+      const ix0 = Math.max(n.x, rx), iy0 = Math.max(n.y, ry);
+      const ix1 = Math.min(n.x + n.width, rx + rw), iy1 = Math.min(n.y + n.height, ry + rh);
+      if (ix1 > ix0 && iy1 > iy0) {
+        const interArea = (ix1 - ix0) * (iy1 - iy0);
+        if (interArea / nodeArea >= 0.45) return true;
+      }
+      return false;
     }
 
     function selectNode(n, scrollIntoTree) {
@@ -2553,16 +3066,17 @@ final class LocalServer: ObservableObject {
       document.getElementById('txt_selected').textContent = String(Boolean(n.selected));
       document.getElementById('txt_depth').textContent = String(n.depth || 0);
 
+      const useRel = document.getElementById('chk_rel_region').checked;
       if (roiRect) {
-        document.getElementById('val_region').value = `${roiRect.x}, ${roiRect.y}, ${roiRect.w}, ${roiRect.h}`;
+        document.getElementById('val_region').value = formatRegionArray([roiRect.x, roiRect.y, roiRect.w, roiRect.h], useRel);
       } else {
-        const pad = 12;
+        const pad = 16;
         const logical = getLogicalScreenSize();
         const rx = Math.max(0, Math.floor(n.x - pad));
         const ry = Math.max(0, Math.floor(n.y - pad));
         const rw = Math.min(Math.round(logical.w) - rx, Math.ceil(n.width + pad * 2));
         const rh = Math.min(Math.round(logical.h) - ry, Math.ceil(n.height + pad * 2));
-        document.getElementById('val_region').value = `${rx}, ${ry}, ${rw}, ${rh}`;
+        document.getElementById('val_region').value = formatRegionArray([rx, ry, rw, rh], useRel);
       }
 
       if (['TextField','SecureTextField','SearchField','TextView'].includes(n.type) && nodeActionMode === 'clickRandom') {
@@ -2588,13 +3102,19 @@ final class LocalServer: ObservableObject {
       }
       const hasId = Boolean((n.identifier || '').trim());
       const hasTxt = Boolean((document.getElementById('val_text').value || '').trim());
+      const logical = getLogicalScreenSize();
+      const inActiveRoi = Boolean(regionFetchActive && roiRect && nodeMatchesRegionSmart(n, [roiRect.x, roiRect.y, roiRect.w, roiRect.h], logical));
 
       if (mode === 'smart') {
+        // 若用户刚通过框选范围抓了局部节点，自动联立勾选跨机型比例 region：
+        // 既容忍图标在框选范围内换位置，又让脚本运行期直走 200ms 原生局部极速探测通道！
+        if (inActiveRoi) {
+          document.getElementById('chk_region').checked = true;
+        }
         if (hasId) {
           document.getElementById('chk_id').checked = true;
         } else if (hasTxt) {
           document.getElementById('chk_text').checked = true;
-          // 如果仅凭文本命中超过 1 个，自动补勾 type；若仍超过 1 个，自动补勾 index！
           evaluateNodeMatchesLive(true);
           if (matchedNodesPreview.length > 1 && n.type) {
             document.getElementById('chk_type').checked = true;
@@ -2614,6 +3134,7 @@ final class LocalServer: ObservableObject {
         if (n.type) document.getElementById('chk_type').checked = true;
         if (hasId) document.getElementById('chk_id').checked = true;
         if (hasTxt) document.getElementById('chk_text').checked = true;
+        if (roiRect) document.getElementById('chk_region').checked = true;
         document.getElementById('chk_enabled').checked = true;
         document.getElementById('chk_visible').checked = true;
       }
@@ -2621,15 +3142,17 @@ final class LocalServer: ObservableObject {
     }
 
     function fillNodeRegionFromCropOrBounds() {
+      const useRel = document.getElementById('chk_rel_region').checked;
       if (roiRect) {
-        document.getElementById('val_region').value = `${roiRect.x}, ${roiRect.y}, ${roiRect.w}, ${roiRect.h}`;
+        document.getElementById('val_region').value = formatRegionArray([roiRect.x, roiRect.y, roiRect.w, roiRect.h], useRel);
       } else if (selectedNode) {
         const n = selectedNode;
-        const rx = Math.max(0, Math.floor(n.x - 16));
-        const ry = Math.max(0, Math.floor(n.y - 16));
-        const rw = Math.ceil(n.width + 32);
-        const rh = Math.ceil(n.height + 32);
-        document.getElementById('val_region').value = `${rx}, ${ry}, ${rw}, ${rh}`;
+        const logical = getLogicalScreenSize();
+        const rx = Math.max(0, Math.floor(n.x - 20));
+        const ry = Math.max(0, Math.floor(n.y - 20));
+        const rw = Math.min(Math.round(logical.w) - rx, Math.ceil(n.width + 40));
+        const rh = Math.min(Math.round(logical.h) - ry, Math.ceil(n.height + 40));
+        document.getElementById('val_region').value = formatRegionArray([rx, ry, rw, rh], useRel);
       }
       document.getElementById('chk_region').checked = true;
       onAttrChanged();
@@ -2747,8 +3270,7 @@ final class LocalServer: ObservableObject {
         if (c.selected !== undefined && Boolean(n.selected) !== c.selected) return false;
         if (c.depth !== undefined && Number(n.depth) !== c.depth) return false;
         if (c.region) {
-          const [rx, ry, rw, rh] = c.region;
-          if (!(n.x >= rx && n.y >= ry && (n.x + n.width) <= (rx + rw) && (n.y + n.height) <= (ry + rh))) return false;
+          if (!nodeMatchesRegionSmart(n, c.region, logical)) return false;
         }
         return true;
       });
@@ -2812,7 +3334,7 @@ final class LocalServer: ObservableObject {
       if (c.visible !== undefined) s += `.visible(${c.visible})`;
       if (c.selected !== undefined) s += `.selected(${c.selected})`;
       if (c.depth !== undefined) s += `.depth(${c.depth})`;
-      if (c.region) s += `.boundsInside(${c.region.join(', ')})`;
+      if (c.region) s += `.region(${c.region.join(', ')})`;
       if (c.index !== undefined) s += `.index(${c.index})`;
       return s;
     }
@@ -3082,6 +3604,7 @@ final class LocalServer: ObservableObject {
     function clearRoiSelection() {
       roiRect = null;
       cropPreviewRect = null;
+      regionFetchActive = false;
       document.getElementById('roiInfo').textContent = '';
       document.getElementById('cropRectLabel').textContent = '左屏切『🔲 框选/截小图』拖拽框出小图标';
       const tc = document.getElementById('cropThumbCanvas');
@@ -3326,7 +3849,7 @@ final class LocalServer: ObservableObject {
         btn.className = 'xs ok';
         if (activeTab !== 'ocr') switchInspectorTab('ocr');
         setMode('control');
-        fetchNodes();
+        refreshScreenOnlyManual();
       } else {
         btn.textContent = '🔴 开始录制';
         btn.className = 'xs danger';
@@ -3632,7 +4155,7 @@ final class LocalServer: ObservableObject {
     });
 
     fetchStatus(); loadScripts(); fetchLogs();
-    setTimeout(refreshSnapshotAndTree, 150);
+    setTimeout(refreshScreenOnlyManual, 150);
     setInterval(fetchLogs, 1500);
     setInterval(fetchStatus, 3000);
   </script>

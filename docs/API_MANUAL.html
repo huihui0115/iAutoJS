@@ -205,7 +205,7 @@
   <header class="navbar">
     <div class="brand-box">
       <span class="brand-logo">iA</span>
-      <span>iAutoJS v1.0.0 开发函数手册</span>
+      <span>iAutoJS v1.0.1 开发函数手册</span>
       <span class="ver-pill">iOS 15 - 27 免越狱 · 拟人防风控 · 云控商业版</span>
     </div>
     <div class="search-box">
@@ -517,6 +517,34 @@
         catName: "3. 节点查找、随机点击与页面变化",
         open: false,
         funcs: [
+          {
+            id: "findNodesInRegion",
+            fn: "findNodesInRegion / region",
+            cn: "指定范围极速抓节点(跨机型比例防位移)",
+            tag: "TikTok防卡必用",
+            desc: "针对 TikTok 视频流等全屏节点极深易超时的页面，以及图标在固定大致区域内小幅换位置的场景：仅对指定矩形范围执行原生网格 Hit-Test 极速探测（150~350ms 秒回，绝不遍历全屏树）！region 原生支持 0~1 屏幕比例 [rx, ry, rw, rh]，带 5pt 边缘智能容差，一套代码同时完美兼容苹果 7 (16:9)、6s Plus 与 16 Pro Max (19.5:9)；且任何带局部 region 的 click / clickRandom / exists / wait / node().region(...) 在运行时都会自动直走该极速局部通道！",
+            proto: "findNodesInRegion([rx, ry, rw, rh], filter?)  |  clickRandom({ ..., region: [rx, ry, rw, rh] })",
+            params: [
+              ["region", "[number, number, number, number]", "必填", "支持 0~1 跨机型屏幕比例（如 [0.78, 0.28, 0.22, 0.56]）或逻辑 pt 坐标（如 [292, 186, 83, 374]）"],
+              ["filter", "string | NodeCriteria | Function", "可选", "可选二次筛选条件，如 'Button' 或 { type: 'Button', labelContains: 'Like' }"]
+            ],
+            ret: "UINodeObject[] — 按从上到下阅读顺序排列的区域内去重节点数组。",
+            code: `// 1. 直接在 clickRandom / wait / exists 中传入 0~1 比例 region：\n// 即使点赞图标在右侧栏上下微调换位置也能稳稳命中，且底层只花 ~200ms 探测局部区域！\nclickRandom({ type: "Button", labelContains: "Like", region: [0.78, 0.28, 0.22, 0.56] });\n\n// 2. 获取右侧互动栏区域内的全部按钮节点\nconst btns = findNodesInRegion([0.78, 0.25, 0.22, 0.60], { type: "Button" });\nlog("右侧栏按钮数量:", btns.length);`
+          },
+          {
+            id: "nodesAt",
+            fn: "nodesAt / nodeAt",
+            cn: "多坐标批量极速识别节点",
+            tag: "多坐标秒识",
+            desc: "一次传入多个目标坐标点（支持 0~1 跨机型屏幕比例坐标或逻辑 pt 坐标），底层通过异步 Hit-Test 与句柄级 O(1) 去重，在 80~180ms 内一次性识别出所有坐标上的原生节点！传 { detailed: true } 可获得与输入坐标一一对应的命中明细；单点识别可用 nodeAt(x, y)。",
+            proto: "nodesAt(points, optionsOrFilter?)  |  nodeAt(x, y, filter?)",
+            params: [
+              ["points", "Array<[number, number] | {x, y}>", "必填 (nodesAt)", "坐标数组，如比例 [[0.912, 0.397], [0.912, 0.502]] 或 pt [[342, 265], [342, 335]]"],
+              ["options.detailed", "boolean", "可选 (默认 false)", "true 返回逐坐标映射 [{ index, x, y, matched, node }]；false 返回去重后的 UINodeObject[]"]
+            ],
+            ret: "UINodeObject[] | PointNodeHit[] | UINodeObject | null",
+            code: `// 一次性批量识别 TikTok 右侧 3 个坐标位置上的原生控件（跨机型 0~1 比例自适应）\nconst hits = nodesAt([\n  [0.9120, 0.3973],\n  [0.9120, 0.5022],\n  [0.9120, 0.6050]\n], { detailed: true });\n\nfor (const item of hits) {\n  if (item.node) {\n    log("点#" + (item.index + 1), item.node.type, item.node.text, item.node.bounds);\n  }\n}\n\n// 单点秒识单个坐标上的控件\nconst one = nodeAt(0.912, 0.397);\nif (one) one.click();`
+          },
           {
             id: "clickRandom",
             fn: "clickRandom",

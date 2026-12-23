@@ -2107,6 +2107,570 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     }
 }
 
+/// 生成节点唯一几何+语义去重签名（消除浅骨架与多点网格局部快照对同一控件的重复收录）
++ (NSString *)dedupSignatureForNodeDict:(NSDictionary<NSString *, id> *)nd {
+    NSString *t = [nd[@"type"] isKindOfClass:[NSString class]] ? nd[@"type"] : @"";
+    NSString *ident = [nd[@"identifier"] isKindOfClass:[NSString class]] ? nd[@"identifier"] : @"";
+    NSString *lbl = [nd[@"label"] isKindOfClass:[NSString class]] ? nd[@"label"] : @"";
+    NSString *ttl = [nd[@"title"] isKindOfClass:[NSString class]] ? nd[@"title"] : @"";
+    NSString *val = [nd[@"value"] isKindOfClass:[NSString class]] ? nd[@"value"] : @"";
+    long rx = llround([nd[@"x"] doubleValue]);
+    long ry = llround([nd[@"y"] doubleValue]);
+    long rw = llround([nd[@"width"] doubleValue]);
+    long rh = llround([nd[@"height"] doubleValue]);
+    return [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%ld,%ld,%ld,%ld", t, ident, lbl, ttl, val, rx, ry, rw, rh];
+}
+
+/// 判断节点矩形是否归属于目标查询范围（兼顾中心包含容差与 >=45% 面积交集，完美适配苹果 7 16:9 与 16 Pro Max 19.5:9 跨机型比例微偏）
++ (BOOL)nodeFrame:(CGRect)nr matchesTargetRegion:(CGRect)targetRect screenRect:(CGRect)screenRect {
+    if (CGRectIsEmpty(nr) || nr.size.width <= 0.5 || nr.size.height <= 0.5) {
+        return NO;
+    }
+    CGFloat screenArea = MAX(1.0, screenRect.size.width * screenRect.size.height);
+    CGFloat nodeArea = nr.size.width * nr.size.height;
+    CGFloat targetArea = MAX(1.0, targetRect.size.width * targetRect.size.height);
+    // 剔除占满全屏 >=88% 且远大于目标范围的透明背景外框壳
+    if (nodeArea >= screenArea * 0.88 && targetArea < screenArea * 0.82) {
+        return NO;
+    }
+    CGRect tolRect = CGRectInset(targetRect, -5.0, -5.0);
+    if (CGRectContainsRect(tolRect, nr)) {
+        return YES;
+    }
+    CGPoint center = CGPointMake(CGRectGetMidX(nr), CGRectGetMidY(nr));
+    if (CGRectContainsPoint(tolRect, center) && nodeArea <= targetArea * 2.6) {
+        return YES;
+    }
+    CGRect inter = CGRectIntersection(tolRect, nr);
+    if (!CGRectIsNull(inter) && !CGRectIsEmpty(inter)) {
+        CGFloat interArea = inter.size.width * inter.size.height;
+        if (interArea >= nodeArea * 0.45 && nodeArea <= targetArea * 2.6) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
++ (NSDictionary<NSString *, id> *)dumpNodesAtPoints:(NSArray<NSArray<NSNumber *> *> *)points
+                                      maxLocalDepth:(NSInteger)maxLocalDepth {
+    [self ensureAXCacheInitialized];
+    if (![points isKindOfClass:[NSArray class]] || points.count == 0) {
+        return @{ @"ok": @NO, @"nodeCount": @0, @"nodes": @[], @"pointHits": @[], @"message": @"坐标列表不能为空" };
+    }
+    [sXCTestDriverLock lock];
+    @autoreleasepool {
+    NSDate *start = [NSDate date];
+    @try {
+        [self configureFastEventSynthesisAndTimeouts];
+        id session = [self sharedDaemonSession];
+        if (session == nil) {
+            return @{ @"ok": @NO, @"nodeCount": @0, @"nodes": @[], @"pointHits": @[], @"message": @"DaemonSession 尚未激活" };
+        }
+        if (!sAXSubsystemLoaded) {
+            SEL loadAXSel = NSSelectorFromString(@"loadAccessibilityWithTimeout:reply:");
+            if ([session respondsToSelector:loadAXSel]) {
+                dispatch_semaphore_t semLoad = dispatch_semaphore_create(0);
+                __block BOOL axOk = NO;
+                ((void (*)(id, SEL, NSTimeInterval, id))objc_msgSend)(session, loadAXSel, 4.0, ^(BOOL loaded, NSError * _Nullable err) {
+                    axOk = loaded || (err == nil);
+                    dispatch_semaphore_signal(semLoad);
+                });
+                dispatch_semaphore_wait(semLoad, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)));
+                if (axOk) { sAXSubsystemLoaded = YES; }
+            }
+        }
+
+        SEL elemAtPtSel = NSSelectorFromString(@"requestElementAtPoint:reply:");
+        SEL reqSnapSel = NSSelectorFromString(@"requestSnapshotForElement:attributes:parameters:reply:");
+        if (![session respondsToSelector:reqSnapSel]) {
+            reqSnapSel = NSSelectorFromString(@"fetchSnapshotForElement:attributes:parameters:reply:");
+        }
+        if (![session respondsToSelector:reqSnapSel]) {
+            reqSnapSel = NSSelectorFromString(@"snapshotForElement:attributes:parameters:reply:");
+        }
+        if (![session respondsToSelector:elemAtPtSel] || ![session respondsToSelector:reqSnapSel]) {
+            return @{ @"ok": @NO, @"nodeCount": @0, @"nodes": @[], @"pointHits": @[], @"message": @"DaemonSession 不支持坐标元素探针" };
+        }
+
+        CGSize scrSz = [self currentActiveForegroundScreenSizePt];
+        CGFloat screenW = MAX(280.0, scrSz.width);
+        CGFloat screenH = MAX(280.0, scrSz.height);
+        CGFloat screenArea = screenW * screenH;
+        NSArray *attrs = [self cachedSnapshotAttributesForClient:[self sharedAXClient]];
+        NSInteger safeDepth = MAX(2, MIN(5, maxLocalDepth > 0 ? maxLocalDepth : 4));
+
+        NSMutableDictionary<NSString *, id> *localAXMap = [NSMutableDictionary dictionary];
+        NSMutableArray<NSMutableDictionary<NSString *, id> *> *nodes = [NSMutableArray array];
+        NSMutableDictionary<NSString *, NSDictionary *> *nodeBySig = [NSMutableDictionary dictionary];
+        NSMutableDictionary<id, NSArray<NSDictionary *> *> *subtreeByElem = [NSMutableDictionary dictionary];
+        NSMutableArray<NSDictionary *> *pointHits = [NSMutableArray arrayWithCapacity:points.count];
+        NSMutableArray<NSString *> *errors = [NSMutableArray array];
+
+        NSUInteger maxPts = MIN((NSUInteger)36, points.count);
+        for (NSUInteger i = 0; i < maxPts; i++) {
+            NSArray<NSNumber *> *pair = points[i];
+            if (![pair isKindOfClass:[NSArray class]] || pair.count < 2) { continue; }
+            double rawX = [pair[0] doubleValue];
+            double rawY = [pair[1] doubleValue];
+            if (!isfinite(rawX) || !isfinite(rawY)) { continue; }
+
+            // 自动识别 0~1 跨机型归一化比例坐标与逻辑 pt 坐标
+            BOOL isNorm = (rawX >= 0.0 && rawX <= 1.0 && rawY >= 0.0 && rawY <= 1.0 && !(rawX == 0.0 && rawY == 0.0));
+            CGFloat px = isNorm ? (CGFloat)(rawX * screenW) : (CGFloat)rawX;
+            CGFloat py = isNorm ? (CGFloat)(rawY * screenH) : (CGFloat)rawY;
+            px = MAX(1.0, MIN(screenW - 1.0, px));
+            py = MAX(1.0, MIN(screenH - 1.0, py));
+
+            dispatch_semaphore_t semPt = dispatch_semaphore_create(0);
+            __block id hitElem = nil;
+            __block NSError *ptErr = nil;
+            ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(session, elemAtPtSel, CGPointMake(px, py), ^(id _Nullable elem, NSError * _Nullable err) {
+                hitElem = elem;
+                ptErr = err;
+                dispatch_semaphore_signal(semPt);
+            });
+            long wPt = dispatch_semaphore_wait(semPt, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)));
+            if (wPt != 0 || hitElem == nil) {
+                if (ptErr != nil) {
+                    NSString *ed = ptErr.localizedDescription ?: [ptErr description];
+                    [errors addObject:ed];
+                    [self checkAndMarkAuthorizationLost:ed];
+                }
+                [pointHits addObject:@{
+                    @"index": @(i),
+                    @"x": @(round(px * 10.0) / 10.0),
+                    @"y": @(round(py * 10.0) / 10.0),
+                    @"hit": @NO,
+                    @"nodeUid": @""
+                }];
+                continue;
+            }
+
+            NSArray<NSDictionary *> *elemNodes = subtreeByElem[hitElem];
+            if (elemNodes == nil) {
+                int elemPid = [self extractProcessIDFromObject:hitElem];
+                NSString *procLabel = @"DaemonSessionApp";
+                if (elemPid > 0) {
+                    [sAXElementCacheLock lock];
+                    NSString *knownBid = sPidToBundleIDMap[@(elemPid)];
+                    [sAXElementCacheLock unlock];
+                    if (knownBid.length > 0) { procLabel = knownBid; }
+                }
+
+                NSDictionary *reqParams = @{ @"maxDepth": @(safeDepth), @"maxChildren": @30 };
+                dispatch_semaphore_t semSnap = dispatch_semaphore_create(0);
+                __block id snapOut = nil;
+                __block NSError *snapErr = nil;
+                ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(session, reqSnapSel, hitElem, attrs, reqParams, ^(id _Nullable snap, NSError * _Nullable err) {
+                    snapOut = snap;
+                    snapErr = err;
+                    dispatch_semaphore_signal(semSnap);
+                });
+                long wSnap = dispatch_semaphore_wait(semSnap, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)));
+                NSMutableArray<NSMutableDictionary<NSString *, id> *> *tempList = [NSMutableArray array];
+                NSMutableDictionary<NSString *, id> *tempAX = [NSMutableDictionary dictionary];
+                if (wSnap == 0 && snapOut != nil) {
+                    [self collectSnapshot:snapOut
+                                parentUid:@""
+                                    depth:0
+                                 maxDepth:safeDepth
+                                 maxNodes:80
+                              processName:procLabel
+                                axMapInto:tempAX
+                                     into:tempList];
+                } else if (snapErr != nil) {
+                    NSString *ed = snapErr.localizedDescription ?: [snapErr description];
+                    [errors addObject:ed];
+                    [self checkAndMarkAuthorizationLost:ed];
+                }
+
+                NSMutableArray<NSDictionary *> *mergedForElem = [NSMutableArray arrayWithCapacity:tempList.count];
+                for (NSMutableDictionary<NSString *, id> *nd in tempList) {
+                    NSString *sig = [self dedupSignatureForNodeDict:nd];
+                    NSDictionary *existing = nodeBySig[sig];
+                    if (existing != nil) {
+                        [mergedForElem addObject:existing];
+                    } else {
+                        nd[@"childUids"] = [NSMutableArray array];
+                        nd[@"parentUid"] = @"";
+                        nodeBySig[sig] = nd;
+                        [nodes addObject:nd];
+                        NSString *u = nd[@"uid"];
+                        if (u.length > 0 && tempAX[u] != nil) {
+                            localAXMap[u] = tempAX[u];
+                        }
+                        [mergedForElem addObject:nd];
+                    }
+                }
+                elemNodes = mergedForElem;
+                if ([hitElem conformsToProtocol:@protocol(NSCopying)]) {
+                    subtreeByElem[hitElem] = elemNodes;
+                }
+            }
+
+            // 在命中的局部节点中挑选包住 (px, py) 的最佳语义控件（优先有 id/label/title/value 或非 Other 控件）
+            NSDictionary *bestSem = nil;
+            double bestSemArea = DBL_MAX;
+            NSDictionary *bestAny = nil;
+            double bestAnyArea = DBL_MAX;
+            for (NSDictionary *nd in elemNodes) {
+                CGRect nr = CGRectMake([nd[@"x"] doubleValue], [nd[@"y"] doubleValue], [nd[@"width"] doubleValue], [nd[@"height"] doubleValue]);
+                if (CGRectIsEmpty(nr) || nr.size.width <= 0.5 || nr.size.height <= 0.5) { continue; }
+                double area = nr.size.width * nr.size.height;
+                if (area >= screenArea * 0.90 && elemNodes.count > 1) { continue; }
+                CGRect hitBox = CGRectInset(nr, -4.0, -4.0);
+                if (!CGRectContainsPoint(hitBox, CGPointMake(px, py)) && elemNodes.count > 1) { continue; }
+                if (area <= bestAnyArea) {
+                    bestAnyArea = area;
+                    bestAny = nd;
+                }
+                NSString *t = [nd[@"type"] isKindOfClass:[NSString class]] ? nd[@"type"] : @"";
+                NSString *ident = [nd[@"identifier"] isKindOfClass:[NSString class]] ? nd[@"identifier"] : @"";
+                NSString *lbl = [nd[@"label"] isKindOfClass:[NSString class]] ? nd[@"label"] : @"";
+                NSString *ttl = [nd[@"title"] isKindOfClass:[NSString class]] ? nd[@"title"] : @"";
+                NSString *val = [nd[@"value"] isKindOfClass:[NSString class]] ? nd[@"value"] : @"";
+                BOOL hasSem = (ident.length > 0 || lbl.length > 0 || ttl.length > 0 || val.length > 0 ||
+                               (![t isEqualToString:@"Other"] && ![t isEqualToString:@"Application"] && ![t isEqualToString:@"Window"]));
+                if (hasSem && area <= bestSemArea) {
+                    bestSemArea = area;
+                    bestSem = nd;
+                }
+            }
+            NSDictionary *chosen = bestSem ?: (bestAny ?: elemNodes.firstObject);
+            if (chosen != nil) {
+                [pointHits addObject:@{
+                    @"index": @(i),
+                    @"x": @(round(px * 10.0) / 10.0),
+                    @"y": @(round(py * 10.0) / 10.0),
+                    @"hit": @YES,
+                    @"nodeUid": chosen[@"uid"] ?: @"",
+                    @"node": chosen
+                }];
+            } else {
+                [pointHits addObject:@{
+                    @"index": @(i),
+                    @"x": @(round(px * 10.0) / 10.0),
+                    @"y": @(round(py * 10.0) / 10.0),
+                    @"hit": @NO,
+                    @"nodeUid": @""
+                }];
+            }
+        }
+
+        if (nodes.count > 0) {
+            NSMutableArray<NSString *> *orderedUIDs = [NSMutableArray arrayWithCapacity:nodes.count];
+            for (NSDictionary *nd in nodes) {
+                NSString *u = nd[@"uid"];
+                if ([u isKindOfClass:[NSString class]] && u.length > 0) {
+                    [orderedUIDs addObject:u];
+                }
+            }
+            [self mergeAXElementsIntoRingCache:localAXMap orderedUIDs:orderedUIDs foregroundProcess:nil];
+        }
+
+        NSInteger costMs = (NSInteger)([[NSDate date] timeIntervalSinceDate:start] * 1000.0);
+        return @{
+            @"ok": @(nodes.count > 0),
+            @"source": @"DaemonSessionPointsXPC",
+            @"costMs": @(costMs),
+            @"nodeCount": @(nodes.count),
+            @"pointHits": pointHits,
+            @"errors": errors,
+            @"nodes": nodes
+        };
+    } @catch (NSException *exception) {
+        return @{
+            @"ok": @NO,
+            @"nodeCount": @0,
+            @"nodes": @[],
+            @"pointHits": @[],
+            @"message": [NSString stringWithFormat:@"多坐标识节点异常 %@: %@", exception.name, exception.reason ?: @""]
+        };
+    } @finally {
+        [sXCTestDriverLock unlock];
+    }
+    } // @autoreleasepool
+}
+
++ (NSDictionary<NSString *, id> *)dumpNodesInRegionX:(double)rx
+                                                   y:(double)ry
+                                               width:(double)rw
+                                              height:(double)rh
+                                            maxNodes:(NSInteger)maxNodes {
+    [self ensureAXCacheInitialized];
+    [sXCTestDriverLock lock];
+    @autoreleasepool {
+    NSDate *start = [NSDate date];
+    @try {
+        [self configureFastEventSynthesisAndTimeouts];
+        id session = [self sharedDaemonSession];
+        if (session == nil) {
+            return @{ @"ok": @NO, @"nodeCount": @0, @"nodes": @[], @"message": @"DaemonSession 尚未激活" };
+        }
+        if (!sAXSubsystemLoaded) {
+            SEL loadAXSel = NSSelectorFromString(@"loadAccessibilityWithTimeout:reply:");
+            if ([session respondsToSelector:loadAXSel]) {
+                dispatch_semaphore_t semLoad = dispatch_semaphore_create(0);
+                __block BOOL axOk = NO;
+                ((void (*)(id, SEL, NSTimeInterval, id))objc_msgSend)(session, loadAXSel, 4.0, ^(BOOL loaded, NSError * _Nullable err) {
+                    axOk = loaded || (err == nil);
+                    dispatch_semaphore_signal(semLoad);
+                });
+                dispatch_semaphore_wait(semLoad, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)));
+                if (axOk) { sAXSubsystemLoaded = YES; }
+            }
+        }
+
+        SEL elemAtPtSel = NSSelectorFromString(@"requestElementAtPoint:reply:");
+        SEL reqSnapSel = NSSelectorFromString(@"requestSnapshotForElement:attributes:parameters:reply:");
+        if (![session respondsToSelector:reqSnapSel]) {
+            reqSnapSel = NSSelectorFromString(@"fetchSnapshotForElement:attributes:parameters:reply:");
+        }
+        if (![session respondsToSelector:reqSnapSel]) {
+            reqSnapSel = NSSelectorFromString(@"snapshotForElement:attributes:parameters:reply:");
+        }
+        if (![session respondsToSelector:elemAtPtSel] || ![session respondsToSelector:reqSnapSel]) {
+            return @{ @"ok": @NO, @"nodeCount": @0, @"nodes": @[], @"message": @"DaemonSession 不支持区域探针" };
+        }
+
+        CGSize scrSz = [self currentActiveForegroundScreenSizePt];
+        CGFloat screenW = MAX(280.0, scrSz.width);
+        CGFloat screenH = MAX(280.0, scrSz.height);
+        CGRect screenRect = CGRectMake(0.0, 0.0, screenW, screenH);
+        CGFloat screenArea = screenW * screenH;
+
+        // 自动识别 0~1 跨机型归一化比例范围与逻辑 pt 范围
+        BOOL isNormalized = (rx >= 0.0 && ry >= 0.0 && rw > 0.0 && rh > 0.0 &&
+                             rx <= 1.02 && ry <= 1.02 && rw <= 1.05 && rh <= 1.05 &&
+                             (rx + rw) <= 1.15 && (ry + rh) <= 1.15);
+        CGFloat xPt = isNormalized ? (CGFloat)(rx * screenW) : (CGFloat)rx;
+        CGFloat yPt = isNormalized ? (CGFloat)(ry * screenH) : (CGFloat)ry;
+        CGFloat wPt = isNormalized ? (CGFloat)(rw * screenW) : (CGFloat)rw;
+        CGFloat hPt = isNormalized ? (CGFloat)(rh * screenH) : (CGFloat)rh;
+
+        CGRect targetRect = CGRectIntersection(screenRect, CGRectMake(xPt, yPt, MAX(8.0, wPt), MAX(8.0, hPt)));
+        if (CGRectIsNull(targetRect) || CGRectIsEmpty(targetRect)) {
+            return @{ @"ok": @NO, @"nodeCount": @0, @"nodes": @[], @"message": @"指定区域超出屏幕有效范围" };
+        }
+
+        NSInteger nodeCap = MAX(20, MIN(600, maxNodes > 0 ? maxNodes : 260));
+        NSArray *attrs = [self cachedSnapshotAttributesForClient:[self sharedAXClient]];
+        NSMutableDictionary<NSString *, id> *localAXMap = [NSMutableDictionary dictionary];
+        NSMutableArray<NSMutableDictionary<NSString *, id> *> *nodes = [NSMutableArray array];
+        NSMutableSet<NSString *> *seenSignatures = [NSMutableSet set];
+        NSMutableSet *visitedAXElems = [NSMutableSet set];
+        NSMutableArray<NSString *> *errors = [NSMutableArray array];
+
+        void (^harvestMatchingNodes)(NSArray<NSMutableDictionary<NSString *, id> *> *, NSDictionary<NSString *, id> *) =
+            ^(NSArray<NSMutableDictionary<NSString *, id> *> *candidates, NSDictionary<NSString *, id> *candAXMap) {
+            for (NSMutableDictionary<NSString *, id> *nd in candidates) {
+                if ((NSInteger)nodes.count >= nodeCap) { break; }
+                CGRect nr = CGRectMake([nd[@"x"] doubleValue], [nd[@"y"] doubleValue], [nd[@"width"] doubleValue], [nd[@"height"] doubleValue]);
+                if (![self nodeFrame:nr matchesTargetRegion:targetRect screenRect:screenRect]) {
+                    continue;
+                }
+                NSString *sig = [self dedupSignatureForNodeDict:nd];
+                if ([seenSignatures containsObject:sig]) { continue; }
+                [seenSignatures addObject:sig];
+                nd[@"parentUid"] = @"";
+                nd[@"childUids"] = [NSMutableArray array];
+                [nodes addObject:nd];
+                NSString *u = nd[@"uid"];
+                if (u.length > 0 && candAXMap[u] != nil) {
+                    localAXMap[u] = candAXMap[u];
+                }
+            }
+        };
+
+        // 1. 生成覆盖目标矩形的自适应高密度采样点（先取中心点再均匀铺开，步长 ~28-34pt，总点数 6~30 个）
+        NSMutableArray<NSValue *> *gridPoints = [NSMutableArray array];
+        CGPoint centerPt = CGPointMake(CGRectGetMidX(targetRect), CGRectGetMidY(targetRect));
+        [gridPoints addObject:[NSValue valueWithCGPoint:centerPt]];
+
+        NSInteger cols = MAX(2, MIN(5, (NSInteger)ceil(targetRect.size.width / 32.0) + 1));
+        NSInteger rows = MAX(2, MIN(7, (NSInteger)ceil(targetRect.size.height / 34.0) + 1));
+        while (cols * rows > 30 && rows > 3) { rows--; }
+        CGFloat padX = MIN(10.0, targetRect.size.width * 0.14);
+        CGFloat padY = MIN(10.0, targetRect.size.height * 0.12);
+        CGFloat x0 = targetRect.origin.x + padX;
+        CGFloat x1 = MAX(x0, CGRectGetMaxX(targetRect) - padX);
+        CGFloat y0 = targetRect.origin.y + padY;
+        CGFloat y1 = MAX(y0, CGRectGetMaxY(targetRect) - padY);
+
+        for (NSInteger r = 0; r < rows; r++) {
+            CGFloat py = (rows == 1) ? CGRectGetMidY(targetRect) : (y0 + (y1 - y0) * ((CGFloat)r / (CGFloat)(rows - 1)));
+            py = MAX(1.0, MIN(screenH - 1.0, py));
+            for (NSInteger c = 0; c < cols; c++) {
+                CGFloat px = (cols == 1) ? CGRectGetMidX(targetRect) : (x0 + (x1 - x0) * ((CGFloat)c / (CGFloat)(cols - 1)));
+                px = MAX(1.0, MIN(screenW - 1.0, px));
+                [gridPoints addObject:[NSValue valueWithCGPoint:CGPointMake(px, py)]];
+            }
+        }
+
+        int detectedAppPid = 0;
+        for (NSValue *ptVal in gridPoints) {
+            if ((NSInteger)nodes.count >= nodeCap || [[NSDate date] timeIntervalSinceDate:start] > 2.6) {
+                break;
+            }
+            CGPoint pt = [ptVal CGPointValue];
+            dispatch_semaphore_t semPt = dispatch_semaphore_create(0);
+            __block id hitElem = nil;
+            ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(session, elemAtPtSel, pt, ^(id _Nullable elem, NSError * _Nullable err) {
+                hitElem = elem;
+                dispatch_semaphore_signal(semPt);
+            });
+            long wPt = dispatch_semaphore_wait(semPt, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)));
+            if (wPt != 0 || hitElem == nil) { continue; }
+
+            if ([visitedAXElems containsObject:hitElem]) {
+                continue;
+            }
+            if ([hitElem conformsToProtocol:@protocol(NSCopying)]) {
+                [visitedAXElems addObject:hitElem];
+            }
+
+            int elemPid = [self extractProcessIDFromObject:hitElem];
+            if (detectedAppPid == 0 && elemPid > 0 && elemPid != [self currentProcessID]) {
+                detectedAppPid = elemPid;
+            }
+            NSString *procLabel = @"DaemonSessionApp";
+            if (elemPid > 0) {
+                [sAXElementCacheLock lock];
+                NSString *knownBid = sPidToBundleIDMap[@(elemPid)];
+                [sAXElementCacheLock unlock];
+                if (knownBid.length > 0) { procLabel = knownBid; }
+            }
+
+            // 对局部命中元素拉取 4 层微快照（仅数十毫秒，若打在全屏背景容器上第 1 次即标记去重不再重复发 XPC）
+            NSDictionary *localParams = @{ @"maxDepth": @4, @"maxChildren": @32 };
+            dispatch_semaphore_t semSnap = dispatch_semaphore_create(0);
+            __block id snapOut = nil;
+            __block NSError *snapErr = nil;
+            ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(session, reqSnapSel, hitElem, attrs, localParams, ^(id _Nullable snap, NSError * _Nullable err) {
+                snapOut = snap;
+                snapErr = err;
+                dispatch_semaphore_signal(semSnap);
+            });
+            long wSnap = dispatch_semaphore_wait(semSnap, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)));
+            if (wSnap == 0 && snapOut != nil) {
+                NSMutableArray<NSMutableDictionary<NSString *, id> *> *tempNodes = [NSMutableArray array];
+                NSMutableDictionary<NSString *, id> *tempAX = [NSMutableDictionary dictionary];
+                [self collectSnapshot:snapOut
+                            parentUid:@""
+                                depth:0
+                             maxDepth:4
+                             maxNodes:90
+                          processName:procLabel
+                            axMapInto:tempAX
+                                 into:tempNodes];
+                // 若该命中元素自身不是全屏大背景，但下面可能还有第 5 层文字/数字且尚未触顶，过滤收录框内全部控件
+                if (tempNodes.count > 0) {
+                    NSDictionary *rootNd = tempNodes.firstObject;
+                    double rootArea = [rootNd[@"width"] doubleValue] * [rootNd[@"height"] doubleValue];
+                    if (rootArea < screenArea * 0.88) {
+                        harvestMatchingNodes(tempNodes, tempAX);
+                    } else {
+                        // 即使命中大容器，也顺手收录其前 4 层里恰好落在目标框内的小按钮
+                        harvestMatchingNodes(tempNodes, tempAX);
+                    }
+                }
+            } else if (snapErr != nil) {
+                NSString *ed = snapErr.localizedDescription ?: [snapErr description];
+                [errors addObject:ed];
+                [self checkAndMarkAuthorizationLost:ed];
+            }
+        }
+
+        // 2. 补充 ~50ms 极速 15 层浅层布局快扫（补齐顶栏/底栏或未被网格点直接打中的静态文本标签，0.7s 短超时绝不卡死）
+        if ((NSInteger)nodes.count < nodeCap && [[NSDate date] timeIntervalSinceDate:start] < 2.2) {
+            int appPid = detectedAppPid;
+            if (appPid <= 0) {
+                [sAXElementCacheLock lock];
+                appPid = sLastKnownForegroundPID;
+                [sAXElementCacheLock unlock];
+            }
+            Class axElemCls = NSClassFromString(@"XCAccessibilityElement");
+            SEL byPidSel = NSSelectorFromString(@"elementWithProcessIdentifier:");
+            if (appPid > 0 && axElemCls != Nil && [axElemCls respondsToSelector:byPidSel]) {
+                id appElem = ((id (*)(id, SEL, int))objc_msgSend)(axElemCls, byPidSel, appPid);
+                if (appElem != nil) {
+                    NSDictionary *shallowParams = @{ @"maxDepth": @15, @"maxChildren": @40 };
+                    dispatch_semaphore_t semSh = dispatch_semaphore_create(0);
+                    __block id shSnap = nil;
+                    ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(session, reqSnapSel, appElem, attrs, shallowParams, ^(id _Nullable snap, NSError * _Nullable err) {
+                        shSnap = snap;
+                        dispatch_semaphore_signal(semSh);
+                    });
+                    long wSh = dispatch_semaphore_wait(semSh, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.70 * NSEC_PER_SEC)));
+                    if (wSh == 0 && shSnap != nil) {
+                        NSMutableArray<NSMutableDictionary<NSString *, id> *> *shNodes = [NSMutableArray array];
+                        NSMutableDictionary<NSString *, id> *shAX = [NSMutableDictionary dictionary];
+                        [self collectSnapshot:shSnap
+                                    parentUid:@""
+                                        depth:0
+                                     maxDepth:15
+                                     maxNodes:220
+                                  processName:@"DaemonSessionApp"
+                                    axMapInto:shAX
+                                         into:shNodes];
+                        harvestMatchingNodes(shNodes, shAX);
+                    }
+                }
+            }
+        }
+
+        // 按阅读顺序 (y 优先 -> x 次之 -> 面积从大到小) 整理区域节点，方便在 Web 工作台直观浏览
+        [nodes sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            double ay = [a[@"y"] doubleValue], by = [b[@"y"] doubleValue];
+            if (fabs(ay - by) > 6.0) { return (ay < by) ? NSOrderedAscending : NSOrderedDescending; }
+            double ax = [a[@"x"] doubleValue], bx = [b[@"x"] doubleValue];
+            if (fabs(ax - bx) > 6.0) { return (ax < bx) ? NSOrderedAscending : NSOrderedDescending; }
+            double aa = [a[@"width"] doubleValue] * [a[@"height"] doubleValue];
+            double ba = [b[@"width"] doubleValue] * [b[@"height"] doubleValue];
+            return (aa > ba) ? NSOrderedAscending : ((aa < ba) ? NSOrderedDescending : NSOrderedSame);
+        }];
+
+        if (nodes.count > 0) {
+            NSMutableArray<NSString *> *orderedUIDs = [NSMutableArray arrayWithCapacity:nodes.count];
+            for (NSDictionary *nd in nodes) {
+                NSString *u = nd[@"uid"];
+                if ([u isKindOfClass:[NSString class]] && u.length > 0) {
+                    [orderedUIDs addObject:u];
+                }
+            }
+            [self mergeAXElementsIntoRingCache:localAXMap orderedUIDs:orderedUIDs foregroundProcess:nil];
+        }
+
+        NSInteger costMs = (NSInteger)([[NSDate date] timeIntervalSinceDate:start] * 1000.0);
+        return @{
+            @"ok": @(nodes.count > 0),
+            @"source": @"DaemonSessionRegionXPC",
+            @"costMs": @(costMs),
+            @"region": @[
+                @(round(targetRect.origin.x * 10.0) / 10.0),
+                @(round(targetRect.origin.y * 10.0) / 10.0),
+                @(round(targetRect.size.width * 10.0) / 10.0),
+                @(round(targetRect.size.height * 10.0) / 10.0)
+            ],
+            @"sampledPoints": @(gridPoints.count),
+            @"uniqueElements": @(visitedAXElems.count),
+            @"nodeCount": @(nodes.count),
+            @"errors": errors,
+            @"nodes": nodes
+        };
+    } @catch (NSException *exception) {
+        return @{
+            @"ok": @NO,
+            @"nodeCount": @0,
+            @"nodes": @[],
+            @"message": [NSString stringWithFormat:@"范围抓节点异常 %@: %@", exception.name, exception.reason ?: @""]
+        };
+    } @finally {
+        [sXCTestDriverLock unlock];
+    }
+    } // @autoreleasepool
+}
+
 /// 统一派发 XCSynthesizedEventRecord：优先 record.synthesizeWithError:，失败则回退 XCUIDevice.eventSynthesizer 或 daemonSession.synthesizeEvent:completion:
 + (BOOL)dispatchSynthesizedRecord:(id)record
                  expectedDuration:(NSTimeInterval)expectedDuration

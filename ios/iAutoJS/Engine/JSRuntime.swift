@@ -564,6 +564,7 @@ final class JSExecutionSession {
     func enabled(_ isEnabled: Bool) -> JSNodeSelector
     func selected(_ isSelected: Bool) -> JSNodeSelector
     func boundsInside() -> JSNodeSelector
+    func region() -> JSNodeSelector
     func maxDepth(_ depth: Int) -> JSNodeSelector
     func includeSystemAlerts(_ include: Bool) -> JSNodeSelector
 
@@ -685,14 +686,23 @@ final class JSExecutionSession {
         return self
     }
 
-    /// JS 调用: boundsInside(x, y, width, height)
+    /// JS 调用: boundsInside(x, y, width, height) 或 boundsInside([x, y, width, height])（支持 0~1 跨机型比例范围）
     func boundsInside() -> JSNodeSelector {
+        if let first = JSArgs.value(at: 0), let parsed = JSArgs.rect(from: first) {
+            query.boundsContainer = parsed
+            return self
+        }
         let x = JSArgs.double(at: 0, default: 0)
         let y = JSArgs.double(at: 1, default: 0)
         let w = JSArgs.double(at: 2, default: 0)
         let h = JSArgs.double(at: 3, default: 0)
         query.boundsContainer = NodeRect(x: x, y: y, width: w, height: h)
         return self
+    }
+
+    /// JS 调用: region(x, y, width, height) 或 region([x, y, width, height])（支持 0~1 跨机型比例范围）
+    func region() -> JSNodeSelector {
+        boundsInside()
     }
 
     func maxDepth(_ depth: Int) -> JSNodeSelector {
@@ -709,11 +719,32 @@ final class JSExecutionSession {
         guard let session = session, !session.throwCancelledIfNeeded() else { return [] }
         return autoreleasepool {
             let mapper = CoordinateMapper.current()
-            let raw = session.driver.snapshotNodes(
-                maxDepth: query.maxDepthValue,
-                includeSpringBoard: query.includeSystemAlertsValue,
-                visibleOnly: query.visibleFilter ?? false
-            )
+            let raw: [UINode]
+            // 当选择器指定了局部 region（非全屏 >=86% 且不在 withSnapshot 锁帧中），自动直走原生区域极速探针通道，彻底杜绝 TikTok 首页全屏遍历卡死！
+            if let reg = query.boundsContainer, !NodeSnapshotCache.shared.hasLockedThreadSnapshot() {
+                let resolved = reg.resolvedForScreen(width: mapper.screenWidthPt, height: mapper.screenHeightPt)
+                let screenArea = max(1.0, mapper.screenWidthPt * mapper.screenHeightPt)
+                let regArea = resolved.width * resolved.height
+                if regArea > 0.0 && regArea < screenArea * 0.86 {
+                    raw = session.driver.snapshotNodesInRegion(
+                        resolved,
+                        maxNodes: 260,
+                        visibleOnly: query.visibleFilter ?? false
+                    )
+                } else {
+                    raw = session.driver.snapshotNodes(
+                        maxDepth: query.maxDepthValue,
+                        includeSpringBoard: query.includeSystemAlertsValue,
+                        visibleOnly: query.visibleFilter ?? false
+                    )
+                }
+            } else {
+                raw = session.driver.snapshotNodes(
+                    maxDepth: query.maxDepthValue,
+                    includeSpringBoard: query.includeSystemAlertsValue,
+                    visibleOnly: query.visibleFilter ?? false
+                )
+            }
             let treeCtx = NodeTreeSnapshotContext(nodes: raw)
             return query.filter(raw, mapper: mapper).map {
                 JSNodeObject(node: $0, treeContext: treeCtx, session: session)
@@ -2977,6 +3008,67 @@ final class JSRuntime: ObservableObject {
             return JSNodeSelector(session: activeSession)
         }
         context.setObject(nodeFactory, forKeyedSubscript: "node" as NSString)
+
+        // 原生区域极速节点抓取与多坐标批量节点识别钩子（支持 0~1 跨机型比例范围/坐标与逻辑 pt）
+        let nodesInRegionBlock: @convention(block) () -> [JSNodeObject] = { [weak session] in
+            guard let activeSession = session, !activeSession.throwCancelledIfNeeded() else { return [] }
+            guard let rectArg = JSArgs.value(at: 0), let rawRect = JSArgs.rect(from: rectArg) else { return [] }
+            let maxNodes = max(20, JSArgs.int(at: 1, default: 260))
+            let mapper = CoordinateMapper.current()
+            let resolved = rawRect.resolvedForScreen(width: mapper.screenWidthPt, height: mapper.screenHeightPt)
+            let list = activeSession.driver.snapshotNodesInRegion(resolved, maxNodes: maxNodes, visibleOnly: true)
+            let treeCtx = NodeTreeSnapshotContext(nodes: list)
+            return list.map { JSNodeObject(node: $0, treeContext: treeCtx, session: activeSession) }
+        }
+        context.setObject(nodesInRegionBlock, forKeyedSubscript: "__findNodesInRegion" as NSString)
+
+        let nodesAtPointsBlock: @convention(block) () -> [String: Any] = { [weak session] in
+            guard let activeSession = session, !activeSession.throwCancelledIfNeeded() else {
+                return ["nodes": [], "hits": []]
+            }
+            guard let ptsVal = JSArgs.value(at: 0), ptsVal.isArray, let rawArr = ptsVal.toArray() else {
+                return ["nodes": [], "hits": []]
+            }
+            var parsedPts: [[Double]] = []
+            for item in rawArr {
+                if let pair = item as? [Any], pair.count >= 2,
+                   let xNum = pair[0] as? NSNumber,
+                   let yNum = pair[1] as? NSNumber {
+                    parsedPts.append([xNum.doubleValue, yNum.doubleValue])
+                } else if let dict = item as? [String: Any],
+                          let xNum = dict["x"] as? NSNumber,
+                          let yNum = dict["y"] as? NSNumber {
+                    parsedPts.append([xNum.doubleValue, yNum.doubleValue])
+                }
+            }
+            guard !parsedPts.isEmpty else { return ["nodes": [], "hits": []] }
+            let maxLocalDepth = max(2, min(5, JSArgs.int(at: 1, default: 4)))
+            let (uiNodes, rawHits) = activeSession.driver.snapshotNodesAtPoints(parsedPts, maxLocalDepth: maxLocalDepth)
+            let treeCtx = NodeTreeSnapshotContext(nodes: uiNodes)
+            var jsNodesByUid: [String: JSNodeObject] = [:]
+            let jsNodes: [JSNodeObject] = uiNodes.map { n in
+                let obj = JSNodeObject(node: n, treeContext: treeCtx, session: activeSession)
+                jsNodesByUid[n.uid] = obj
+                return obj
+            }
+            var formattedHits: [[String: Any]] = []
+            for h in rawHits {
+                let uid = (h["nodeUid"] as? String) ?? ""
+                var entry: [String: Any] = [
+                    "index": (h["index"] as? Int) ?? 0,
+                    "x": (h["x"] as? Double) ?? 0,
+                    "y": (h["y"] as? Double) ?? 0,
+                    "hit": (h["hit"] as? Bool) ?? false,
+                    "nodeUid": uid
+                ]
+                if let matchedObj = jsNodesByUid[uid] {
+                    entry["node"] = matchedObj
+                }
+                formattedHits.append(entry)
+            }
+            return ["nodes": jsNodes, "hits": formattedHits]
+        }
+        context.setObject(nodesAtPointsBlock, forKeyedSubscript: "__recognizeNodesAtPoints" as NSString)
 
         // 零 main.sync 读取设备屏幕、机型与硬件指标
         let snap = DeviceMetricsCache.shared.snapshot

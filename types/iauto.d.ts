@@ -100,6 +100,7 @@ interface NodeCriteria {
   selected?: boolean;
   depth?: number;
   process?: string;
+  /** 限定控件所在大致区域：原生支持 0~1 跨机型归一化屏幕比例 [rx, ry, rw, rh] 或逻辑 pt [x, y, w, h]，带 5pt 边缘容差防图标微移漏判，且局部范围运行期自动走极速局部探测通道 */
   region?: RegionTuple;
   boundsInside?: RegionTuple;
   index?: number;
@@ -746,7 +747,11 @@ interface NodeSelector {
   includeOffscreen(): NodeSelector;
   enabled(isEnabled: boolean): NodeSelector;
   selected(isSelected: boolean): NodeSelector;
+  /** 限定控件所在大致区域（支持 0~1 跨机型屏幕比例或逻辑 pt，自动启用 5pt 智能容差与局部极速探测通道） */
+  region(x: number, y: number, width: number, height: number): NodeSelector;
+  region(rect: RegionInput): NodeSelector;
   boundsInside(x: number, y: number, width: number, height: number): NodeSelector;
+  boundsInside(rect: RegionInput): NodeSelector;
   maxDepth(depth: number): NodeSelector;
   includeSystemAlerts(include: boolean): NodeSelector;
 
@@ -952,6 +957,73 @@ interface SystemAPI {
 // ============================================================================
 // 10. iAutoJS v1.0.1 工作室全套实战实用函数声明（50+ 扩展工具）
 // ============================================================================
+
+/** 多坐标节点识别逐点命中明细 */
+interface PointNodeHit {
+  /** 输入坐标在数组中的序号 (0-based) */
+  index: number;
+  /** 输入的原始坐标（比例或 pt） */
+  inputX: number;
+  inputY: number;
+  /** 换算到当前设备屏幕后的逻辑 pt 坐标 */
+  x: number;
+  y: number;
+  /** 该坐标是否命中有效原生节点 */
+  matched: boolean;
+  /** 命中的最佳最小语义节点对象（未命中时为 null） */
+  node: UINodeObject | null;
+}
+
+interface NodesAtOptions {
+  /** 为 true 时返回与输入坐标一一对应的 PointNodeHit[]；默认 false 返回去重后的命中节点数组 UINodeObject[] */
+  detailed?: boolean;
+  /** 局部微快照展开层数（默认 4，范围 2~5） */
+  maxDepth?: number;
+  /** 可选附加过滤条件（类型名称、包含文本、NodeCriteria 或自定义过滤回调） */
+  filter?: string | NodeCriteria | ((node: UINodeObject) => boolean);
+}
+
+/** 将逻辑 pt 区域 [x, y, w, h] 转换为 0~1 跨机型归一化屏幕比例区域 [rx, ry, rw, rh] */
+declare function normalizeRegion(rect: RegionInput): RegionTuple;
+/** 将 0~1 屏幕比例区域或逻辑 pt 区域统一换算为当前设备的逻辑 pt 矩形 */
+declare function resolveRegion(rect: RegionInput): RectPt;
+
+/**
+ * 极速抓取指定区域内的原生节点（基于区域自适应网格 Hit-Test + 局部微快照，不遍历全屏大树，彻底避免 TikTok 视频流页卡死）。
+ * 原生支持 0~1 跨机型屏幕比例 `[0.78, 0.28, 0.22, 0.56]` 或逻辑 pt `[292, 186, 83, 374]`。
+ */
+declare function findNodesInRegion(
+  region: RegionInput,
+  filterOrOptions?: string | NodeCriteria | ((node: UINodeObject) => boolean) | { maxNodes?: number; filter?: string | NodeCriteria | ((node: UINodeObject) => boolean) }
+): UINodeObject[];
+declare function findNodesInRegion(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  filter?: string | NodeCriteria | ((node: UINodeObject) => boolean)
+): UINodeObject[];
+
+/**
+ * 多坐标批量极速识别原生节点（支持一次传入多个 `0~1` 跨机型比例坐标 `[[0.912, 0.397], [0.912, 0.502]]` 或逻辑 pt 坐标 `[[342, 265], [342, 335]]`）。
+ * 底层自动对命中同一控件的多点做句柄级 O(1) 去重，单次 80~180ms 返回结果。
+ */
+declare function nodesAt(
+  points: Array<[number, number] | PointPt>,
+  options: NodesAtOptions & { detailed: true }
+): PointNodeHit[];
+declare function nodesAt(
+  points: Array<[number, number] | PointPt>,
+  optionsOrFilter?: (NodesAtOptions & { detailed?: false }) | string | NodeCriteria | ((node: UINodeObject) => boolean)
+): UINodeObject[];
+declare const recognizeNodesAtPoints: typeof nodesAt;
+
+/** 单坐标极速识别该位置面积最小的最佳语义原生节点（支持 0~1 屏幕比例坐标或逻辑 pt 坐标） */
+declare function nodeAt(
+  xOrPoint: number | [number, number] | PointPt,
+  yOrFilter?: number | string | NodeCriteria | ((node: UINodeObject) => boolean),
+  filter?: string | NodeCriteria | ((node: UINodeObject) => boolean)
+): UINodeObject | null;
 
 /** XPath 原生节点查询，支持 //Button[@label="Follow"]、//Table/Cell[1]//Button、[contains(@text,"...")]、[last()]、and/or/not、.. */
 declare function xpath(expr: string, timeoutMs?: number): UINodeObject[];

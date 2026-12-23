@@ -364,10 +364,24 @@ class IAutoClient:
         st["_channel"] = self.channel
         return st
 
-    def capture_inspection(self, include_ocr: bool = False, save_files: bool = True) -> Dict[str, Any]:
+    def capture_inspection(
+        self,
+        include_ocr: bool = False,
+        save_files: bool = True,
+        region: Optional[List[float]] = None,
+        points: Optional[List[List[float]]] = None,
+        screen_only: bool = False,
+    ) -> Dict[str, Any]:
         SNAP_DIR.mkdir(parents=True, exist_ok=True)
         st = self.get_status()
-        nodes_res = self.request_json("GET", "/api/nodes?maxDepth=26&maxNodes=600", timeout=20)
+        if screen_only:
+            nodes_res: Dict[str, Any] = {"ok": True, "nodes": [], "costMs": 0, "mode": "screenOnly"}
+        elif points:
+            nodes_res = self.request_json("POST", "/api/nodes/points", {"points": points, "maxDepth": 4}, timeout=15)
+        elif region and len(region) >= 4:
+            nodes_res = self.request_json("POST", "/api/nodes/region", {"region": region[:4], "maxNodes": 260}, timeout=15)
+        else:
+            nodes_res = self.request_json("GET", "/api/nodes?maxDepth=22&maxNodes=550", timeout=20)
         raw_nodes = nodes_res.get("nodes") or []
 
         screenshot_path = ""
@@ -411,6 +425,7 @@ class IAutoClient:
             },
             "totalNodes": len(raw_nodes),
             "costMs": nodes_res.get("costMs", 0),
+            "pointHits": nodes_res.get("pointHits", []),
             "screenshotPath": screenshot_path,
             "compactNodes": compact_lines,
             "ocrItems": [

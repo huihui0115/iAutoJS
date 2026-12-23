@@ -25,6 +25,55 @@ struct NodeRect: Codable {
         (y + height) <= (container.y + container.height)
     }
 
+    /// 自动识别 0.0~1.0 跨机型归一化比例范围并换算为当前真机屏幕逻辑 pt（若本身 >1.0 则直接按逻辑 pt 返回）
+    func resolvedForScreen(width screenW: Double, height screenH: Double) -> NodeRect {
+        let sw = max(280.0, screenW)
+        let sh = max(280.0, screenH)
+        let isNorm = (
+            x >= 0.0 && y >= 0.0 && width > 0.0 && height > 0.0 &&
+            x <= 1.02 && y <= 1.02 && width <= 1.05 && height <= 1.05 &&
+            (x + width) <= 1.15 && (y + height) <= 1.15
+        )
+        if isNorm {
+            return NodeRect(x: x * sw, y: y * sh, width: width * sw, height: height * sh)
+        }
+        return self
+    }
+
+    /// 智能容差区域归属判定（兼顾苹果 7 16:9 与 16 Pro Max 19.5:9 跨机型比例缩放后的边缘微偏，剔除占满全屏 >=88% 的透明背景壳）
+    func matchesRegion(_ container: NodeRect, screenWidth: Double, screenHeight: Double, tolerancePt: Double = 5.0) -> Bool {
+        guard !isEmpty, !container.isEmpty else { return false }
+        let screenArea = max(1.0, screenWidth * screenHeight)
+        let myArea = width * height
+        let targetArea = max(1.0, container.width * container.height)
+        if myArea >= screenArea * 0.88 && targetArea < screenArea * 0.82 {
+            return false
+        }
+        let tx0 = container.x - tolerancePt
+        let ty0 = container.y - tolerancePt
+        let tx1 = container.x + container.width + tolerancePt
+        let ty1 = container.y + container.height + tolerancePt
+
+        if x >= tx0 && y >= ty0 && (x + width) <= tx1 && (y + height) <= ty1 {
+            return true
+        }
+        let cx = centerX, cy = centerY
+        if cx >= tx0 && cx <= tx1 && cy >= ty0 && cy <= ty1 && myArea <= targetArea * 2.6 {
+            return true
+        }
+        let ix0 = max(tx0, x)
+        let iy0 = max(ty0, y)
+        let ix1 = min(tx1, x + width)
+        let iy1 = min(ty1, y + height)
+        if ix1 > ix0 && iy1 > iy0 {
+            let interArea = (ix1 - ix0) * (iy1 - iy0)
+            if interArea >= myArea * 0.45 && myArea <= targetArea * 2.6 {
+                return true
+            }
+        }
+        return false
+    }
+
     func containsPoint(px: Double, py: Double) -> Bool {
         px >= x && px <= (x + width) && py >= y && py <= (y + height)
     }
@@ -297,6 +346,14 @@ final class NodeSnapshotCache {
         lock.unlock()
     }
 
+    /// 当前线程是否正处于 withSnapshot 锁帧且已持有有效全树快照
+    func hasLockedThreadSnapshot() -> Bool {
+        if let tls = Self.currentThreadFrame(createIfMissing: false), tls.depthCount > 0, !tls.nodes.isEmpty {
+            return true
+        }
+        return false
+    }
+
     func readCachedIfValid(requiredDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool = false) -> [UINode]? {
         if let tls = Self.currentThreadFrame(createIfMissing: false), tls.depthCount > 0 {
             if !tls.nodes.isEmpty,
@@ -401,8 +458,11 @@ final class NodeQuery {
             }
             if !hit { return false }
         }
-        if let rect = boundsContainer, !node.bounds.isInside(rect) {
-            return false
+        if let rect = boundsContainer {
+            let resolvedRect = rect.resolvedForScreen(width: screenWidth, height: screenHeight)
+            if !node.bounds.matchesRegion(resolvedRect, screenWidth: screenWidth, screenHeight: screenHeight) {
+                return false
+            }
         }
         return true
     }
@@ -419,6 +479,8 @@ protocol AutomationDriver: AnyObject {
     var supportsNodeTree: Bool { get }
 
     func snapshotNodes(maxDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool) -> [UINode]
+    func snapshotNodesInRegion(_ rect: NodeRect, maxNodes: Int, visibleOnly: Bool) -> [UINode]
+    func snapshotNodesAtPoints(_ points: [[Double]], maxLocalDepth: Int) -> (nodes: [UINode], pointHits: [[String: Any]])
     func tap(x: Double, y: Double, durationMs: Int) -> Bool
     func swipe(x1: Double, y1: Double, x2: Double, y2: Double, durationMs: Int) -> Bool
     func swipePath(points: [[Double]], durationMs: Int) -> Bool
@@ -441,6 +503,14 @@ final class InactiveProbeDriver: AutomationDriver {
 
     func snapshotNodes(maxDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool) -> [UINode] {
         []
+    }
+
+    func snapshotNodesInRegion(_ rect: NodeRect, maxNodes: Int, visibleOnly: Bool) -> [UINode] {
+        []
+    }
+
+    func snapshotNodesAtPoints(_ points: [[Double]], maxLocalDepth: Int) -> (nodes: [UINode], pointHits: [[String: Any]]) {
+        ([], [])
     }
 
     func tap(x: Double, y: Double, durationMs: Int) -> Bool {
@@ -538,6 +608,38 @@ final class SelfRunnerDriver: AutomationDriver {
         VisionEngine.invalidateLiveCachesOnAction()
     }
 
+    private static func parseRawNodeDictionaries(_ rawList: [[String: Any]]) -> [UINode] {
+        var out: [UINode] = []
+        out.reserveCapacity(rawList.count)
+        for item in rawList {
+            let visible = (item["visible"] as? Bool) ?? true
+            let rect = NodeRect(
+                x: (item["x"] as? Double) ?? 0,
+                y: (item["y"] as? Double) ?? 0,
+                width: (item["width"] as? Double) ?? 0,
+                height: (item["height"] as? Double) ?? 0
+            )
+            let childUids = (item["childUids"] as? [String]) ?? []
+            out.append(UINode(
+                uid: (item["uid"] as? String) ?? "",
+                parentUid: (item["parentUid"] as? String) ?? "",
+                childUids: childUids,
+                type: (item["type"] as? String) ?? "Other",
+                identifier: (item["identifier"] as? String) ?? "",
+                label: (item["label"] as? String) ?? "",
+                title: (item["title"] as? String) ?? "",
+                value: (item["value"] as? String) ?? "",
+                bounds: rect,
+                depth: (item["depth"] as? Int) ?? 0,
+                visible: visible,
+                enabled: (item["enabled"] as? Bool) ?? true,
+                selected: (item["selected"] as? Bool) ?? false,
+                process: (item["process"] as? String) ?? ""
+            ))
+        }
+        return out
+    }
+
     func snapshotNodes(maxDepth: Int, includeSpringBoard: Bool, visibleOnly: Bool) -> [UINode] {
         if let hit = NodeSnapshotCache.shared.readCachedIfValid(
             requiredDepth: maxDepth,
@@ -560,36 +662,40 @@ final class SelfRunnerDriver: AutomationDriver {
                 return []
             }
             checkAuthorizationLostIfNeeded()
-            var out: [UINode] = []
-            out.reserveCapacity(rawList.count)
-            for item in rawList {
-                let visible = (item["visible"] as? Bool) ?? true
-                let rect = NodeRect(
-                    x: (item["x"] as? Double) ?? 0,
-                    y: (item["y"] as? Double) ?? 0,
-                    width: (item["width"] as? Double) ?? 0,
-                    height: (item["height"] as? Double) ?? 0
-                )
-                let childUids = (item["childUids"] as? [String]) ?? []
-                out.append(UINode(
-                    uid: (item["uid"] as? String) ?? "",
-                    parentUid: (item["parentUid"] as? String) ?? "",
-                    childUids: childUids,
-                    type: (item["type"] as? String) ?? "Other",
-                    identifier: (item["identifier"] as? String) ?? "",
-                    label: (item["label"] as? String) ?? "",
-                    title: (item["title"] as? String) ?? "",
-                    value: (item["value"] as? String) ?? "",
-                    bounds: rect,
-                    depth: (item["depth"] as? Int) ?? 0,
-                    visible: visible,
-                    enabled: (item["enabled"] as? Bool) ?? true,
-                    selected: (item["selected"] as? Bool) ?? false,
-                    process: (item["process"] as? String) ?? ""
-                ))
-            }
+            let out = Self.parseRawNodeDictionaries(rawList)
             NodeSnapshotCache.shared.storeSnapshot(out, depth: maxDepth, includeSpringBoard: includeSpringBoard)
             return visibleOnly ? out.filter { $0.visible } : out
+        }
+    }
+
+    func snapshotNodesInRegion(_ rect: NodeRect, maxNodes: Int = 260, visibleOnly: Bool = true) -> [UINode] {
+        return autoreleasepool {
+            let res = SelfRunnerBridge.dumpNodesInRegion(
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                maxNodes: maxNodes
+            )
+            checkAuthorizationLostIfNeeded()
+            guard let rawList = res["nodes"] as? [[String: Any]] else {
+                return []
+            }
+            let out = Self.parseRawNodeDictionaries(rawList)
+            return visibleOnly ? out.filter { $0.visible } : out
+        }
+    }
+
+    func snapshotNodesAtPoints(_ points: [[Double]], maxLocalDepth: Int = 4) -> (nodes: [UINode], pointHits: [[String: Any]]) {
+        guard !points.isEmpty else { return ([], []) }
+        return autoreleasepool {
+            let nsPoints = points.map { $0.map { NSNumber(value: $0) } }
+            let res = SelfRunnerBridge.dumpNodes(atPoints: nsPoints, maxLocalDepth: maxLocalDepth)
+            checkAuthorizationLostIfNeeded()
+            let rawList = (res["nodes"] as? [[String: Any]]) ?? []
+            let rawHits = (res["pointHits"] as? [[String: Any]]) ?? []
+            let out = Self.parseRawNodeDictionaries(rawList)
+            return (out, rawHits)
         }
     }
 
