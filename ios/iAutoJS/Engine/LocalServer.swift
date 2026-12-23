@@ -2312,8 +2312,9 @@ final class LocalServer: ObservableObject {
         const r = await resp.json();
         applyFetchedNodesPayload(r, '单点秒识', allNodes.length > 0);
         const hitInfo = Array.isArray(r.pointHits) && r.pointHits[0] ? r.pointHits[0] : null;
-        const targetNode = (hitInfo && hitInfo.uid && nodesByUid[hitInfo.uid])
-          ? nodesByUid[hitInfo.uid]
+        const hitUid = hitInfo ? (hitInfo.nodeUid || hitInfo.uid || '') : '';
+        const targetNode = (hitUid && nodesByUid[hitUid])
+          ? nodesByUid[hitUid]
           : hitTestSmallestNode(pt);
         if (targetNode) {
           if (activeTab !== 'node') switchInspectorTab('node');
@@ -2420,13 +2421,15 @@ final class LocalServer: ObservableObject {
         const hits = Array.isArray(r.pointHits) ? r.pointHits : [];
         pickedNodePoints.forEach((p, idx) => {
           const h = hits[idx];
-          if (h && h.matched && h.uid) {
-            p.hitUid = h.uid;
-            const shortLabel = (h.text || h.label || h.identifier || '').trim();
+          const hUid = h ? (h.nodeUid || h.uid || (h.node && h.node.uid) || '') : '';
+          if (h && (h.hit || h.matched) && hUid) {
+            const nd = h.node || h;
+            p.hitUid = hUid;
+            const shortLabel = (nd.text || nd.label || nd.identifier || '').trim();
             const shortSlice = shortLabel ? ` "${Array.from(shortLabel).slice(0, 12).join('')}"` : '';
-            p.hitSummary = `[${h.type || 'Node'}]${shortSlice}`;
-            if (!pointHitByUid[h.uid]) pointHitByUid[h.uid] = [];
-            pointHitByUid[h.uid].push(idx + 1);
+            p.hitSummary = `[${nd.type || 'Node'}]${shortSlice}`;
+            if (!pointHitByUid[hUid]) pointHitByUid[hUid] = [];
+            pointHitByUid[hUid].push(idx + 1);
           } else {
             p.hitUid = '';
             p.hitSummary = '未命中';

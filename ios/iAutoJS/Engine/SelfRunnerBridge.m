@@ -2338,12 +2338,23 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
             }
             NSDictionary *chosen = bestSem ?: (bestAny ?: elemNodes.firstObject);
             if (chosen != nil) {
+                NSString *cUid = [chosen[@"uid"] isKindOfClass:[NSString class]] ? chosen[@"uid"] : @"";
+                NSString *cType = [chosen[@"type"] isKindOfClass:[NSString class]] ? chosen[@"type"] : @"";
+                NSString *cLbl = [chosen[@"label"] isKindOfClass:[NSString class]] ? chosen[@"label"] : @"";
+                NSString *cTxt = [chosen[@"text"] isKindOfClass:[NSString class]] ? chosen[@"text"] : cLbl;
+                NSString *cId = [chosen[@"identifier"] isKindOfClass:[NSString class]] ? chosen[@"identifier"] : @"";
                 [pointHits addObject:@{
                     @"index": @(i),
                     @"x": @(round(px * 10.0) / 10.0),
                     @"y": @(round(py * 10.0) / 10.0),
                     @"hit": @YES,
-                    @"nodeUid": chosen[@"uid"] ?: @"",
+                    @"matched": @YES,
+                    @"nodeUid": cUid,
+                    @"uid": cUid,
+                    @"type": cType,
+                    @"label": cLbl,
+                    @"text": cTxt,
+                    @"identifier": cId,
                     @"node": chosen
                 }];
             } else {
@@ -2352,7 +2363,9 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
                     @"x": @(round(px * 10.0) / 10.0),
                     @"y": @(round(py * 10.0) / 10.0),
                     @"hit": @NO,
-                    @"nodeUid": @""
+                    @"matched": @NO,
+                    @"nodeUid": @"",
+                    @"uid": @""
                 }];
             }
         }

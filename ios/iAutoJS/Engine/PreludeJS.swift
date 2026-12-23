@@ -779,6 +779,7 @@ enum PreludeJS {
           x: Number(h.x || 0),
           y: Number(h.y || 0),
           hit: Boolean(nd),
+          matched: Boolean(nd),
           node: nd
         };
       });
