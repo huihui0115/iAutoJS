@@ -3653,9 +3653,6 @@ enum PreludeJS {
     if (isAssistiveTouchEnabled() === target) {
       return true;
     }
-    if (typeof __trySetAssistiveTouchDirect === "function" && __trySetAssistiveTouchDirect(target)) {
-      if (isAssistiveTouchEnabled() === target) return true;
-    }
 
     const prevApp = (opts.returnApp !== undefined) ? opts.returnApp : currentApp();
     const restorePrevApp = function () {

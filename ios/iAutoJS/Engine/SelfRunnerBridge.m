@@ -4785,33 +4785,19 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
 + (BOOL)isAssistiveTouchEnabled {
     typedef uint8_t (*AXSBoolGetterFn)(void);
     AXSBoolGetterFn getter = (AXSBoolGetterFn)[self resolveLibAccessibilitySymbol:"_AXSAssistiveTouchEnabled"];
-    if (getter != NULL) {
-        return getter() != 0;
-    }
-    AXSBoolGetterFn uiGetter = (AXSBoolGetterFn)[self resolveLibAccessibilitySymbol:"_AXSAssistiveTouchScannerEnabled"];
-    if (uiGetter != NULL && uiGetter() != 0) {
+    if (getter != NULL && getter() != 0) {
         return YES;
     }
-    return UIAccessibilityIsAssistiveTouchRunning();
+    if (UIAccessibilityIsAssistiveTouchRunning()) {
+        return YES;
+    }
+    return NO;
 }
 
 + (BOOL)trySetAssistiveTouchDirect:(BOOL)enabled {
-    if ([self isAssistiveTouchEnabled] == enabled) {
-        return YES;
-    }
-    typedef void (*AXSBoolSetterFn)(uint8_t);
-    uint8_t flag = enabled ? 1 : 0;
-    AXSBoolSetterFn setFn = (AXSBoolSetterFn)[self resolveLibAccessibilitySymbol:"_AXSAssistiveTouchSetEnabled"];
-    AXSBoolSetterFn setUIFn = (AXSBoolSetterFn)[self resolveLibAccessibilitySymbol:"_AXSAssistiveTouchSetUIEnabled"];
-    if (setFn != NULL) {
-        setFn(flag);
-    }
-    if (setUIFn != NULL) {
-        setUIFn(flag);
-    }
-    if (setFn != NULL || setUIFn != NULL) {
-        usleep(40000);
-    }
+    // 免越狱第三方沙盒无 com.apple.accessibility.api 私有写权限：
+    // 直接调用 _AXSAssistiveTouchSetEnabled 仅会污染当前进程本地内存缓存而不会改变 SpringBoard 真实悬浮球状态，
+    // 因此此处仅在已是目标状态时返回 YES，需变更状态时返回 NO 交由原生设置开关真实切换。
     return [self isAssistiveTouchEnabled] == enabled;
 }
 
