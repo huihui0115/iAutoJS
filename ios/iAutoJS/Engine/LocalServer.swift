@@ -1673,7 +1673,7 @@ final class LocalServer: ObservableObject {
               <input type="text" id="val_value" placeholder="无 value" oninput="document.getElementById('chk_value').checked=true;onAttrChanged()" />
             </div>
             <div class="attr-row">
-              <label title="限定控件位于大致区域内（图标小幅换位置仍可命中，且运行期自动走极速局部探测通道）"><input type="checkbox" id="chk_region" onchange="onAttrChanged()" />区域范围</label>
+              <label title="限定控件位于大致区域内（图标小幅换位置仍可命中，且运行期自动走极速局部探测通道）"><input type="checkbox" id="chk_region" onchange="onRegionChkToggled()" />区域范围</label>
               <button class="sec xs" onclick="fillNodeRegionFromCropOrBounds()" title="优先套用画面紫色框选区，否则使用当前节点外扩容差区域">套用区域</button>
               <div style="display:flex;align-items:center;gap:5px;min-width:0;">
                 <input type="text" id="val_region" style="flex:1;min-width:0;" placeholder="0~1 比例或 x,y,w,h (防图标换位&极速探测)" oninput="document.getElementById('chk_region').checked=true;onAttrChanged()" />
@@ -2718,9 +2718,12 @@ final class LocalServer: ObservableObject {
       const cropLbl = document.getElementById('cropRectLabel');
       if (cropLbl) cropLbl.textContent = `已框选区域: [${rx}, ${ry}, ${rw}, ${rh}] pt`;
       if (document.getElementById('chk_region').checked) {
-        const useRel = document.getElementById('chk_rel_region').checked;
-        document.getElementById('val_region').value = formatRegionArray([rx, ry, rw, rh], useRel);
-        onAttrChanged();
+        const logical = getLogicalScreenSize();
+        if (!selectedNode || nodeMatchesRegionSmart(selectedNode, [rx, ry, rw, rh], logical)) {
+          const useRel = document.getElementById('chk_rel_region').checked;
+          document.getElementById('val_region').value = formatRegionArray([rx, ry, rw, rh], useRel);
+          onAttrChanged();
+        }
       }
       rebuildColorCode();
       rebuildImageCode();
@@ -3056,10 +3059,17 @@ final class LocalServer: ObservableObject {
       document.getElementById('val_value').value = n.value || '';
       const mergedCodePoints = Array.from(mergedText);
       document.getElementById('op_id').value = 'eq';
-      document.getElementById('op_text').value = mergedCodePoints.length > 26 ? 'contains' : 'eq';
-      if (mergedCodePoints.length > 26) {
-        // 按 Unicode 完整码点切片，绝不劈开 4 字节 Emoji 代理对产生乱码
-        document.getElementById('val_text').value = mergedCodePoints.slice(0, 18).join('');
+      if (!(n.identifier || '').trim() && mergedText.startsWith('@') && mergedCodePoints.length > 1) {
+        document.getElementById('op_text').value = 'regex';
+        document.getElementById('val_text').value = '^@';
+      } else if (!(n.identifier || '').trim() && /^Follow\s+\S+/i.test(mergedText)) {
+        document.getElementById('op_text').value = 'contains';
+        document.getElementById('val_text').value = 'Follow';
+      } else {
+        document.getElementById('op_text').value = mergedCodePoints.length > 26 ? 'contains' : 'eq';
+        if (mergedCodePoints.length > 26) {
+          document.getElementById('val_text').value = mergedCodePoints.slice(0, 18).join('');
+        }
       }
       document.getElementById('op_label').value = 'eq';
       document.getElementById('op_value').value = 'eq';
@@ -3070,11 +3080,12 @@ final class LocalServer: ObservableObject {
       document.getElementById('txt_depth').textContent = String(n.depth || 0);
 
       const useRel = document.getElementById('chk_rel_region').checked;
-      if (roiRect) {
+      const logical = getLogicalScreenSize();
+      const inCurRoi = Boolean(roiRect && nodeMatchesRegionSmart(n, [roiRect.x, roiRect.y, roiRect.w, roiRect.h], logical));
+      if (inCurRoi) {
         document.getElementById('val_region').value = formatRegionArray([roiRect.x, roiRect.y, roiRect.w, roiRect.h], useRel);
       } else {
-        const pad = 16;
-        const logical = getLogicalScreenSize();
+        const pad = 22;
         const rx = Math.max(0, Math.floor(n.x - pad));
         const ry = Math.max(0, Math.floor(n.y - pad));
         const rw = Math.min(Math.round(logical.w) - rx, Math.ceil(n.width + pad * 2));
@@ -3104,13 +3115,13 @@ final class LocalServer: ObservableObject {
         return;
       }
       const hasId = Boolean((n.identifier || '').trim());
+      const rawTxt = (n.text || n.label || '').trim();
       const hasTxt = Boolean((document.getElementById('val_text').value || '').trim());
       const logical = getLogicalScreenSize();
-      const inActiveRoi = Boolean(regionFetchActive && roiRect && nodeMatchesRegionSmart(n, [roiRect.x, roiRect.y, roiRect.w, roiRect.h], logical));
+      const inCurRoi = Boolean(roiRect && nodeMatchesRegionSmart(n, [roiRect.x, roiRect.y, roiRect.w, roiRect.h], logical));
+      const inActiveRoi = Boolean(regionFetchActive && inCurRoi);
 
       if (mode === 'smart') {
-        // 若用户刚通过框选范围抓了局部节点，自动联立勾选跨机型比例 region：
-        // 既容忍图标在框选范围内换位置，又让脚本运行期直走 200ms 原生局部极速探测通道！
         if (inActiveRoi) {
           document.getElementById('chk_region').checked = true;
         }
@@ -3136,8 +3147,10 @@ final class LocalServer: ObservableObject {
       } else if (mode === 'strict') {
         if (n.type) document.getElementById('chk_type').checked = true;
         if (hasId) document.getElementById('chk_id').checked = true;
-        if (hasTxt) document.getElementById('chk_text').checked = true;
-        if (roiRect) document.getElementById('chk_region').checked = true;
+        if (hasTxt && !(hasId && Array.from(rawTxt).length > 20)) {
+          document.getElementById('chk_text').checked = true;
+        }
+        if (inCurRoi) document.getElementById('chk_region').checked = true;
         document.getElementById('chk_enabled').checked = true;
         document.getElementById('chk_visible').checked = true;
       }
@@ -3146,15 +3159,16 @@ final class LocalServer: ObservableObject {
 
     function fillNodeRegionFromCropOrBounds() {
       const useRel = document.getElementById('chk_rel_region').checked;
-      if (roiRect) {
+      const logical = getLogicalScreenSize();
+      const inCurRoi = Boolean(roiRect && (!selectedNode || nodeMatchesRegionSmart(selectedNode, [roiRect.x, roiRect.y, roiRect.w, roiRect.h], logical)));
+      if (inCurRoi && roiRect) {
         document.getElementById('val_region').value = formatRegionArray([roiRect.x, roiRect.y, roiRect.w, roiRect.h], useRel);
       } else if (selectedNode) {
         const n = selectedNode;
-        const logical = getLogicalScreenSize();
-        const rx = Math.max(0, Math.floor(n.x - 20));
-        const ry = Math.max(0, Math.floor(n.y - 20));
-        const rw = Math.min(Math.round(logical.w) - rx, Math.ceil(n.width + 40));
-        const rh = Math.min(Math.round(logical.h) - ry, Math.ceil(n.height + 40));
+        const rx = Math.max(0, Math.floor(n.x - 22));
+        const ry = Math.max(0, Math.floor(n.y - 22));
+        const rw = Math.min(Math.round(logical.w) - rx, Math.ceil(n.width + 44));
+        const rh = Math.min(Math.round(logical.h) - ry, Math.ceil(n.height + 44));
         document.getElementById('val_region').value = formatRegionArray([rx, ry, rw, rh], useRel);
       }
       document.getElementById('chk_region').checked = true;
@@ -3303,6 +3317,17 @@ final class LocalServer: ObservableObject {
           badge.className = 'badge warn';
         }
       }
+    }
+
+    function onRegionChkToggled() {
+      if (document.getElementById('chk_region').checked && selectedNode) {
+        const curReg = parseRegionInput(document.getElementById('val_region').value);
+        if (!curReg || !nodeMatchesRegionSmart(selectedNode, curReg, getLogicalScreenSize())) {
+          fillNodeRegionFromCropOrBounds();
+          return;
+        }
+      }
+      onAttrChanged();
     }
 
     function onAttrChanged() {
