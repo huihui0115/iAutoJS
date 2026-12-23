@@ -4767,4 +4767,52 @@ static NSInteger sCachedOrientation = 1; // UIInterfaceOrientationPortrait = 1
     return NO;
 }
 
++ (void *)resolveLibAccessibilitySymbol:(const char *)symbolName {
+    if (symbolName == NULL) { return NULL; }
+    void *sym = dlsym(RTLD_DEFAULT, symbolName);
+    if (sym != NULL) { return sym; }
+    static void *sLibAXHandle = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sLibAXHandle = dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY | RTLD_LOCAL);
+    });
+    if (sLibAXHandle != NULL) {
+        sym = dlsym(sLibAXHandle, symbolName);
+    }
+    return sym;
+}
+
++ (BOOL)isAssistiveTouchEnabled {
+    typedef uint8_t (*AXSBoolGetterFn)(void);
+    AXSBoolGetterFn getter = (AXSBoolGetterFn)[self resolveLibAccessibilitySymbol:"_AXSAssistiveTouchEnabled"];
+    if (getter != NULL) {
+        return getter() != 0;
+    }
+    AXSBoolGetterFn uiGetter = (AXSBoolGetterFn)[self resolveLibAccessibilitySymbol:"_AXSAssistiveTouchScannerEnabled"];
+    if (uiGetter != NULL && uiGetter() != 0) {
+        return YES;
+    }
+    return UIAccessibilityIsAssistiveTouchRunning();
+}
+
++ (BOOL)trySetAssistiveTouchDirect:(BOOL)enabled {
+    if ([self isAssistiveTouchEnabled] == enabled) {
+        return YES;
+    }
+    typedef void (*AXSBoolSetterFn)(uint8_t);
+    uint8_t flag = enabled ? 1 : 0;
+    AXSBoolSetterFn setFn = (AXSBoolSetterFn)[self resolveLibAccessibilitySymbol:"_AXSAssistiveTouchSetEnabled"];
+    AXSBoolSetterFn setUIFn = (AXSBoolSetterFn)[self resolveLibAccessibilitySymbol:"_AXSAssistiveTouchSetUIEnabled"];
+    if (setFn != NULL) {
+        setFn(flag);
+    }
+    if (setUIFn != NULL) {
+        setUIFn(flag);
+    }
+    if (setFn != NULL || setUIFn != NULL) {
+        usleep(40000);
+    }
+    return [self isAssistiveTouchEnabled] == enabled;
+}
+
 @end

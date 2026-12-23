@@ -186,6 +186,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// 探测设备当前是否处于锁屏/息屏状态
 + (BOOL)isDeviceScreenLocked;
 
+/// 毫秒级无感读取系统小白点 (AssistiveTouch / 辅助触控) 真实开启状态 (基于 libAccessibility _AXSAssistiveTouchEnabled)
++ (BOOL)isAssistiveTouchEnabled;
+
+/// 尝试通过底层 libAccessibility 符号直接切换系统小白点状态（成功生效返回 YES，受沙盒拦截未生效返回 NO 以交由设置页 Switch 自动切换）
++ (BOOL)trySetAssistiveTouchDirect:(BOOL)enabled
+    NS_SWIFT_NAME(trySetAssistiveTouchDirect(_:));
+
 @end
 
 NS_ASSUME_NONNULL_END

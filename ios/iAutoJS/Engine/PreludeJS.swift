@@ -3534,6 +3534,8 @@ enum PreludeJS {
     notification: "App-prefs:root=NOTIFICATIONS_ID",
     sound: "App-prefs:root=Sounds",
     accessibility: "App-prefs:root=ACCESSIBILITY",
+    touch: "App-prefs:root=ACCESSIBILITY&path=TOUCH_REACHABILITY_TITLE",
+    assistivetouch: "App-prefs:root=ACCESSIBILITY&path=TOUCH_REACHABILITY_TITLE/AIR_TOUCH_TITLE",
     hotspot: "App-prefs:root=INTERNET_TETHERING",
     app: "app-settings:"
   };
@@ -3628,6 +3630,157 @@ enum PreludeJS {
 
   function setOrientation(mode) {
     return (typeof sys !== "undefined" && typeof sys.setOrientation === "function") ? Boolean(sys.setOrientation(String(mode || "portrait"))) : false;
+  }
+
+  /**
+   * 毫秒级检测当前 iOS 系统小白点 (AssistiveTouch / 辅助触控) 是否处于开启状态（零界面跳转）
+   */
+  function isAssistiveTouchEnabled() {
+    if (typeof __isAssistiveTouchEnabled === "function") {
+      return Boolean(__isAssistiveTouchEnabled());
+    }
+    return false;
+  }
+
+  /**
+   * 免快捷指令原生开关系统小白点 (AssistiveTouch / 辅助触控)：
+   * 1. 先通过 libAccessibility 内核状态位 <1ms 瞬判：若当前已是目标状态（如已关闭），0 耗时零跳转直接返回 true！
+   * 2. 若需切换，优先尝试底层符号直切；受沙盒限制时自动通过系统深链直达『设置 -> 辅助功能 -> 触控 -> 辅助触控』拨动原生 Switch 开关，完成后自动切回原应用。
+   */
+  function setAssistiveTouch(enable, options) {
+    const target = Boolean(enable);
+    const opts = (options && typeof options === "object") ? options : {};
+    if (isAssistiveTouchEnabled() === target) {
+      return true;
+    }
+    if (typeof __trySetAssistiveTouchDirect === "function" && __trySetAssistiveTouchDirect(target)) {
+      if (isAssistiveTouchEnabled() === target) return true;
+    }
+
+    const prevApp = (opts.returnApp !== undefined) ? opts.returnApp : currentApp();
+    const restorePrevApp = function () {
+      if (prevApp === false) return;
+      if (opts.returnHome || prevApp === "com.apple.springboard") {
+        home();
+        sleep(500);
+      } else if (typeof prevApp === "string" && prevApp && prevApp !== "com.apple.Preferences") {
+        startApp(prevApp, 1200);
+      }
+    };
+
+    // 优先使用深层 URL Scheme 一步直达『辅助触控』详情页
+    let opened = app.openURL("App-prefs:root=ACCESSIBILITY&path=TOUCH_REACHABILITY_TITLE/AIR_TOUCH_TITLE");
+    if (!opened) {
+      opened = app.openURL("prefs:root=ACCESSIBILITY&path=TOUCH_REACHABILITY_TITLE/AIR_TOUCH_TITLE");
+    }
+    if (!opened) {
+      opened = openSettings("accessibility", 900);
+    } else {
+      sleep(1100);
+    }
+
+    const isSwitchOn = function (sw) {
+      const v = String((sw && sw.value) ?? "").trim().toLowerCase();
+      if (v === "1" || v === "true" || v === "on" || v === "开" || v === "開啟") return true;
+      if (v === "0" || v === "false" || v === "off" || v === "关" || v === "關閉") return false;
+      return isAssistiveTouchEnabled();
+    };
+
+    for (let step = 0; step < 6 && !isStopped(); step++) {
+      if (isAssistiveTouchEnabled() === target) {
+        restorePrevApp();
+        return true;
+      }
+
+      // 1) 检查是否已在『辅助触控 / AssistiveTouch』开关详情页（顶部第一个 Switch 即为主开关）
+      const topSwitches = findNodesInRegion([0.0, 0.08, 1.0, 0.36], { type: "Switch" });
+      let mainSw = null;
+      for (let i = 0; i < topSwitches.length; i++) {
+        const s = topSwitches[i];
+        const blob = `${s.label || ""} ${s.text || ""} ${s.id || ""}`;
+        if (/AssistiveTouch|辅助触控|輔助觸控/i.test(blob)) {
+          mainSw = s;
+          break;
+        }
+      }
+      if (!mainSw && topSwitches.length > 0) {
+        const titleHit = exists({ textMatches: "^(AssistiveTouch|辅助触控|輔助觸控)$", region: [0.15, 0.02, 0.70, 0.14] });
+        if (titleHit) mainSw = topSwitches[0];
+      }
+
+      if (mainSw) {
+        const curOn = isSwitchOn(mainSw);
+        if (curOn !== target) {
+          const tapX = Math.min(device.width - 12, mainSw.bounds.x + mainSw.bounds.width - 20);
+          const tapY = mainSw.bounds.centerY;
+          gesture.tap(tapX, tapY, 50);
+          sleep(550);
+          if (isAssistiveTouchEnabled() !== target) {
+            mainSw.performClick();
+            sleep(500);
+          }
+        }
+        if (isAssistiveTouchEnabled() === target) {
+          restorePrevApp();
+          return true;
+        }
+      }
+
+      // 2) 若停在『触控 / Touch』二级菜单，点击第一项『辅助触控 / AssistiveTouch』
+      const atCell = wait({ textMatches: "^(AssistiveTouch|辅助触控|輔助觸控)", region: [0.0, 0.08, 1.0, 0.55] }, 400);
+      if (atCell && atCell.type !== "Switch" && atCell.bounds.y > 70) {
+        clickRandom(atCell);
+        sleep(850);
+        continue;
+      }
+
+      // 3) 若停在『辅助功能 / Accessibility』一级菜单，点击『触控 / Touch』
+      const touchCell = wait({ textMatches: "^(Touch|触控|觸控)$", region: [0.0, 0.12, 1.0, 0.85] }, 400);
+      if (touchCell) {
+        clickRandom(touchCell);
+        sleep(850);
+        continue;
+      }
+
+      // 4) 若停在『设置 / Settings』根菜单或其他子页，进『辅助功能 / Accessibility』
+      const accCell = wait({ textMatches: "^(Accessibility|辅助功能|輔助使用)$", region: [0.0, 0.12, 1.0, 0.85] }, 350);
+      if (accCell) {
+        clickRandom(accCell);
+        sleep(850);
+        continue;
+      }
+
+      if (step === 2) {
+        app.openURL("App-prefs:root=ACCESSIBILITY");
+        sleep(950);
+      } else {
+        swipeUp(0.38, 280);
+        sleep(600);
+      }
+    }
+
+    const finalOk = (isAssistiveTouchEnabled() === target);
+    restorePrevApp();
+    return finalOk;
+  }
+
+  /** 关闭系统小白点 (AssistiveTouch)：若已关闭则 <1ms 零跳转直接返回 true */
+  function closeAssistiveTouch(options) {
+    return setAssistiveTouch(false, options);
+  }
+
+  /** 开启系统小白点 (AssistiveTouch)：若已开启则 <1ms 零跳转直接返回 true */
+  function openAssistiveTouch(options) {
+    return setAssistiveTouch(true, options);
+  }
+
+  if (typeof sys === "object" && sys !== null) {
+    try {
+      sys.isAssistiveTouchEnabled = isAssistiveTouchEnabled;
+      sys.setAssistiveTouch = setAssistiveTouch;
+      sys.closeAssistiveTouch = closeAssistiveTouch;
+      sys.openAssistiveTouch = openAssistiveTouch;
+    } catch (_) {}
   }
 
   // ---------- 10.4 数据解析 / 文本清洗 / CSV / 限频 / 断点 / 号池 / 接码 ----------
@@ -4331,6 +4484,7 @@ enum PreludeJS {
     openSettings, isAppInstalled, getAppVersion, appState,
     getBattery, isCharging, getVolume, setVolume, getNetworkType, isWifiConnected,
     isLocked, playSound, stopSound, setOrientation,
+    isAssistiveTouchEnabled, setAssistiveTouch, closeAssistiveTouch, openAssistiveTouch,
     // v1.0.0 数据解析 / 文本 / CSV / 限频 / 断点 / 号池队列 / 接码
     parseCount, extractEmails, extractUrls, extractPhones, extractHashtags, extractMentions, extractNumbers,
     dateFormat, timestamp, sleepUntil, uuid,

@@ -373,6 +373,20 @@
             code: `// 随机停顿 1.2 秒 ~ 2.8 秒\nsleepRandom(1200, 2800);`
           },
           {
+            id: "closeAssistiveTouch",
+            fn: "closeAssistiveTouch / setAssistiveTouch",
+            cn: "原生检测与开关系统小白点(免快捷指令)",
+            tag: "<1ms直判免跳转",
+            desc: "彻底取代旧版跳『快捷指令』关小白点的繁琐方案！底层直接读取 iOS libAccessibility 内核状态位：若小白点原本已处于关闭状态（99% 场景），<1ms 零跳转瞬回 true，不浪费一秒等待；若检测到小白点开着，自动通过系统深链直达『设置 › 辅助功能 › 触控 › 辅助触控』关闭原生 Switch 开关并自动切回原业务 App（支持简中/繁中/英文系统）。",
+            proto: "closeAssistiveTouch(options?)  |  openAssistiveTouch(options?)  |  isAssistiveTouchEnabled()",
+            params: [
+              ["options.returnApp", "string | false", "可选 (默认自动记原App)", "切换完成后自动切回的应用名（传 false 则停留在当前页）"],
+              ["options.returnHome", "boolean", "可选 (默认 false)", "切换完成后是否直接退回手机桌面"]
+            ],
+            ret: "boolean — 小白点已确认处于目标状态返回 true。",
+            code: `// 启动任务前一键确保系统小白点已关闭（若本来就是关着的，0.1毫秒直接跳过不切界面！）\ncloseAssistiveTouch();\n\n// 仅检测当前小白点是否开着\nlog("小白点状态:", isAssistiveTouchEnabled());`
+          },
+          {
             id: "home_lock",
             fn: "home / lock / vibrate",
             cn: "回桌面 / 锁屏 / 震动",

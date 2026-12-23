@@ -3070,6 +3070,17 @@ final class JSRuntime: ObservableObject {
         }
         context.setObject(nodesAtPointsBlock, forKeyedSubscript: "__recognizeNodesAtPoints" as NSString)
 
+        // 系统小白点 (AssistiveTouch / 辅助触控) 原生状态直读与底层切换钩子
+        let isAssistiveTouchBlock: @convention(block) () -> Bool = {
+            SelfRunnerBridge.isAssistiveTouchEnabled()
+        }
+        let trySetAssistiveTouchBlock: @convention(block) () -> Bool = {
+            let en = JSArgs.bool(at: 0, default: false)
+            return SelfRunnerBridge.trySetAssistiveTouchDirect(en)
+        }
+        context.setObject(isAssistiveTouchBlock, forKeyedSubscript: "__isAssistiveTouchEnabled" as NSString)
+        context.setObject(trySetAssistiveTouchBlock, forKeyedSubscript: "__trySetAssistiveTouchDirect" as NSString)
+
         // 零 main.sync 读取设备屏幕、机型与硬件指标
         let snap = DeviceMetricsCache.shared.snapshot
         let mapper = CoordinateMapper(screenWidthPt: snap.widthPt, screenHeightPt: snap.heightPt, scale: snap.scale)

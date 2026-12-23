@@ -949,6 +949,10 @@ interface SystemAPI {
   getNetworkType(): "wifi" | "cellular" | "wired" | "none" | "unknown";
   isLocked(): boolean;
   setOrientation(mode: "portrait" | "portraitUpsideDown" | "landscapeLeft" | "landscapeRight" | "landscape"): boolean;
+  isAssistiveTouchEnabled(): boolean;
+  setAssistiveTouch(enable: boolean, options?: { returnApp?: BuiltinAppName | false; returnHome?: boolean }): boolean;
+  closeAssistiveTouch(options?: { returnApp?: BuiltinAppName | false; returnHome?: boolean }): boolean;
+  openAssistiveTouch(options?: { returnApp?: BuiltinAppName | false; returnHome?: boolean }): boolean;
   playSound(path: string): boolean;
   stopSound(): void;
   pinyin(text: string, withTone?: boolean): string;
@@ -1069,7 +1073,7 @@ declare function multiTap(x: number, y: number, count?: number, gapMs?: number):
 declare function rapidTap(target: any, count?: number, opts?: { cps?: number; gapMs?: number; jitter?: number; timeoutMs?: number }): number;
 declare function dragNodeTo(src: any, dst: any, durationMs?: number): boolean;
 declare function longPressDrag(x1: number, y1: number, x2: number, y2: number, holdMs?: number, moveMs?: number): boolean;
-declare function openSettings(section?: "root" | "wifi" | "cellular" | "airplane" | "vpn" | "privacy" | "bluetooth" | "location" | "battery" | "display" | "general" | "about" | "date" | "language" | "notification" | "sound" | "accessibility" | "hotspot" | "app" | string, waitMs?: number): boolean;
+declare function openSettings(section?: "root" | "wifi" | "cellular" | "airplane" | "vpn" | "privacy" | "bluetooth" | "location" | "battery" | "display" | "general" | "about" | "date" | "language" | "notification" | "sound" | "accessibility" | "touch" | "assistivetouch" | "hotspot" | "app" | string, waitMs?: number): boolean;
 declare function isAppInstalled(nameOrBundleId: string): boolean;
 declare function getAppVersion(nameOrBundleId: string): string;
 declare function appState(nameOrBundleId: string): "foreground" | "background" | "suspended" | "notRunning" | "unknown";
@@ -1083,6 +1087,14 @@ declare function isLocked(): boolean;
 declare function playSound(path: string): boolean;
 declare function stopSound(): void;
 declare function setOrientation(mode: "portrait" | "portraitUpsideDown" | "landscapeLeft" | "landscapeRight" | "landscape"): boolean;
+/** 毫秒级检测当前 iOS 系统小白点 (AssistiveTouch / 辅助触控) 是否处于开启状态（<1ms 底层直读，零界面跳转） */
+declare function isAssistiveTouchEnabled(): boolean;
+/** 免快捷指令原生开关系统小白点 (AssistiveTouch)：已是目标状态时 <1ms 零跳转秒过；需切换时自动直达系统设置拨动原生开关并自动切回原应用 */
+declare function setAssistiveTouch(enable: boolean, options?: { returnApp?: BuiltinAppName | false; returnHome?: boolean }): boolean;
+/** 一键关闭系统小白点 (AssistiveTouch)：若原本已关闭则 <1ms 零跳转直接返回 true，彻底替代旧版快捷指令 */
+declare function closeAssistiveTouch(options?: { returnApp?: BuiltinAppName | false; returnHome?: boolean }): boolean;
+/** 一键开启系统小白点 (AssistiveTouch) */
+declare function openAssistiveTouch(options?: { returnApp?: BuiltinAppName | false; returnHome?: boolean }): boolean;
 
 declare function parseCount(str: string | number, defaultVal?: number): number;
 declare function extractEmails(text: string): string[];
